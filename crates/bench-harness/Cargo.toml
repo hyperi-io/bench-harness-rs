@@ -19,10 +19,6 @@ keywords = ["benchmark", "instructions", "gungraun", "perf"]
 categories = ["development-tools::profiling"]
 publish = false
 
-[features]
-# Markdown and HTML report tables, and the bench-report binary that prints them.
-report = []
-
 [dependencies]
 gungraun = { workspace = true }
 serde_json = { workspace = true }
@@ -36,8 +32,7 @@ rustix = { workspace = true, features = ["std", "thread", "use-libc-auxv"] }
 
 [[bin]]
 name = "bench-report"
-path = "src/bin/bench-report.rs"
-required-features = ["report"]
+path = "src/bin/bench_report.rs"
 
 # The harness's own bench, run for the teardown, thread and inventory proofs.
 [[bench]]

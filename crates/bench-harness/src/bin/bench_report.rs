@@ -1,5 +1,5 @@
 // Project:   bench-harness
-// File:      crates/bench-harness/src/bin/bench-report.rs
+// File:      crates/bench-harness/src/bin/bench_report.rs
 // Purpose:   Print a markdown or HTML report table from BENCH_ROW result lines
 // Language:  Rust
 //

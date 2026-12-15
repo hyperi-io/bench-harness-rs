@@ -49,9 +49,9 @@
 //!
 //! # Reports
 //!
-//! The `report` feature adds the `report` module and the `bench-report` binary, which turn
-//! `result` rows (each a metric's `value` for one operation) into markdown or HTML tables. Without
-//! the feature neither is built.
+//! The [`report`] module and the `bench-report` binary turn `result` rows (each a metric's `value`
+//! for one operation) into markdown or HTML tables. They only read rows, so a run that never calls
+//! them writes the same JSON lines.
 
 #![allow(
     clippy::panic,
@@ -66,7 +66,6 @@ mod fixtures;
 mod inventory;
 mod noise;
 mod pin;
-#[cfg(feature = "report")]
 pub mod report;
 mod row;
 mod sink;

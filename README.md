@@ -84,10 +84,10 @@ Under glibc malloc the counted process runs with `glibc.malloc.tcache_count=4096
 
 ## Reports
 
-The `BENCH_ROW` JSON lines are the standard output and don't change. The `report` feature adds markdown and HTML tables over `result` rows, the ones that have a metric's `value` for one operation, and nothing is built without it.
+The `BENCH_ROW` JSON lines are the standard output and don't change. The `bench-report` command is the opt-in: it reads `result` rows, the ones that have a metric's `value` for one operation, and prints markdown or HTML tables.
 
 ```sh
-cargo run -p bench-harness --features report --bin bench-report -- --table ab --format html --page rows.jsonl
+cargo run -p bench-harness --bin bench-report -- --table ab --format html --page rows.jsonl
 ```
 
 - `--table values`: a line an arm, with each metric's value and noise floor.

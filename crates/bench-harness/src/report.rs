@@ -6,8 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Markdown and HTML tables from `BENCH_ROW` result lines, behind the `report` feature. The
-//! `bench-report` binary prints them.
+//! Markdown and HTML tables from `BENCH_ROW` result lines. The `bench-report` binary prints them.
 //!
 //! The report reads `result` rows, and a row with no `record` field is one. Each has `id`, `metric`,
 //! `unit` and `value`, the metric for one operation. An id has one unit, and an id and metric pair
