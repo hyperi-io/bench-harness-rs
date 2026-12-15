@@ -19,6 +19,10 @@ keywords = ["benchmark", "instructions", "gungraun", "perf"]
 categories = ["development-tools::profiling"]
 publish = false
 
+[features]
+# Markdown and HTML report tables, and the bench-report binary that prints them.
+report = []
+
 [dependencies]
 gungraun = { workspace = true }
 serde_json = { workspace = true }
@@ -29,6 +33,11 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 perf-event = { workspace = true }
 # use-libc-auxv: rustix's own /proc/self/auxv read finds a vDSO Valgrind hides, and Callgrind then crashes in sched_getcpu.
 rustix = { workspace = true, features = ["std", "thread", "use-libc-auxv"] }
+
+[[bin]]
+name = "bench-report"
+path = "src/bin/bench-report.rs"
+required-features = ["report"]
 
 # The harness's own bench, run for the teardown, thread and inventory proofs.
 [[bench]]
