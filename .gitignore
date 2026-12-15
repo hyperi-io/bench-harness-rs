@@ -1,0 +1,56 @@
+# IDE / editor local state
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Build
+*.log
+dist/
+build/
+out/
+test-results/
+coverage/
+
+# Rust build artefacts
+target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+coverage-html/
+coverage.lcov
+cobertura.xml
+
+# cargo -- exclude the CONTENTS, not the directory: git cannot re-include a
+# file inside an excluded directory, so `.cargo/` makes both negations inert.
+.cargo/*
+!.cargo/config.toml
+!.cargo/audit.toml
+
+# Local working files (not committed)
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.cursorrules
+.claude/
+.codex/
+.cursor/
+.gemini/
+.superpowers/
+docs/superpowers/
+.playwright-mcp/
+.mcp.json
+.worktrees/
+.tmp/
+tmp/
+.secrets/
+.env
+.env.*
+!.env*.example

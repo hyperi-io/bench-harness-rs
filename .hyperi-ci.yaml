@@ -1,0 +1,33 @@
+# Project:   bench-harness
+# File:      .hyperi-ci.yaml
+# Purpose:   HyperI CI configuration
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# Category 4 (OSS): public, Apache-2.0, neutral branding.
+classification: oss
+
+language: rust
+project:
+  status: experimental
+quality:
+  enabled: true
+  rust:
+    # Every tracked Cargo.lock must resolve under `cargo metadata --locked`.
+    cargo_lock: blocking
+test:
+  enabled: true
+  coverage: false
+  rust:
+    nextest: true
+build:
+  enabled: true
+  strategies:
+  - native
+  rust:
+    features: all
+    targets: []
+release:
+  enabled: true
+  channel: alpha

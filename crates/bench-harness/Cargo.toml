@@ -1,0 +1,39 @@
+# Project:   bench-harness
+# File:      crates/bench-harness/Cargo.toml
+# Purpose:   Crate manifest for the instruction-count bench harness
+# Language:  TOML
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "bench-harness"
+description = "Instruction-count benches on Gungraun with checked work, setup kept out of the count, pinned CPUs and per-row noise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "../../README.md"
+keywords = ["benchmark", "instructions", "gungraun", "perf"]
+categories = ["development-tools::profiling"]
+publish = false
+
+[dependencies]
+gungraun = { workspace = true }
+serde_json = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+# The affinity and instruction-counter calls, both safe wrappers, so the harness needs no unsafe.
+[target.'cfg(target_os = "linux")'.dependencies]
+perf-event = { workspace = true }
+# use-libc-auxv: rustix's own /proc/self/auxv read finds a vDSO Valgrind hides, and Callgrind then crashes in sched_getcpu.
+rustix = { workspace = true, features = ["std", "thread", "use-libc-auxv"] }
+
+# The harness's own bench, run for the teardown, thread and inventory proofs.
+[[bench]]
+name = "proof"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,17 @@
+# Project:   bench-harness
+# File:      clippy.toml
+# Purpose:   Clippy linter configuration
+# Language:  TOML
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 25
+type-complexity-threshold = 350
+too-many-lines-threshold = 150
+
+# unwrap, expect and panic are denied in library code and allowed in tests.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

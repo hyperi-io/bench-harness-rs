@@ -1,0 +1,2 @@
+# Files compiled in with include_str! must read the same on every platform.
+* text=auto eol=lf
