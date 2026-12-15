@@ -94,7 +94,7 @@ cargo run -p bench-harness --bin bench-report -- --table ab --format html --page
 - `--table ab`: each row with a `before` base, its change and range, the workload's control, and the regression and win verdicts.
 - `--table versus`: each job against what a developer would otherwise use, as the geometric mean of the ratios.
 
-`--format html` writes a fragment to embed, and `--page` makes it a whole page. `-` reads stdin. The `report` module docs list the fields each table reads, and `report::render` does the same from Rust.
+`--format html` writes a fragment to embed, and `--page` makes it a whole page. `-` reads stdin, and input over 64 MiB is refused. The `report` module docs list the fields each table reads, and `report::render` does the same from Rust.
 
 ## Licence
 

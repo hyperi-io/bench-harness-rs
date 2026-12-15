@@ -21,24 +21,31 @@
 //!
 //! Optional fields:
 //!
-//! - `noise_floor`: percent, `100 x (max - min) / median` of same-binary reads.
+//! - `noise_floor`: percent, `100 x (max - min) / median` of same-binary reads, not negative.
 //! - `workload` and `control`: the A/B table shows each workload's control change beside its rows.
 //! - `before`: the base's value an operation.
 //! - `changes`: each read pair's percent change, after against before, in ABBA read order. Without
 //!   it the row has one change, `value` against `before`.
-//! - `regression` and `win`: verdicts the caller made, shown in place of the report's own.
-//! - `versus`: the id of the row this one is the alternative to, with `job`, `alternative`, `label`
-//!   (the pair's name, else `<subject id> vs <id>`), `counted` (`false` leaves the pair out) and
-//!   `note` (why).
+//! - `regression` and `win`: verdicts the caller made, both or neither, shown in place of the
+//!   report's own.
+//! - `versus`: the id of the row this one is the alternative to, in the same unit, with `job`,
+//!   `alternative`, `label` (the pair's name, else `<subject id> vs <id>`), `counted` (`false` leaves
+//!   the pair out) and `note` (why).
 //!
-//! The A/B and versus tables take one metric, so a file of several needs [`Options::metric`]. The
-//! verdicts follow the bench rule's bands: a max change under +2% passes, a min at or over +5% is
-//! reworked or goes opt-in, and a min at or over +2% is the owner's call. A win is a whole range
-//! below minus the floor. First and second pairs of each ABBA whose medians differ by more than the
-//! floor are drift, and a row with no floor is inconclusive.
+//! The A/B and versus tables take one metric, so a file of several needs [`Options::metric`], and a
+//! row of another metric is skipped before its other fields are read. The verdicts follow the bench
+//! rule's bands: a max change under +2% passes, a min at or over +5% is reworked or goes opt-in, and
+//! a min at or over +2% is the owner's call. A win is a whole range below minus the floor. First and
+//! second pairs of each ABBA whose medians differ by more than the floor are drift, and a row with
+//! no floor is inconclusive. A control past its floor and the missing build floor are notes under
+//! the table, not verdicts.
 
+#![deny(clippy::panic, clippy::expect_used)]
+
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 
 use serde_json::{Map, Value};
 
@@ -90,7 +97,7 @@ pub struct Options {
     pub metric: Option<String>,
     /// What the versus table sets against the alternatives, named in its header and notes.
     pub subject: Option<String>,
-    /// A line above the table, and the page's title.
+    /// A line above the table, written raw so a caller can pass markdown, and the page's title.
     pub title: Option<String>,
 }
 
@@ -114,6 +121,17 @@ pub enum ReportError {
     },
     /// An A/B or versus table over more than one metric.
     Metrics(Vec<String>),
+    /// A versus row whose unit differs from its subject's.
+    Units {
+        /// The alternative's row id.
+        id: String,
+        /// The alternative's unit.
+        unit: String,
+        /// The subject's row id.
+        subject: String,
+        /// The subject's unit.
+        subject_unit: String,
+    },
 }
 
 impl fmt::Display for ReportError {
@@ -121,6 +139,16 @@ impl fmt::Display for ReportError {
         match self {
             Self::Row { line, problem } => write!(f, "line {line}: {problem}"),
             Self::Repeated { id, metric } => write!(f, "{id} has two {metric} rows"),
+            Self::Units {
+                id,
+                unit,
+                subject,
+                subject_unit,
+            } => write!(
+                f,
+                "{id} is per {unit} and its subject {subject} is per {subject_unit}, so they can't be \
+                 compared"
+            ),
             Self::Metrics(metrics) => {
                 write!(
                     f,
@@ -139,7 +167,7 @@ impl std::error::Error for ReportError {}
 /// # Errors
 ///
 /// A result line that isn't a row the report reads, an id and metric pair that repeats, an id with
-/// two units, or an A/B or versus table over more than one metric.
+/// two units, an A/B or versus table over more than one metric, or a versus pair in two units.
 pub fn render(input: &str, options: &Options) -> Result<String, ReportError> {
     let rows = parse(input, options.metric.as_deref())?;
     let report = match options.table {
@@ -175,8 +203,7 @@ struct Base {
     median: f64,
     low: f64,
     high: f64,
-    regression: Option<String>,
-    win: Option<String>,
+    verdict: Option<(String, String)>,
 }
 
 /// What a row is the alternative to, which puts it in the versus table.
@@ -202,12 +229,9 @@ fn parse(input: &str, metric: Option<&str>) -> Result<Vec<Row>, ReportError> {
             line: index + 1,
             problem,
         };
-        let Some(row) = result_row(json).map_err(bad)? else {
+        let Some(row) = result_row(json, metric).map_err(bad)? else {
             continue;
         };
-        if metric.is_some_and(|wanted| wanted != row.metric) {
-            continue;
-        }
         let unit = units
             .entry(row.id.clone())
             .or_insert_with(|| row.unit.clone());
@@ -228,8 +252,9 @@ fn parse(input: &str, metric: Option<&str>) -> Result<Vec<Row>, ReportError> {
     Ok(rows)
 }
 
-/// The row on one line after the prefix, `None` for a record other than `result`.
-fn result_row(json: &str) -> Result<Option<Row>, String> {
+/// The row on one line after the prefix, `None` for a record other than `result` or a metric other
+/// than `wanted`.
+fn result_row(json: &str, wanted: Option<&str>) -> Result<Option<Row>, String> {
     let parsed: Value = serde_json::from_str(json).map_err(|err| format!("not JSON: {err}"))?;
     let Value::Object(row) = parsed else {
         return Err("not a JSON object".to_owned());
@@ -237,16 +262,23 @@ fn result_row(json: &str) -> Result<Option<Row>, String> {
     if text(&row, "record")?.is_some_and(|record| record != "result") {
         return Ok(None);
     }
-    let id = must(&row, "id", text)?;
     let metric = must(&row, "metric", text)?;
+    if wanted.is_some_and(|wanted| wanted != metric) {
+        return Ok(None);
+    }
+    let id = must(&row, "id", text)?;
     let unit = must(&row, "unit", text)?;
     let value = must(&row, "value", number)?;
+    let floor = number(&row, "noise_floor")?;
+    if floor.is_some_and(|floor| floor.is_nan() || floor < 0.0) {
+        return Err("noise_floor is negative or not a number".to_owned());
+    }
     Ok(Some(Row {
         id,
         metric,
         unit,
         value,
-        floor: number(&row, "noise_floor")?,
+        floor,
         workload: text(&row, "workload")?,
         control: flag(&row, "control")?.unwrap_or(false),
         base: base_of(&row, value)?,
@@ -263,14 +295,18 @@ fn base_of(row: &Map<String, Value>, value: f64) -> Result<Option<Base>, String>
         None if before == 0.0 => return Err("before is 0 and no changes are given".to_owned()),
         None => vec![100.0 * (value - before) / before],
     };
+    let verdict = match (text(row, "regression")?, text(row, "win")?) {
+        (Some(regression), Some(win)) => Some((regression, win)),
+        (None, None) => None,
+        _ => return Err("regression and win come as a pair".to_owned()),
+    };
     Ok(Some(Base {
         before,
         median: median(&changes).ok_or("changes is empty")?,
         low: changes.iter().copied().fold(f64::INFINITY, f64::min),
         high: changes.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         changes,
-        regression: text(row, "regression")?,
-        win: text(row, "win")?,
+        verdict,
     }))
 }
 
@@ -350,12 +386,20 @@ fn one_metric<'a>(rows: impl Iterator<Item = &'a Row>) -> Result<Option<&'a str>
 }
 
 /// The distinct keys of `items` in the order each is first seen, each with its items.
-fn grouped<K: Eq + Copy, T>(items: impl Iterator<Item = (K, T)>) -> Vec<(K, Vec<T>)> {
+fn grouped<K: Eq + Hash + Copy, T>(items: impl Iterator<Item = (K, T)>) -> Vec<(K, Vec<T>)> {
+    let mut slots: HashMap<K, usize> = HashMap::new();
     let mut groups: Vec<(K, Vec<T>)> = Vec::new();
     for (key, item) in items {
-        match groups.iter_mut().find(|(seen, _)| *seen == key) {
-            Some((_, found)) => found.push(item),
-            None => groups.push((key, vec![item])),
+        match slots.entry(key) {
+            Entry::Occupied(slot) => {
+                if let Some((_, found)) = groups.get_mut(*slot.get()) {
+                    found.push(item);
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(groups.len());
+                groups.push((key, vec![item]));
+            }
         }
     }
     groups
@@ -383,10 +427,17 @@ fn columns(names: &[(&str, Kind)]) -> Vec<(String, Kind)> {
 }
 
 fn values_table(rows: &[Row]) -> Report {
-    let metrics: Vec<(&str, bool)> = grouped(rows.iter().map(|row| (row.metric.as_str(), row)))
-        .into_iter()
-        .map(|(metric, found)| (metric, found.iter().any(|row| row.floor.is_some())))
+    let cells: HashMap<(&str, &str), &Row> = rows
+        .iter()
+        .map(|row| ((row.id.as_str(), row.metric.as_str()), row))
         .collect();
+    let metrics: Vec<(&str, bool)> = grouped(
+        rows.iter()
+            .map(|row| (row.metric.as_str(), row.floor.is_some())),
+    )
+    .into_iter()
+    .map(|(metric, floors)| (metric, floors.contains(&true)))
+    .collect();
     let mut header = columns(&[("Arm", Kind::Text), ("Per", Kind::Text)]);
     for &(metric, floored) in &metrics {
         header.push((metric.to_owned(), Kind::Number));
@@ -394,13 +445,14 @@ fn values_table(rows: &[Row]) -> Report {
             header.push(("Floor".to_owned(), Kind::Number));
         }
     }
-    let lines = grouped(rows.iter().map(|row| (row.id.as_str(), row)))
+    let lines = grouped(rows.iter().map(|row| (row.id.as_str(), row.unit.as_str())))
         .into_iter()
-        .map(|(id, found)| {
-            let unit = found.first().map_or("", |row| row.unit.as_str());
-            let mut line = vec![id.to_owned(), unit.to_owned()];
+        .map(|(id, units)| {
+            let mut line = Vec::with_capacity(header.len());
+            line.push(id.to_owned());
+            line.push(units.first().copied().unwrap_or_default().to_owned());
             for &(metric, floored) in &metrics {
-                let row = found.iter().find(|row| row.metric == metric);
+                let row = cells.get(&(id, metric));
                 line.push(row.map_or_else(String::new, |row| thousands(row.value)));
                 if floored {
                     let floor = row.and_then(|row| row.floor);
@@ -423,24 +475,25 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
         .filter_map(|row| row.base.as_ref().map(|base| (row, base)))
         .collect();
     one_metric(based.iter().map(|&(row, _)| row))?;
-    let mut controls: Vec<(&str, &Row, &Base)> = Vec::new();
-    for &(row, base) in &based {
-        if let Some(workload) = row.workload.as_deref()
-            && row.control
-            && !controls.iter().any(|&(seen, ..)| seen == workload)
-        {
-            controls.push((workload, row, base));
-        }
-    }
-    let control_of = |row: &Row| {
-        let workload = row.workload.as_deref();
-        let control = controls.iter().find(|&&(seen, ..)| Some(seen) == workload);
-        control.map_or_else(String::new, |(_, _, base)| pct(base.median))
-    };
+    let controls: Vec<(&str, &Row, &Base)> = grouped(based.iter().filter_map(|&(row, base)| {
+        let workload = row.workload.as_deref().filter(|_| row.control)?;
+        Some((workload, (row, base)))
+    }))
+    .into_iter()
+    .filter_map(|(workload, found)| found.first().map(|&(row, base)| (workload, row, base)))
+    .collect();
+    let control_of: HashMap<&str, &Base> = controls
+        .iter()
+        .map(|&(workload, _, base)| (workload, base))
+        .collect();
     let lines = based
         .iter()
         .map(|&(row, base)| {
-            let (regression, win) = verdicts(&base.changes, row.floor);
+            let (regression, win) = base.verdict.clone().unwrap_or_else(|| {
+                let (regression, win) = verdicts(&base.changes, row.floor);
+                (regression.to_owned(), win.to_owned())
+            });
+            let control = row.workload.as_deref().and_then(|w| control_of.get(w));
             vec![
                 row.id.clone(),
                 row.unit.clone(),
@@ -456,15 +509,13 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
                     };
                     format!("{floor:.4}%{ungated}")
                 }),
-                control_of(row),
-                base.regression
-                    .clone()
-                    .unwrap_or_else(|| regression.to_owned()),
-                base.win.clone().unwrap_or_else(|| win.to_owned()),
+                control.map_or_else(String::new, |base| pct(base.median)),
+                regression,
+                win,
             ]
         })
         .collect();
-    let notes = controls
+    let mut notes: Vec<String> = controls
         .iter()
         .filter_map(|&(workload, row, base)| {
             let floor = row.floor?;
@@ -477,6 +528,12 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
             })
         })
         .collect();
+    if !based.is_empty() {
+        notes.push(
+            "No build floor was read, so a win under twice the build floor isn't confirmed."
+                .to_owned(),
+        );
+    }
     let header = columns(&[
         ("Arm", Kind::Text),
         ("Per", Kind::Text),
@@ -541,7 +598,7 @@ fn versus_table(rows: &[Row], options: &Options) -> Result<Report, ReportError> 
         .filter(|row| Some(row.metric.as_str()) == metric)
         .map(|row| (row.id.as_str(), row))
         .collect();
-    let pairs: Vec<Pair<'_>> = linked
+    let pairs = linked
         .iter()
         .map(|&(row, pairing)| {
             let outcome = match subjects.get(pairing.subject.as_str()) {
@@ -550,6 +607,14 @@ fn versus_table(rows: &[Row], options: &Options) -> Result<Report, ReportError> 
                     .clone()
                     .unwrap_or_else(|| "left out".to_owned())),
                 None => Err(format!("no row {}", pairing.subject)),
+                Some(subject) if subject.unit != row.unit => {
+                    return Err(ReportError::Units {
+                        id: row.id.clone(),
+                        unit: row.unit.clone(),
+                        subject: subject.id.clone(),
+                        subject_unit: subject.unit.clone(),
+                    });
+                }
                 Some(subject) if subject.value > 0.0 && row.value > 0.0 => {
                     Ok(row.value / subject.value)
                 }
@@ -559,14 +624,14 @@ fn versus_table(rows: &[Row], options: &Options) -> Result<Report, ReportError> 
                 .label
                 .clone()
                 .unwrap_or_else(|| format!("{} vs {}", pairing.subject, row.id));
-            Pair {
+            Ok(Pair {
                 job: &pairing.job,
                 alternative: &pairing.alternative,
                 name,
                 outcome,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<Pair<'_>>, ReportError>>()?;
     let who = options.subject.as_deref().unwrap_or("the subject");
     let counted: Vec<(&Pair<'_>, f64)> = pairs
         .iter()
@@ -734,16 +799,17 @@ fn markdown_row<'a>(out: &mut String, cells: impl Iterator<Item = &'a str>) {
     out.push('\n');
 }
 
-/// `text` with its backslashes, pipes and `<` escaped and its line breaks as spaces, so a renderer
-/// reads none of it as a column break, an HTML tag or a new line.
+/// `text` with the punctuation that starts a column break, tag, link, image or code span escaped,
+/// line breaks and tabs as spaces and other control characters dropped, so a row can't add markup.
 fn markdown_text(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
-            '\\' | '|' | '<' => {
+            '\\' | '|' | '<' | '[' | ']' | '(' | ')' | '!' | '`' => {
                 out.push('\\');
                 out.push(c);
             }
-            '\n' | '\r' => out.push(' '),
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ if c.is_control() => {}
             _ => out.push(c),
         }
     }
@@ -1042,20 +1108,21 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
 | W5/control | record | 649.0 | 649.0 | +0.0000% | +0.0000% to +0.0000% | 0.0000% | +0.0000% | pass | no win |
 | W9/control | record | 100.0 | 100.5 | +0.5000% | +0.5000% to +0.5000% | 0.1000% | +0.5000% | pass | no win |
 | W9/no_floor | record | 1,000.0 | 1,010.0 | +1.0000% | +1.0000% to +1.0000% |  | +0.5000% | inconclusive: no floor | inconclusive: no floor |
-| W9/one_read | record | 1,000.0 | 990.0 | -1.0000% | -1.0000% to -1.0000% | 2.5000% (ungated) |  | pass | no win |
+| W9/one_read | record | 1,000.0 | 990.0 | -1.0000% | -1.0000% to -1.0000% | 2.5000% \\(ungated\\) |  | pass | no win |
 | W9/judged | record | 10.0 | 10.0 | +0.0000% | +0.0000% to +0.0000% | 0.1000% |  | owner: kept | no win |
 
 - W9's control moved +0.5000%, past its floor of 0.1000%: layout drift, so its rows are inconclusive.
+- No build floor was read, so a win under twice the build floor isn't confirmed.
 ";
         // The five rows are the real run's figures, its names made neutral.
         let versus = "\
 | Job | What you'd use | the parser, N times fewer instructions on average | Rows | Slowest row |
 | --- | --- | --- | --- | --- |
-| Run a grok pattern | regex 1.13.2, captures | 2.53 | 12 | syslog late miss (1.06) |
-| Read CSV | csv 1.4.0 | 5.11 | 1 | ours vs csv (5.11) |
-| Read logfmt | a hand-written byte loop, same fields | 0.75 (the parser does more) | 1 | ours vs split-sink (0.75) |
-| Read W3C log lines | a hand-written split loop | 1.04 | 1 | ours vs split (1.04) |
-| Read W3C log lines | csv 1.4.0 | 14.4 | 1 | ours vs csv (14.37) |
+| Run a grok pattern | regex 1.13.2, captures | 2.53 | 12 | syslog late miss \\(1.06\\) |
+| Read CSV | csv 1.4.0 | 5.11 | 1 | ours vs csv \\(5.11\\) |
+| Read logfmt | a hand-written byte loop, same fields | 0.75 \\(the parser does more\\) | 1 | ours vs split-sink \\(0.75\\) |
+| Read W3C log lines | a hand-written split loop | 1.04 | 1 | ours vs split \\(1.04\\) |
+| Read W3C log lines | csv 1.4.0 | 14.4 | 1 | ours vs csv \\(14.37\\) |
 
 - Pairs counted: 16 of 20
 - not counted: Read logfmt / logfmt/ours vs logfmt/split: no check: the alternative does less work
@@ -1097,22 +1164,30 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
                     .to_owned(),
             ),
             (
-                "versus, a note escaped",
+                "versus, markup in cells and notes escaped",
                 [
                     row("s", "instructions", 2.0, &json!({})),
                     row(
-                        "x",
+                        "x1",
+                        "instructions",
+                        4.0,
+                        &json!({"versus": "s", "job": "[J](u)", "alternative": "A`b`"}),
+                    ),
+                    row(
+                        "x2",
                         "instructions",
                         1.0,
-                        &json!({"versus": "s", "job": "J", "alternative": "A",
-                                "counted": false, "note": "a|b <c>"}),
+                        &json!({"versus": "s", "job": "[J](u)", "alternative": "A`b`",
+                                "counted": false, "note": "a|b <c> ![i](u) \u{7}x\ty"}),
                     ),
                 ]
                 .join("\n"),
                 options(Table::Versus, Format::Markdown),
                 "| Job | What you'd use | N times fewer instructions on average | Rows | Slowest row |\n\
-                 | --- | --- | --- | --- | --- |\n\n- Pairs counted: 0 of 1\n\
-                 - not counted: J / s vs x: a\\|b \\<c>\n"
+                 | --- | --- | --- | --- | --- |\n\
+                 | \\[J\\]\\(u\\) | A\\`b\\` | 2.00 | 1 | s vs x1 \\(2.00\\) |\n\n\
+                 - Pairs counted: 1 of 2\n\
+                 - not counted: \\[J\\]\\(u\\) / s vs x2: a\\|b \\<c> \\!\\[i\\]\\(u\\) x y\n"
                     .to_owned(),
             ),
         ];
@@ -1324,20 +1399,67 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
             ),
         ];
         for (name, input, table, want) in cases {
-            let got =
-                render(&input, &options(table, Format::Markdown)).map_err(|err| err.to_string());
-            assert!(
-                got.as_ref().is_err_and(|err| err.starts_with(want)),
-                "{name}: {got:?}"
-            );
+            assert_fails(name, &input, table, want);
         }
+        let broken = row("c", "m", 1.0, &json!({"before": 1.0, "changes": "x"}));
         let mut one = options(Table::Ab, Format::Markdown);
         one.metric = Some("n".to_owned());
-        let picked = render(&mixed.join("\n"), &one);
+        let picked = render(&[mixed.join("\n"), broken].join("\n"), &one);
         assert!(
             picked.is_ok_and(|text| text.contains("| b |") && !text.contains("| a |")),
-            "the metric option picks n"
+            "the metric option picks n and skips the m rows unread"
         );
+    }
+
+    /// `input` as `table` fails with an error that starts with `want`.
+    fn assert_fails(name: &str, input: &str, table: Table, want: &str) {
+        let got = render(input, &options(table, Format::Markdown)).map_err(|err| err.to_string());
+        assert!(
+            got.as_ref().is_err_and(|err| err.starts_with(want)),
+            "{name}: {got:?}"
+        );
+    }
+
+    #[test]
+    fn floors_verdicts_and_units_that_dont_fit_stop_the_report() {
+        let cases = [
+            (
+                "negative floor",
+                row("a", "m", 1.0, &json!({"noise_floor": -0.1})),
+                Table::Values,
+                "line 1: noise_floor is negative or not a number",
+            ),
+            (
+                "regression without win",
+                row("a", "m", 1.0, &json!({"before": 1.0, "regression": "kept"})),
+                Table::Ab,
+                "line 1: regression and win come as a pair",
+            ),
+            (
+                "win without regression",
+                row("a", "m", 1.0, &json!({"before": 1.0, "win": "win"})),
+                Table::Ab,
+                "line 1: regression and win come as a pair",
+            ),
+            (
+                "versus in two units",
+                [
+                    row("s", "m", 1.0, &json!({})),
+                    row(
+                        "x",
+                        "m",
+                        2.0,
+                        &json!({"unit": "batch", "versus": "s", "job": "j", "alternative": "a"}),
+                    ),
+                ]
+                .join("\n"),
+                Table::Versus,
+                "x is per batch and its subject s is per record, so they can't be compared",
+            ),
+        ];
+        for (name, input, table, want) in cases {
+            assert_fails(name, &input, table, want);
+        }
     }
 
     #[test]
