@@ -82,6 +82,20 @@ Run it with `cargo bench --bench instr -- --default-tool=perf`, and inside `task
 
 Under glibc malloc the counted process runs with `glibc.malloc.tcache_count=4096` and checks it did. `Allocator::Glibc { tcache }` sets another count.
 
+## Reports
+
+The `BENCH_ROW` JSON lines are the standard output and don't change. The `bench-report` command is the opt-in: it reads `result` rows, the ones that have a metric's `value` for one operation, and prints markdown or HTML tables.
+
+```sh
+cargo run -p bench-harness --bin bench-report -- --table ab --format html --page rows.jsonl
+```
+
+- `--table values`: a line an arm, with each metric's value and noise floor.
+- `--table ab`: each row with a `before` base, its change and range, the workload's control, and the regression and win verdicts.
+- `--table versus`: each job against what a developer would otherwise use, as the geometric mean of the ratios.
+
+`--format html` writes a fragment to embed, and `--page` makes it a whole page. `-` reads stdin, and input over 64 MiB is refused. The `report` module docs list the fields each table reads, and `report::render` does the same from Rust.
+
 ## Licence
 
 Apache-2.0.

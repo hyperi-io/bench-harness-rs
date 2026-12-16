@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 
 use crate::arm::Meta;
 
+/// What starts every row line, ahead of its JSON object.
+pub const ROW_PREFIX: &str = "BENCH_ROW ";
+
 /// The file a run collects each arm's observed row in, because Gungraun captures a perf run's stdout.
 pub const ROWS_VAR: &str = "BENCH_ROWS_FILE";
 
@@ -56,7 +59,7 @@ pub fn line(m: &Meta, workload: &str, class: &str, record: &str, extra: Value) -
     if let (Some(row), Value::Object(extra)) = (row.as_object_mut(), extra) {
         row.extend(extra);
     }
-    format!("BENCH_ROW {row}")
+    format!("{ROW_PREFIX}{row}")
 }
 
 /// `row` and its newline in one write, so rows from two processes never share a line.
