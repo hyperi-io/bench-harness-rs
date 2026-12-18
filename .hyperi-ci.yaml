@@ -21,6 +21,13 @@ test:
   coverage: false
   rust:
     nextest: true
+  full:
+    rust:
+      # These two need a pinned CPU mask and the environment config() sets, so they run by hand
+      # on a bench host with the command in their #[ignore] reason.
+      skip:
+      - a_pinned_run_pins_warms_and_reads_each_masked_cpu
+      - a_warm_read_counts_parked_threads_too
 build:
   enabled: true
   strategies:
