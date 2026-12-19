@@ -35,6 +35,9 @@ build:
   rust:
     features: all
     targets: []
+    # bench-report only renders reports, so it builds for any x86-64 CPU and needs no floor guard.
+    cpu_floor:
+      enabled: false
 release:
   enabled: true
   channel: alpha
