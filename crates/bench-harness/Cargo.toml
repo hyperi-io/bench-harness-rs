@@ -8,7 +8,7 @@
 
 [package]
 name = "bench-harness"
-description = "Instruction-count benches on Gungraun with checked work, setup kept out of the count, pinned CPUs and per-row noise"
+description = "Instruction-count bench harness for Rust, on Gungraun. A run fails when it measured the wrong work or the wrong CPU."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
