@@ -1,25 +1,22 @@
 # bench-harness
 
-Instruction-count benches you can trust, on top of [Gungraun](https://github.com/gungraun/gungraun).
+Instruction-count bench harness for Rust, on Gungraun. A run fails when it measured the wrong work or the wrong CPU.
 
-Gungraun counts instructions. It doesn't check the bench did the work, that setup stayed out of the count, or that the CPU was quiet. bench-harness does, and fails the run when any of it is wrong.
+[![Build Status](https://github.com/hyperi-io/bench-harness-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hyperi-io/bench-harness-rs/actions)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green)](https://www.apache.org/licenses/LICENSE-2.0)
 
-It started as Derek's own Gungraun-based bench harness, was made generic across HyperI's Rust projects, and is now generic for any Rust project.
+[Gungraun](https://github.com/gungraun/gungraun) counts instructions. bench-harness makes sure it counted the work you meant.
 
-## What it adds over Gungraun
+- Each run checks its work against a committed digest.
+- Setup stays out of the count.
+- Threads are pinned, and a stray or moved thread fails the run.
+- Each row records how noisy the CPU was.
 
-- Work proof by digest. Every iteration returns a digest of what it made, and teardown checks the run sum against one committed digest times N. A per-iteration fold catches digests that cancel out. An arm that does no work or the wrong work fails.
-- Setup out of the count. Fixtures are read and plans built before counting starts, and the case is freed after it stops. A warm iteration under the instruction counter runs first, then the arm's reset, checked against a declared state digest.
-- Checked pinning. The affinity mask is cut to one logical CPU a physical core, and on a hybrid host to P-cores, and the driver and worker threads are pinned to what's left. Each pin is read back, and every iteration notes its CPU, so a thread that moved fails the run.
-- Thread checks. The threads setup starts are named, and teardown fails on any other thread, or a reused thread id.
-- Noise per row. Each row has the `/proc/stat` ticks of every pinned CPU and its SMT sibling across the run, and the host, CPU model and kernel it ran on.
-- A perf-event counter for the warm iteration on every thread, PMU-aware on hybrid hosts.
-- The proof bench. `benches/proof.rs` shows teardown is outside the count, setup is outside the count (`setup_only::bare` and `setup_only::burnt` must read the same), and the thread set is what was declared.
-- Structured rows. An inventory row an arm is written before anything runs, and an observed row an arm after. The crate docs list the fields.
+More on [what a run checks](docs/checks.md).
 
-## Linux only
+bench-harness started as Derek's own Gungraun-based bench harness, was made generic across HyperI's Rust projects, and is now generic for any Rust project.
 
-Measured runs need Linux: affinity, `/proc`, `/sys` and perf events. Elsewhere it builds and runs unpinned, and records no rows.
+Gungraun (iai-callgrind before its rename) has been Derek's go-to bench tool for years. A big thank you to [its maintainers](https://github.com/gungraun/gungraun).
 
 ## Using it
 
@@ -30,7 +27,7 @@ Take it by git rev in your bench crate's dev-dependencies, inside your own works
 bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "<sha>" }
 ```
 
-A bench declares its arms, builds the one a bench id names in setup, and hands `run` to Gungraun:
+A bench declares its arms, builds the one a bench id names in setup, and hands `run` to Gungraun. Take each digest from an independent source, such as the reference tool's output. For a complete bench you can run, see [the proof bench](crates/bench-harness/benches/proof.rs).
 
 ```rust
 use bench_harness::{Allocator, Arm, Case, Done, case, config, gungraun, run, select, teardown};
@@ -68,34 +65,21 @@ main!(
 );
 ```
 
-Run it with `cargo bench --bench instr -- --default-tool=perf`, and inside `taskset -c <cpus>` to pick the CPUs. An arm with worker threads needs two physical cores left after the cut.
+Run it with `cargo bench --bench instr -- --default-tool=perf`, inside `taskset -c <cpus>` to pick the CPUs. It runs on Linux only.
 
-## Environment
-
-| Variable | Set by | What it does |
-|---|---|---|
-| `BENCH_ROWS_FILE` | you | Where observed rows go. Set it and the run must pin and read `/proc/stat`. |
-| `BENCH_FIXTURES` | you, else `config` | The corpus directory. Else a `corpus` directory beside the executable, else the checkout under cargo. |
-| `BENCH_HARNESS_MEM_MB` | your runner | The memory granted to the job in MiB. The slice cap is a quarter of it, else of the cgroup's `memory.max`, else of `MemAvailable`. |
-| `BENCH_N` | you | Replaces every arm's iteration count for a diagnosis run. Its rows are marked and are no gate result. |
-| `BENCH_BUILD_CLASS` | you | The `build_class` rows carry, `bench` by default. |
-
-Under glibc malloc the counted process runs with `glibc.malloc.tcache_count=4096` and checks it did. `Allocator::Glibc { tcache }` sets another count.
+More on [running it](docs/running.md), its environment variables included.
 
 ## Reports
 
-The `BENCH_ROW` JSON lines are the standard output and don't change. The `bench-report` command is the opt-in: it reads `result` rows, the ones that have a metric's `value` for one operation, and prints markdown or HTML tables.
+The `bench-report` command turns `result` rows, a metric's value for one operation, into Markdown or HTML tables. It prints each arm's values, an A/B against a base, or each job against what you'd otherwise use. More on [reports](docs/reports.md).
 
-```sh
-cargo run -p bench-harness --bin bench-report -- --table ab --format html --page rows.jsonl
-```
+## Docs and help
 
-- `--table values`: a line an arm, with each metric's value and noise floor.
-- `--table ab`: each row with a `before` base, its change and range, the workload's control, and the regression and win verdicts.
-- `--table versus`: each job against what a developer would otherwise use, as the geometric mean of the ratios.
+- [What a run checks](docs/checks.md)
+- [Running it](docs/running.md)
+- [Reports](docs/reports.md)
+- Every field a row has is in the crate docs (`cargo doc -p bench-harness --open`).
 
-`--format html` writes a fragment to embed, and `--page` makes it a whole page. `-` reads stdin, and input over 64 MiB is refused. The `report` module docs list the fields each table reads, and `report::render` does the same from Rust.
+Questions and bugs go to [the issues](https://github.com/hyperi-io/bench-harness-rs/issues). [CONTRIBUTING.md](CONTRIBUTING.md) covers pull requests.
 
-## Licence
-
-Apache-2.0.
+bench-harness is [Apache-2.0](LICENSE).
