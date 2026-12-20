@@ -30,6 +30,8 @@ test:
       skip:
       - a_pinned_run_pins_warms_and_reads_each_masked_cpu
       - a_warm_read_counts_parked_threads_too
+      # Builds from the local registry cache with no network and counts under perf.
+      - a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere
 build:
   enabled: true
   strategies:

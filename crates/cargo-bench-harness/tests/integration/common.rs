@@ -1,0 +1,221 @@
+// Project:   bench-harness
+// File:      crates/cargo-bench-harness/tests/integration/common.rs
+// Purpose:   Scratch dirs, git repos and stand-in programs for the bundle tests
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! Scratch dirs, git repos with old commit times, and a stand-in `cargo`.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cargo_bench_harness::bundle::Tools;
+
+/// Every commit's time, older than any build, so a kept archive time would look stale.
+pub const OLD: &str = "2001-01-01T00:00:00Z";
+
+/// A directory of one test's own, removed when it drops.
+pub struct Scratch(PathBuf);
+
+impl Scratch {
+    /// A fresh directory named for `test` and this process.
+    pub fn new(test: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("cargo-bench-harness-{test}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).expect("make the scratch dir");
+        Self(dir.canonicalize().expect("the scratch dir's real path"))
+    }
+
+    /// `name` inside it.
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// Runs git in `repo` with a test identity, old times and no hooks or signing, and returns stdout.
+pub fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .envs([
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+            ("GIT_AUTHOR_DATE", OLD),
+            ("GIT_COMMITTER_DATE", OLD),
+        ])
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A new repo at `dir`.
+pub fn init_repo(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).expect("make the repo dir");
+    git(dir, &["init", "-q", "-b", "main"]);
+    dir.to_path_buf()
+}
+
+/// Writes each `(path, text)` under `root`.
+pub fn write(root: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("make the parent");
+        fs::write(&path, text).expect("write the file");
+    }
+}
+
+/// Writes `files`, commits everything, and returns the commit id.
+pub fn commit(repo: &Path, files: &[(&str, &str)]) -> String {
+    write(repo, files);
+    git(repo, &["add", "-A"]);
+    git(
+        repo,
+        &["commit", "-q", "--allow-empty", "-m", "fix: a revision"],
+    );
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+/// Writes the revision's marker into `BENCH_OUT`, so each side's output differs.
+pub const MARKER_BUILD: &str = r#"cat marker > "$BENCH_OUT/rows""#;
+
+/// A `bench:` block with fixtures and one command source, `rows`, built by `build` under `sh`.
+pub fn command_block(build: &str) -> String {
+    format!(
+        "bench:\n  version: 1\n  fixtures: fixtures\n  sources:\n    - kind: command\n      \
+         name: rows\n      build: [sh, -c, '{}']\n      run: [cat, rows]\n",
+        build.replace('\'', "''")
+    )
+}
+
+/// Commits a revision whose marker and fixture are `marker`, with `config` as its
+/// `.hyperi-ci.yaml` when given.
+pub fn side_commit(repo: &Path, marker: &str, config: Option<&str>) -> String {
+    let fixture = format!("fixture {marker}");
+    let mut files = vec![("marker", marker), ("fixtures/input.txt", fixture.as_str())];
+    if let Some(config) = config {
+        files.push((".hyperi-ci.yaml", config));
+    }
+    commit(repo, &files)
+}
+
+/// Writes an executable shell script.
+pub fn script(path: &Path, body: &str) -> PathBuf {
+    fs::create_dir_all(path.parent().expect("a parent")).expect("make the parent");
+    fs::write(path, format!("#!/bin/sh\n{body}")).expect("write the script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    path.to_path_buf()
+}
+
+/// A stand-in `cargo` in `dir/bin`, steered by files in `dir`: `metadata.json` is what
+/// `cargo metadata` prints, `install-fails` fails `cargo install`, each call's arguments are
+/// appended to `calls`, and `install-pwd` holds where the last install ran. `bench` writes an
+/// "executable" holding the `GUNGRAUN_RUNNER` it saw, as gungraun's `option_env!` would bake it in.
+pub fn fake_cargo(dir: &Path) -> PathBuf {
+    let control = dir.display();
+    script(
+        &dir.join("bin").join("cargo"),
+        &format!(
+            r#"echo "$*" >> "{control}/calls"
+case "$1" in
+  metadata)
+    [ -f "{control}/metadata.json" ] || exit 1
+    cat "{control}/metadata.json" ;;
+  install)
+    echo "$PWD" > "{control}/install-pwd"
+    while [ $# -gt 0 ]; do
+      case "$1" in --version) version=$2 ;; --root) root=$2 ;; esac
+      shift
+    done
+    if [ -f "{control}/install-fails" ]; then echo boom >&2; exit 101; fi
+    mkdir -p "$root/bin"
+    printf '#!/bin/sh\necho "gungraun-runner %s"\n' "$version" > "$root/bin/gungraun-runner"
+    chmod +x "$root/bin/gungraun-runner" ;;
+  bench)
+    while [ $# -gt 0 ]; do
+      case "$1" in --bench) target=$2 ;; esac
+      shift
+    done
+    printf '%s' "${{GUNGRAUN_RUNNER-unset}}" > "$PWD/bench-exe"
+    printf '{{"executable":"%s","target":{{"name":"%s"}}}}\n' "$PWD/bench-exe" "$target" ;;
+  tree) ;;
+  *) exit 1 ;;
+esac
+"#
+        ),
+    )
+}
+
+/// `cargo metadata` output with `resolved` gungraun versions in the resolve graph, and
+/// `unresolved` ones listed but outside it, as an optional dependency is with its feature off.
+pub fn metadata(resolved: &[&str], unresolved: &[&str]) -> String {
+    let mut packages =
+        vec![serde_json::json!({"id": "serde-1", "name": "serde", "version": "1.0.0"})];
+    let mut nodes = vec![serde_json::json!({"id": "serde-1"})];
+    for version in resolved.iter().chain(unresolved) {
+        packages.push(serde_json::json!({
+            "id": format!("g-{version}"), "name": "gungraun", "version": version,
+        }));
+    }
+    for version in resolved {
+        nodes.push(serde_json::json!({ "id": format!("g-{version}") }));
+    }
+    serde_json::json!({ "packages": packages, "resolve": { "nodes": nodes } }).to_string()
+}
+
+/// The real programs, with `cargo` replaced when given and `$CARGO_HOME` at `cargo_home`.
+pub fn tools(cargo: Option<PathBuf>, cargo_home: &Path) -> Tools {
+    let mut tools = Tools::from_env();
+    if let Some(cargo) = cargo {
+        tools.cargo = cargo;
+    }
+    tools.cargo_home = cargo_home.to_path_buf();
+    tools
+}
+
+/// The `Cargo.lock` text naming each `(name, version)` from the registry.
+pub fn lock(packages: &[(&str, &str)]) -> String {
+    let blocks: Vec<String> = packages
+        .iter()
+        .map(|(name, version)| {
+            format!(
+                "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+            )
+        })
+        .collect();
+    format!("version = 4\n\n{}", blocks.join("\n"))
+}
+
+/// Every `.bench-src*` directory left in `repo`.
+pub fn leftovers(repo: &Path) -> Vec<String> {
+    fs::read_dir(repo)
+        .expect("read the repo")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".bench-src"))
+        .collect()
+}

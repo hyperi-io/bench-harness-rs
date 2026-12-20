@@ -14,11 +14,14 @@
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
+
+use crate::bundle::{self, Request, Tools};
+use crate::git::Git;
 
 const EXIT_CODES: &str = "\
 Exit codes:
@@ -481,12 +484,30 @@ const fn name(command: &Command) -> &'static str {
     }
 }
 
+/// What a finished command prints: JSON for `-o json`, text for a person, the bare value for `-q`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Done {
+    /// The JSON document.
+    pub json: Value,
+    /// The text.
+    pub text: String,
+    /// The one value a pipe wants.
+    pub bare: String,
+}
+
 /// Run the parsed command.
 ///
 /// # Errors
 ///
-/// Every subcommand, until it is built, fails with exit 1 and says so.
-pub fn run(cli: &Cli) -> Result<(), Failure> {
+/// The command fails, or isn't built in this version, which fails with exit 1 and says so.
+pub fn run(cli: &Cli) -> Result<Done, Failure> {
+    if let Command::Ab(Ab {
+        command: Some(AbCommand::Build(build)),
+        ..
+    }) = &cli.command
+    {
+        return ab_build(&cli.global, build);
+    }
     let command = name(&cli.command);
     Err(Failure {
         exit: Exit::Failed,
@@ -494,6 +515,100 @@ pub fn run(cli: &Cli) -> Result<(), Failure> {
         input: json!({ "command": command }),
         suggestion: "run `cargo bench-harness --help` for what this version does".to_owned(),
         retryable: false,
+    })
+}
+
+/// `path` made absolute with its `.` and `..` resolved by name, as Python's `os.path.abspath` does.
+fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+    let mut clean = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        match part {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            other => clean.push(other),
+        }
+    }
+    Ok(clean)
+}
+
+/// `ab build`: the repo holding the working directory, built into `--out`.
+fn ab_build(global: &Global, build: &AbBuild) -> Result<Done, Failure> {
+    let failed = |message: String| Failure {
+        exit: Exit::Failed,
+        message,
+        input: json!({ "command": "ab build", "before": build.before, "after": build.after }),
+        suggestion: "fix what the message names, then run it again".to_owned(),
+        retryable: false,
+    };
+    let tools = Tools::from_env();
+    let here =
+        std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
+    let repo = Git::top_level(&tools.git, &here)
+        .ok_or_else(|| failed(format!("{} isn't inside a git repository", here.display())))?;
+    let out =
+        absolute(&build.out).map_err(|why| failed(format!("{}: {why}", build.out.display())))?;
+    let repo_name = bundle::name_of(&repo);
+    if !build.force
+        && let Some(why) = bundle::holds_another(&out, &repo_name, &build.before, &build.after)
+    {
+        return Err(Failure {
+            exit: Exit::Conflict,
+            message: why,
+            input: json!({ "command": "ab build", "out": out }),
+            suggestion: "pass --force to replace it, or name another --out".to_owned(),
+            retryable: false,
+        });
+    }
+    let request = Request {
+        repo: &repo,
+        before: &build.before,
+        after: &build.after,
+        out: &out,
+        build_floor: build.build_floor,
+        recheck: build.recheck,
+    };
+    let quiet = global.quiet;
+    let progress = |line: &str| {
+        if !quiet {
+            eprintln!("ab build: {line}");
+        }
+    };
+    let sides = if build.dry_run {
+        bundle::plan(&tools, &request)
+    } else {
+        bundle::build(&tools, &request, &progress)
+    }
+    .map_err(|why| failed(why.0))?;
+    let listed: Vec<Value> = sides
+        .iter()
+        .map(|side| {
+            json!({
+                "name": side.name, "rev": side.rev, "commit": side.commit, "src_dir": side.src_dir,
+                "overlay_to": side.overlay_to, "generated_lock": !side.generated_lock.is_empty(),
+                "dirty": side.snapshot.as_ref().map(|snapshot| snapshot.dirty),
+            })
+        })
+        .collect();
+    let verb = if build.dry_run {
+        "would build"
+    } else {
+        "built"
+    };
+    let mut lines = vec![format!(
+        "{verb} {} side(s) into {}",
+        sides.len(),
+        out.display()
+    )];
+    lines.extend(sides.iter().map(|side| {
+        let short = side.commit.get(..12).unwrap_or(&side.commit);
+        format!("  {:<15} {} {short}", side.name, side.rev)
+    }));
+    Ok(Done {
+        json: json!({ "out": out, "dry_run": build.dry_run, "sides": listed }),
+        text: lines.join("\n"),
+        bare: out.display().to_string(),
     })
 }
 
@@ -525,7 +640,14 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         }
     });
     match run(&cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(done) => {
+            match (cli.global.quiet, output) {
+                (true, _) => println!("{}", done.bare),
+                (false, Output::Json) => println!("{}", done.json),
+                (false, Output::Text) => println!("{}", done.text),
+            }
+            ExitCode::SUCCESS
+        }
         Err(failure) => {
             match output {
                 Output::Json => println!("{}", failure.json()),
@@ -670,7 +792,7 @@ mod tests {
     fn an_unbuilt_subcommand_fails_with_a_structured_error() {
         for (line, command) in [
             ("ab --base v1", "ab"),
-            ("ab build --before v1 --out b", "ab build"),
+            ("host check", "host check"),
             ("micro list exe", "micro list"),
             ("remote --host quiet -- ab --base v1", "remote"),
         ] {
