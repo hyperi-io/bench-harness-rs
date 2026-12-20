@@ -11,7 +11,8 @@
 //! known number of instructions, so equal counts show teardown is outside the count. `plain::threads`
 //! starts two named threads in setup, the set `strace -f -e trace=clone,clone3` must show.
 //! `plain::out` puts its output through the sink and `plain::out_sink` replays it, so the two report
-//! one call schedule and the inventory names the pair and the view.
+//! one call schedule and the inventory names the pair and the view. `out` does no work beyond its
+//! sink calls, so `out` less `out_sink` is minus the cost of the replay's walk of its call table.
 //! `setup_only::bare` and `setup_only::burnt` run one empty iteration in perf's direct mode, and
 //! `burnt`'s setup burns `BURN` instructions. Two counts more than 256 apart mean setup leaked into
 //! the interval, and a reader such as `hyperi-ci bench` leaves that run unconfirmed.
@@ -74,8 +75,8 @@ fn sum_arm() -> Arm {
     .interference_sensitive(false)
 }
 
-/// One record and one stream chunk an iteration through the sink, behind a declared view, so `out`
-/// less `out-sink` is the arm's own work and both rows report one call schedule.
+/// One record and one stream chunk an iteration through the sink, behind a declared view, and
+/// nothing else, so the pair shows what the replay adds over the arm's own sink calls.
 fn out_arm() -> Arm {
     Arm::sunk("out", N, || {
         select(b"proof");
