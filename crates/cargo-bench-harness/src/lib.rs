@@ -13,8 +13,10 @@
 //! `bench:` block, and [`run_record`] merges one side's records per arm. [`bundle`] builds two
 //! revisions into a portable bundle and reads one back, through [`git`], [`cargo`] and [`runner`].
 //! [`host`] checks the host under [`lock`]'s host lock, and [`group`] runs a child in a process
-//! group a timeout or a signal kills whole.
+//! group a timeout or a signal kills whole. [`ab`] measures a bundle or a prebuilt pair through
+//! [`run`] and judges every arm with the verdict module.
 
+pub mod ab;
 pub mod bundle;
 pub mod cargo;
 pub mod cli;
@@ -23,5 +25,6 @@ pub mod group;
 pub mod host;
 pub mod lock;
 pub mod parse;
+pub mod run;
 pub mod run_record;
 pub mod runner;

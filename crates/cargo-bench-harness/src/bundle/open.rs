@@ -33,6 +33,39 @@ pub const GUNGRAUN_ARGS: [&str; 3] = ["--bench", "--default-tool=perf", "--outpu
 /// Where a bench reads its fixtures from.
 pub const FIXTURES_ENV: &str = "BENCH_FIXTURES";
 
+/// The command that runs a saved gungraun bench: homed at `home`, under `workspace_root`, with
+/// `runner` first on PATH and `fixtures` as `BENCH_FIXTURES`.
+///
+/// # Errors
+///
+/// `home` can't be made, or PATH can't take the runner's directory.
+pub fn gungraun_command(
+    binary: &Path,
+    home: &Path,
+    workspace_root: &Path,
+    runner: &Path,
+    fixtures: &Path,
+) -> io::Result<Command> {
+    fs::create_dir_all(home)?;
+    let mut path = vec![runner.parent().unwrap_or(workspace_root).to_path_buf()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let path: OsString =
+        std::env::join_paths(path).map_err(|why| io::Error::other(why.to_string()))?;
+    let mut command = Command::new(binary);
+    command
+        .args(GUNGRAUN_ARGS)
+        .arg("--home")
+        .arg(home)
+        .arg("--workspace-root")
+        .arg(workspace_root)
+        .env(FIXTURES_ENV, fixtures)
+        .env("PATH", path)
+        .env(RUNNER_ENV, runner);
+    Ok(command)
+}
+
 /// One side of a bundle, checked.
 #[derive(Clone, Debug)]
 pub struct OpenSide {
@@ -107,24 +140,7 @@ impl OpenSide {
 
     /// A saved gungraun bench, homed at `home`, with `runner` first on PATH.
     fn gungraun(&self, binary: &Path, home: &Path, runner: &Path) -> io::Result<Command> {
-        fs::create_dir_all(home)?;
-        let mut path = vec![runner.parent().unwrap_or(&self.dir).to_path_buf()];
-        path.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
-        let path: OsString =
-            std::env::join_paths(path).map_err(|why| io::Error::other(why.to_string()))?;
-        let mut command = Command::new(binary);
-        command
-            .args(GUNGRAUN_ARGS)
-            .arg("--home")
-            .arg(home)
-            .arg("--workspace-root")
-            .arg(&self.dir)
-            .env(FIXTURES_ENV, self.fixtures()?)
-            .env("PATH", path)
-            .env(RUNNER_ENV, runner);
-        Ok(command)
+        gungraun_command(binary, home, &self.dir, runner, &self.fixtures()?)
     }
 
     /// The command that runs gungraun source `name`'s saved bench.

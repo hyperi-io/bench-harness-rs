@@ -15,9 +15,11 @@
     reason = "a test fails by panicking, helpers included"
 )]
 
+mod ab;
 mod bundle;
 mod cli;
 mod common;
+mod compare;
 mod extract;
 mod host;
 mod runner;

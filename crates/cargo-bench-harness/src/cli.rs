@@ -13,6 +13,7 @@
 //! prompts.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -21,11 +22,13 @@ use std::time::Duration;
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
+use crate::ab::{self, AbError, Measure, Prebuilt, Report};
 use crate::bundle::{self, Request, Tools};
 use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
 use crate::lock::{lock_path, parse_duration};
+use crate::run::output;
 
 const EXIT_CODES: &str = "\
 Exit codes:
@@ -125,6 +128,27 @@ pub struct Ab {
 pub enum AbCommand {
     /// Build a portable bundle of two revisions, and floor and recheck rebuilds on request
     Build(AbBuild),
+    /// Measure a bundle built before, every side it holds, and judge every arm
+    Run(AbRunBundle),
+}
+
+/// `ab run`.
+#[derive(Debug, Args)]
+pub struct AbRunBundle {
+    /// The bundle directory
+    pub dir: PathBuf,
+    /// The arms shown, a `GUNGRAUN_FILTER` pattern. Their sink-only arms and controls are measured too
+    #[arg(long, value_name = "PATTERN")]
+    pub filter: Option<String>,
+    /// The ABBA blocks, each two reads a side
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    pub blocks: u16,
+    /// The host and its lock.
+    #[command(flatten)]
+    pub host: Pinning,
+    /// Measure without the host check, which the run records
+    #[arg(long)]
+    pub no_host_check: bool,
 }
 
 /// A measured A/B: two revisions built in one path, or a prebuilt pair.
@@ -148,6 +172,15 @@ pub struct AbRun {
     /// A prebuilt pair's fixtures, else the bench: block's
     #[arg(long, value_name = "DIR", requires = "exe")]
     pub fixtures: Option<PathBuf>,
+    /// A prebuilt pair's harness proof bench, without which its run is unconfirmed
+    #[arg(long, value_name = "PATH", requires = "exe")]
+    pub proof: Option<PathBuf>,
+    /// Where the bundle and the run go, else target/bench-harness/ab under the repo
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    /// The ABBA blocks, each two reads a side
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    pub blocks: u16,
     /// Which arms and which bench.
     #[command(flatten)]
     pub select: Select,
@@ -503,6 +536,10 @@ const fn name(command: &Command) -> &'static str {
             command: Some(AbCommand::Build(_)),
             ..
         }) => "ab build",
+        Command::Ab(Ab {
+            command: Some(AbCommand::Run(_)),
+            ..
+        }) => "ab run",
         Command::Ab(_) => "ab",
         Command::Host(Host::Check(_)) => "host check",
         Command::Callgrind(_) => "callgrind",
@@ -531,15 +568,18 @@ pub struct Done {
 ///
 /// The command fails, or isn't built in this version, which fails with exit 1 and says so.
 pub fn run(cli: &Cli) -> Result<Done, Failure> {
-    if let Command::Ab(Ab {
-        command: Some(AbCommand::Build(build)),
-        ..
-    }) = &cli.command
-    {
-        return ab_build(&cli.global, build);
-    }
-    if let Command::Host(Host::Check(args)) = &cli.command {
-        return host_check(args);
+    match &cli.command {
+        Command::Ab(Ab {
+            command: Some(AbCommand::Build(build)),
+            ..
+        }) => return ab_build(&cli.global, build),
+        Command::Ab(Ab {
+            command: Some(AbCommand::Run(args)),
+            ..
+        }) => return ab_run_bundle(args),
+        Command::Ab(Ab { command: None, run }) => return ab_exploratory(&cli.global, run),
+        Command::Host(Host::Check(args)) => return host_check(args),
+        _ => {}
     }
     let command = name(&cli.command);
     Err(Failure {
@@ -606,6 +646,191 @@ fn host_check(args: &HostCheck) -> Result<Done, Failure> {
         text,
         bare: cpus.join(","),
     })
+}
+
+/// An A/B's failure: a missing bundle is not found, a held lock or a foreign `--out` a conflict.
+fn ab_failure(why: &AbError, input: Value) -> Failure {
+    let (exit, suggestion) = match why {
+        AbError::Failed(_) => (
+            Exit::Failed,
+            "fix what the message names, then run it again",
+        ),
+        AbError::NotFound(_) => (Exit::NotFound, "build a bundle with `ab build`, or name it"),
+        AbError::Conflict(_) => (
+            Exit::Conflict,
+            "wait for the other run or raise --lock-wait, or name another --out",
+        ),
+        AbError::Interrupted(signal) => (Exit::Interrupted(*signal), "run it again"),
+    };
+    Failure {
+        exit,
+        message: why.to_string(),
+        input,
+        suggestion: suggestion.to_owned(),
+        retryable: matches!(exit, Exit::Conflict | Exit::Interrupted(_)),
+    }
+}
+
+/// How a measured A/B measures: the host check unless `--no-host-check`, which exploratory mode
+/// allows and the run record names.
+fn measure_of(
+    host: &Pinning,
+    no_host_check: bool,
+    filter: Option<&String>,
+    blocks: u16,
+) -> Measure {
+    Measure {
+        filter: filter.cloned(),
+        blocks: usize::from(blocks),
+        host: (!no_host_check).then(|| Plan {
+            cpus: host.cpus.clone(),
+            load_ceiling: host::LOAD_CEILING,
+            wait: host::WAIT,
+            warm: host::WARM,
+        }),
+        lock_wait: host.lock_wait,
+    }
+}
+
+/// A finished run as the command prints it. A failed row fails the command, its run written.
+fn report_done(report: &Report, command: &str) -> Result<Done, Failure> {
+    let rows: Vec<Value> = report
+        .outcome
+        .lines
+        .iter()
+        .zip(&report.outcome.extras)
+        .map(|(line, extra)| output::verdict_line(line, extra))
+        .collect();
+    let table = report.dir.join("table.md");
+    if report.outcome.failed > 0 {
+        return Err(Failure {
+            exit: Exit::Failed,
+            message: format!(
+                "{} row(s) failed, written to {}",
+                report.outcome.failed,
+                table.display()
+            ),
+            input: json!({ "command": command, "run_dir": report.dir }),
+            suggestion: "read the failed rows' status, fix what they name, then run it again"
+                .to_owned(),
+            retryable: false,
+        });
+    }
+    for warning in &report.outcome.warnings {
+        eprintln!("{command}: {warning}");
+    }
+    Ok(Done {
+        json: json!({ "run_dir": report.dir, "run": report.record, "rows": rows }),
+        text: format!(
+            "{}\nrun written to {}",
+            output::table(&report.outcome).trim_end(),
+            report.dir.display()
+        ),
+        bare: report.dir.display().to_string(),
+    })
+}
+
+/// `ab run DIR`: a bundle built before, measured and judged.
+fn ab_run_bundle(args: &AbRunBundle) -> Result<Done, Failure> {
+    let input = json!({ "command": "ab run", "dir": args.dir });
+    let interrupt = Interrupt::install().map_err(|why| {
+        ab_failure(
+            &AbError::Failed(format!("signal handlers: {why}")),
+            input.clone(),
+        )
+    })?;
+    let dir = absolute(&args.dir)
+        .map_err(|why| ab_failure(&AbError::Failed(why.to_string()), input.clone()))?;
+    let how = measure_of(
+        &args.host,
+        args.no_host_check,
+        args.filter.as_ref(),
+        args.blocks,
+    );
+    let report =
+        ab::run_bundle(&dir, &how, &interrupt).map_err(|why| ab_failure(&why, input.clone()))?;
+    report_done(&report, "ab run")
+}
+
+/// `ab`: two revisions built into a bundle and measured, or a prebuilt pair measured.
+fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
+    let input = json!({ "command": "ab" });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    if args.select.package.is_some() || args.select.features.is_some() {
+        return Err(failed(
+            "-p and --features aren't built in this version: the bench: block names the sources"
+                .to_owned(),
+        ));
+    }
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let tools = Tools::from_env();
+    let here =
+        std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
+    let repo = Git::top_level(&tools.git, &here);
+    let base_dir = repo.clone().unwrap_or_else(|| here.clone());
+    let out = match &args.out {
+        Some(out) => absolute(out).map_err(|why| failed(format!("{}: {why}", out.display())))?,
+        None => base_dir.join("target").join("bench-harness").join("ab"),
+    };
+    let how = measure_of(
+        &args.host,
+        args.no_host_check,
+        args.select.filter.as_ref(),
+        args.blocks,
+    );
+    let report = if let (Some(exe), Some(against)) = (&args.exe, &args.against) {
+        let path = |path: &PathBuf| {
+            absolute(path).map_err(|why| failed(format!("{}: {why}", path.display())))
+        };
+        let pair = Prebuilt {
+            exe: path(exe)?,
+            against: path(against)?,
+            runner: args.runner.as_ref().map(path).transpose()?,
+            fixtures: args.fixtures.as_ref().map(path).transpose()?,
+            proof: args.proof.as_ref().map(path).transpose()?,
+            source: args
+                .select
+                .bench
+                .clone()
+                .unwrap_or_else(|| "instr".to_owned()),
+            repo: base_dir,
+        };
+        ab::run_prebuilt(&pair, &out, &how, &interrupt)
+    } else {
+        let repo = repo
+            .ok_or_else(|| failed(format!("{} isn't inside a git repository", here.display())))?;
+        let base = args.base.as_deref().unwrap_or("HEAD");
+        let foreign = fs::read_dir(&out).is_ok_and(|mut entries| entries.next().is_some())
+            && !out.join(bundle::SIDES[0]).join(bundle::MANIFEST).is_file();
+        if foreign {
+            return Err(ab_failure(
+                &AbError::Conflict(format!(
+                    "{} holds something other than a bundle",
+                    out.display()
+                )),
+                input,
+            ));
+        }
+        let request = Request {
+            repo: &repo,
+            before: base,
+            after: args.head.as_deref().unwrap_or(bundle::WORKTREE),
+            out: &out,
+            build_floor: args.build_floor,
+            recheck: args.recheck,
+        };
+        let quiet = global.quiet;
+        let progress = |line: &str| {
+            if !quiet {
+                eprintln!("ab: {line}");
+            }
+        };
+        bundle::build(&tools, &request, &progress).map_err(|why| failed(why.0))?;
+        ab::run_bundle(&out, &how, &interrupt)
+    }
+    .map_err(|why| ab_failure(&why, input.clone()))?;
+    report_done(&report, "ab")
 }
 
 /// `path` made absolute with its `.` and `..` resolved by name, as Python's `os.path.abspath` does.

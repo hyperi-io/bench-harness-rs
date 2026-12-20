@@ -218,7 +218,7 @@ fn python_number(number: &serde_json::Number) -> String {
 
 /// A value as Python's `str` writes it, for a fingerprint: a string as is, anything else as its
 /// `repr`.
-fn python_str(value: &Value) -> String {
+pub(crate) fn python_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         other => python_repr(other),
@@ -277,7 +277,7 @@ fn python_repr(value: &Value) -> String {
 
 /// A value as Python's `json.dumps` writes it by default: `", "` and `": "` between items, and
 /// anything past ASCII escaped.
-fn python_json(value: &Value) -> String {
+pub(crate) fn python_json(value: &Value) -> String {
     match value {
         Value::Number(number) => python_number(number),
         Value::String(text) => {

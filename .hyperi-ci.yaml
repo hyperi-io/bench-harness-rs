@@ -32,6 +32,7 @@ test:
       - a_warm_read_counts_parked_threads_too
       # Builds from the local registry cache with no network and counts under perf.
       - a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere
+      - ab_measures_the_harness_proof_bench_from_a_bundle
 build:
   enabled: true
   strategies:
