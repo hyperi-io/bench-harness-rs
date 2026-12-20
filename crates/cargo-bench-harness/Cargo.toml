@@ -23,10 +23,14 @@ publish = false
 bench-harness = { path = "../bench-harness" }
 clap = { workspace = true }
 csv = { workspace = true }
+jiff = { workspace = true }
 md-5 = { workspace = true }
+# Pinning to the picked CPUs and killing a child's process group, both safe calls.
+rustix = { workspace = true, features = ["std", "thread", "process"] }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+signal-hook = { workspace = true }
 tar = { workspace = true }
 toml = { workspace = true }
 

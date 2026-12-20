@@ -19,4 +19,5 @@ mod bundle;
 mod cli;
 mod common;
 mod extract;
+mod host;
 mod runner;

@@ -16,12 +16,16 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::bundle::{self, Request, Tools};
 use crate::git::Git;
+use crate::group::Interrupt;
+use crate::host::{self, CpuChoice, HostError, Plan, Session};
+use crate::lock::{lock_path, parse_duration};
 
 const EXIT_CODES: &str = "\
 Exit codes:
@@ -31,6 +35,7 @@ Exit codes:
   3  not found: a bundle, side, run directory or host name
   4  permission: perf counters or /proc/stat unreadable
   5  conflict: the host lock held past --lock-wait, or --out holds another bundle
+  128+n  stopped by signal n, after its children's process groups were killed
 
 Example:
   cargo bench-harness ab --base main --filter 'instr::app::receiver::*' -o json";
@@ -181,11 +186,16 @@ pub struct Select {
 #[derive(Debug, Args)]
 pub struct Pinning {
     /// The CPUs to pin to, else two physical cores picked from /sys
-    #[arg(long, value_name = "LIST", default_value = "auto")]
-    pub cpus: String,
+    #[arg(long, value_name = "LIST", default_value = "auto", value_parser = host::parse_cpus)]
+    pub cpus: CpuChoice,
     /// How long to wait for the host lock, such as 15m
-    #[arg(long, value_name = "DURATION", default_value = "15m")]
-    pub lock_wait: String,
+    #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
+    pub lock_wait: Duration,
+}
+
+/// A duration flag: `90`, `90s`, `15m` or `1h`.
+fn duration(text: &str) -> Result<Duration, String> {
+    parse_duration(text).ok_or_else(|| format!("{text:?} isn't a duration such as 90s, 15m or 1h"))
 }
 
 /// `ab build`.
@@ -221,7 +231,8 @@ pub struct AbBuild {
 /// `host`.
 #[derive(Debug, Subcommand)]
 pub enum Host {
-    /// Report the CPUs, load and warm-up a run here would take, measuring nothing
+    /// Make the check a run here makes, under the host lock: pick, wait, warm and pin, measuring
+    /// nothing
     Check(HostCheck),
 }
 
@@ -229,17 +240,20 @@ pub enum Host {
 #[derive(Debug, Args)]
 pub struct HostCheck {
     /// The CPUs to pin to, else two physical cores picked from /sys
-    #[arg(long, value_name = "LIST", default_value = "auto")]
-    pub cpus: String,
+    #[arg(long, value_name = "LIST", default_value = "auto", value_parser = host::parse_cpus)]
+    pub cpus: CpuChoice,
     /// The 1-minute load a run waits under
     #[arg(long, value_name = "LOAD", default_value = "0.1")]
     pub load_ceiling: f64,
     /// How long to wait for the load, such as 15m
-    #[arg(long, value_name = "DURATION", default_value = "15m")]
-    pub wait: String,
-    /// How long the pinned CPUs warm before a run, such as 45s
-    #[arg(long, value_name = "DURATION", default_value = "45s")]
-    pub warm: String,
+    #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
+    pub wait: Duration,
+    /// How long the pinned CPUs warm, such as 45s, and 0 for no warm-up
+    #[arg(long, value_name = "DURATION", default_value = "45s", value_parser = duration)]
+    pub warm: Duration,
+    /// How long to wait for the host lock, such as 15m
+    #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
+    pub lock_wait: Duration,
 }
 
 /// `callgrind`.
@@ -301,8 +315,8 @@ pub struct MicroCount {
     #[arg(long, value_name = "EVENTS")]
     pub events: Option<String>,
     /// How long to wait for the host lock, such as 15m
-    #[arg(long, value_name = "DURATION", default_value = "15m")]
-    pub lock_wait: String,
+    #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
+    pub lock_wait: Duration,
 }
 
 /// `micro list`.
@@ -371,8 +385,8 @@ pub struct MicroAb {
     #[arg(long)]
     pub raw: bool,
     /// How long to wait for the host lock, such as 15m
-    #[arg(long, value_name = "DURATION", default_value = "15m")]
-    pub lock_wait: String,
+    #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
+    pub lock_wait: Duration,
 }
 
 /// `micro pgo`.
@@ -415,15 +429,17 @@ pub struct Remote {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
     /// The run failed.
-    Failed = 1,
+    Failed,
     /// The command line was wrong.
-    Usage = 2,
+    Usage,
     /// A bundle, side, run directory or host name doesn't exist.
-    NotFound = 3,
+    NotFound,
     /// Perf counters or `/proc/stat` can't be read.
-    Permission = 4,
+    Permission,
     /// The host lock was held past `--lock-wait`, or `--out` holds another bundle.
-    Conflict = 5,
+    Conflict,
+    /// A signal stopped it after its children were killed: its number.
+    Interrupted(i32),
 }
 
 impl Exit {
@@ -436,6 +452,20 @@ impl Exit {
             Self::NotFound => "not_found",
             Self::Permission => "permission",
             Self::Conflict => "conflict",
+            Self::Interrupted(_) => "interrupted",
+        }
+    }
+
+    /// The process exit code: 1 to 5, or 128 and the signal's number.
+    #[must_use]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Failed => 1,
+            Self::Usage => 2,
+            Self::NotFound => 3,
+            Self::Permission => 4,
+            Self::Conflict => 5,
+            Self::Interrupted(signal) => u8::try_from(128 + signal).unwrap_or(u8::MAX),
         }
     }
 }
@@ -508,6 +538,9 @@ pub fn run(cli: &Cli) -> Result<Done, Failure> {
     {
         return ab_build(&cli.global, build);
     }
+    if let Command::Host(Host::Check(args)) = &cli.command {
+        return host_check(args);
+    }
     let command = name(&cli.command);
     Err(Failure {
         exit: Exit::Failed,
@@ -515,6 +548,63 @@ pub fn run(cli: &Cli) -> Result<Done, Failure> {
         input: json!({ "command": command }),
         suggestion: "run `cargo bench-harness --help` for what this version does".to_owned(),
         retryable: false,
+    })
+}
+
+/// A host check's failure: a held lock is a conflict, and a signal exits 128 and its number.
+fn host_failure(why: &HostError, input: Value) -> Failure {
+    let (exit, suggestion) = match *why {
+        HostError::Held(_) => (
+            Exit::Conflict,
+            "wait for the other run, or raise --lock-wait",
+        ),
+        HostError::Interrupted(signal) => (Exit::Interrupted(signal), "run it again"),
+        HostError::Failed(_) => (
+            Exit::Failed,
+            "fix what the message names, then run it again",
+        ),
+    };
+    Failure {
+        exit,
+        message: why.to_string(),
+        input,
+        suggestion: suggestion.to_owned(),
+        retryable: matches!(exit, Exit::Conflict | Exit::Interrupted(_)),
+    }
+}
+
+/// `host check`: the check a run here makes, under the host lock, with nothing measured.
+fn host_check(args: &HostCheck) -> Result<Done, Failure> {
+    let input = json!({ "command": "host check" });
+    let interrupt = Interrupt::install().map_err(|why| {
+        host_failure(
+            &HostError::Failed(format!("signal handlers: {why}")),
+            input.clone(),
+        )
+    })?;
+    let plan = Plan {
+        cpus: args.cpus.clone(),
+        load_ceiling: args.load_ceiling,
+        wait: args.wait,
+        warm: args.warm,
+    };
+    let session = Session::open(&lock_path(), args.lock_wait, &plan, &interrupt)
+        .map_err(|why| host_failure(&why, input))?;
+    let cpus: Vec<String> = session.check().cpus.iter().map(usize::to_string).collect();
+    let check = session.check().clone();
+    let record = session.close();
+    let text = format!(
+        "pinned to CPUs {} ({} counts there), siblings {:?} left idle, 1-minute load {}, warmed {}s",
+        cpus.join(","),
+        check.pmus.join(","),
+        check.siblings,
+        check.load_1m,
+        check.warm.as_secs()
+    );
+    Ok(Done {
+        json: record,
+        text,
+        bare: cpus.join(","),
     })
 }
 
@@ -658,7 +748,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     );
                 }
             }
-            ExitCode::from(failure.exit as u8)
+            ExitCode::from(failure.exit.code())
         }
     }
 }
@@ -722,7 +812,13 @@ mod tests {
 
     #[test]
     fn each_subcommand_parses_its_flags_and_refuses_a_wrong_mix() {
-        let cases: [(&str, Result<(), ErrorKind>); 20] = [
+        let cases: [(&str, Result<(), ErrorKind>); 23] = [
+            (
+                "host check --cpus 0 --warm 0 --wait 90 --lock-wait 1h",
+                Ok(()),
+            ),
+            ("host check --warm 5d", Err(ErrorKind::ValueValidation)),
+            ("ab --base v1 --cpus 0,0", Err(ErrorKind::ValueValidation)),
             ("bench-harness ab --base v1", Ok(())),
             (
                 "ab --base v1 --cpus 0,2 --no-host-check --lock-wait 5m -p pkg --bench instr",
@@ -792,13 +888,13 @@ mod tests {
     fn an_unbuilt_subcommand_fails_with_a_structured_error() {
         for (line, command) in [
             ("ab --base v1", "ab"),
-            ("host check", "host check"),
+            ("callgrind", "callgrind"),
             ("micro list exe", "micro list"),
             ("remote --host quiet -- ab --base v1", "remote"),
         ] {
             let cli = parse(line).expect("a parsed command");
             let failure = run(&cli).expect_err("not built");
-            assert_eq!(failure.exit as u8, 1);
+            assert_eq!(failure.exit.code(), 1);
             let shown = failure.json();
             assert_eq!(
                 (
@@ -815,8 +911,9 @@ mod tests {
             Exit::NotFound,
             Exit::Permission,
             Exit::Conflict,
+            Exit::Interrupted(15),
         ]
-        .map(|exit| (exit as u8, exit.error_type()))
+        .map(|exit| (exit.code(), exit.error_type()))
         .into();
         assert_eq!(
             codes,
@@ -825,7 +922,8 @@ mod tests {
                 (2, "usage"),
                 (3, "not_found"),
                 (4, "permission"),
-                (5, "conflict")
+                (5, "conflict"),
+                (143, "interrupted")
             ]
         );
     }

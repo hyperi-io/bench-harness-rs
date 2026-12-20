@@ -12,11 +12,16 @@
 //! [`cli`] is the command line. [`parse`] reads the `BENCH_ROW` records a bench prints and the
 //! `bench:` block, and [`run_record`] merges one side's records per arm. [`bundle`] builds two
 //! revisions into a portable bundle and reads one back, through [`git`], [`cargo`] and [`runner`].
+//! [`host`] checks the host under [`lock`]'s host lock, and [`group`] runs a child in a process
+//! group a timeout or a signal kills whole.
 
 pub mod bundle;
 pub mod cargo;
 pub mod cli;
 pub mod git;
+pub mod group;
+pub mod host;
+pub mod lock;
 pub mod parse;
 pub mod run_record;
 pub mod runner;
