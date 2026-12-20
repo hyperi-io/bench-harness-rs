@@ -16,6 +16,8 @@ quality:
   rust:
     # Every tracked Cargo.lock must resolve under `cargo metadata --locked`.
     cargo_lock: blocking
+    # A doc warning, a broken intra-doc link included, fails the gate.
+    rustdoc: blocking
 test:
   enabled: true
   coverage: false
