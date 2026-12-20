@@ -6,14 +6,13 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Reads of `/proc/stat`, the CPU topology and `/proc/cpuinfo`, each split from its parse so the
-//! parse is tested on fixed text.
-
-use std::path::Path;
+//! Reads of `/proc/stat` and `/proc/cpuinfo`, each split from its parse so the parse is tested on
+//! fixed text. The topology they pair with is in [`crate::topology`].
 
 use serde_json::{Value, json};
 
 use crate::row::ROWS_VAR;
+use crate::topology::sibling_of;
 
 /// The CPU a pinned run counts on, its SMT sibling, and their `/proc/stat` ticks at one moment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,30 +23,6 @@ pub struct Ticks {
     pub(crate) total: u64,
     /// The sibling's ticks outside idle and iowait, 0 without a sibling.
     pub(crate) sibling_busy: u64,
-}
-
-/// A kernel CPU list such as `3`, `3,11` or `3-4`, as `Cpus_allowed_list` and
-/// `thread_siblings_list` write it.
-pub fn cpu_list(text: &str) -> Option<Vec<usize>> {
-    let mut cpus = Vec::new();
-    for item in text.trim().split(',') {
-        let (from, to) = item.split_once('-').unwrap_or((item, item));
-        let (from, to): (usize, usize) = (from.parse().ok()?, to.parse().ok()?);
-        cpus.extend(from..=to);
-    }
-    Some(cpus).filter(|cpus| !cpus.is_empty())
-}
-
-pub fn read_cpu_list(path: &Path) -> Option<Vec<usize>> {
-    cpu_list(&std::fs::read_to_string(path).ok()?)
-}
-
-/// `cpu`'s SMT sibling, `None` without SMT.
-pub fn sibling_of(cpu: usize) -> Option<usize> {
-    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-    read_cpu_list(Path::new(&path))?
-        .into_iter()
-        .find(|&other| other != cpu)
 }
 
 /// `cpu`'s total and busy ticks in a `/proc/stat` text: user, nice, system, idle, iowait, irq,
@@ -196,22 +171,6 @@ mod tests {
     use crate::case::run;
     use crate::teardown::verify;
     use crate::testkit::{built, observed};
-
-    #[test]
-    fn a_cpu_list_reads_each_kernel_form() {
-        for (text, want) in [
-            ("3", Some(vec![3])),
-            ("3,11\n", Some(vec![3, 11])),
-            ("3-4", Some(vec![3, 4])),
-            ("0-1,8-9", Some(vec![0, 1, 8, 9])),
-            ("", None),
-            ("3-x", None),
-        ] {
-            assert_eq!(cpu_list(text), want, "{text:?}");
-        }
-        let unreadable = std::env::temp_dir().join("bench-harness-no-such-cpu-list");
-        assert_eq!(read_cpu_list(&unreadable), None);
-    }
 
     #[test]
     fn the_host_field_names_the_pinned_cpu_and_is_empty_where_a_part_is_unreadable() {

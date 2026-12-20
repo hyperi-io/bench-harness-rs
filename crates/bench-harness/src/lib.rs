@@ -51,7 +51,8 @@
 //!
 //! The [`report`] module and the `bench-report` binary turn `result` rows (each a metric's `value`
 //! for one operation) into markdown or HTML tables. They only read rows, so a run that never calls
-//! them writes the same JSON lines.
+//! them writes the same JSON lines. [`row`] has the row prefix and id forms a reader needs, and
+//! [`topology`] the CPU topology a host check reads.
 
 #![allow(
     clippy::panic,
@@ -67,11 +68,12 @@ mod inventory;
 mod noise;
 mod pin;
 pub mod report;
-mod row;
+pub mod row;
 mod sink;
 mod sys;
 mod teardown;
 mod threads;
+pub mod topology;
 
 #[cfg(test)]
 mod testkit;
