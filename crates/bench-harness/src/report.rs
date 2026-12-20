@@ -22,6 +22,8 @@
 //! Optional fields:
 //!
 //! - `noise_floor`: percent, `100 x (max - min) / median` of same-binary reads, not negative.
+//! - `build_floor`: percent, the spread of medians across rebuilds of identical source, not
+//!   negative. A row without one claims no win.
 //! - `workload` and `control`: the A/B table shows each workload's control change beside its rows.
 //! - `before`: the base's value an operation.
 //! - `changes`: each read pair's percent change, after against before, in ABBA read order. Without
@@ -33,12 +35,13 @@
 //!   the pair out) and `note` (why).
 //!
 //! The A/B and versus tables take one metric, so a file of several needs [`Options::metric`], and a
-//! row of another metric is skipped before its other fields are read. The verdicts follow the bench
-//! rule's bands: a max change under +2% passes, a min at or over +5% is reworked or goes opt-in, and
-//! a min at or over +2% is the owner's call. A win is a whole range below minus the floor. First and
-//! second pairs of each ABBA whose medians differ by more than the floor are drift, and a row with
-//! no floor is inconclusive. A control past its floor and the missing build floor are notes under
-//! the table, not verdicts.
+//! row of another metric is skipped before its other fields are read. The verdicts are
+//! [`verdict`]'s, in the report's words: a max change under +2% passes, a min at or
+//! over +5% is reworked or goes opt-in, and a min at or over +2% is the owner's call. A win is a
+//! whole range below minus the larger of the noise and build floors, and a row with no build floor
+//! claims none. First and second pairs of each ABBA whose medians differ by more than the floor are
+//! drift, and a row with no floor is inconclusive. A control past its floor and a missing build
+//! floor are notes under the table, not verdicts.
 
 #![deny(clippy::panic, clippy::expect_used)]
 
@@ -50,13 +53,8 @@ use std::hash::Hash;
 use serde_json::{Map, Value};
 
 use crate::row::ROW_PREFIX;
+use crate::verdict::{self, Band, Floor, Judgement};
 
-/// A max change under this percent passes.
-const PASS_BELOW: f64 = 2.0;
-/// A min change at or over this percent is reworked or goes opt-in.
-const REWORK_FROM: f64 = 5.0;
-/// A noise floor over this percent leaves the row ungated.
-const UNGATED_FLOOR: f64 = 1.0;
 /// The page's style: collapsed borders, numbers to the right.
 const STYLE: &str = "table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:.25em .5em}\
                      td.num{text-align:right;font-variant-numeric:tabular-nums}";
@@ -190,6 +188,7 @@ struct Row {
     unit: String,
     value: f64,
     floor: Option<f64>,
+    build: Option<f64>,
     workload: Option<String>,
     control: bool,
     base: Option<Base>,
@@ -269,16 +268,15 @@ fn result_row(json: &str, wanted: Option<&str>) -> Result<Option<Row>, String> {
     let id = must(&row, "id", text)?;
     let unit = must(&row, "unit", text)?;
     let value = must(&row, "value", number)?;
-    let floor = number(&row, "noise_floor")?;
-    if floor.is_some_and(|floor| floor.is_nan() || floor < 0.0) {
-        return Err("noise_floor is negative or not a number".to_owned());
-    }
+    let floor = percent(&row, "noise_floor")?;
+    let build = percent(&row, "build_floor")?;
     Ok(Some(Row {
         id,
         metric,
         unit,
         value,
         floor,
+        build,
         workload: text(&row, "workload")?,
         control: flag(&row, "control")?.unwrap_or(false),
         base: base_of(&row, value)?,
@@ -302,7 +300,7 @@ fn base_of(row: &Map<String, Value>, value: f64) -> Result<Option<Base>, String>
     };
     Ok(Some(Base {
         before,
-        median: median(&changes).ok_or("changes is empty")?,
+        median: verdict::median(&changes).ok_or("changes is empty")?,
         low: changes.iter().copied().fold(f64::INFINITY, f64::min),
         high: changes.iter().copied().fold(f64::NEG_INFINITY, f64::max),
         changes,
@@ -349,6 +347,15 @@ fn text(row: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
 
 fn number(row: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
     typed(row, key, "a number", Value::as_f64)
+}
+
+/// A floor in percent, which can't be negative.
+fn percent(row: &Map<String, Value>, key: &str) -> Result<Option<f64>, String> {
+    let floor = number(row, key)?;
+    if floor.is_some_and(|floor| floor.is_nan() || floor < 0.0) {
+        return Err(format!("{key} is negative or not a number"));
+    }
+    Ok(floor)
 }
 
 fn flag(row: &Map<String, Value>, key: &str) -> Result<Option<bool>, String> {
@@ -490,7 +497,7 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
         .iter()
         .map(|&(row, base)| {
             let (regression, win) = base.verdict.clone().unwrap_or_else(|| {
-                let (regression, win) = verdicts(&base.changes, row.floor);
+                let (regression, win) = verdicts(&base.changes, row.floor, row.build);
                 (regression.to_owned(), win.to_owned())
             });
             let control = row.workload.as_deref().and_then(|w| control_of.get(w));
@@ -502,11 +509,8 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
                 pct(base.median),
                 format!("{} to {}", pct(base.low), pct(base.high)),
                 row.floor.map_or_else(String::new, |floor| {
-                    let ungated = if floor > UNGATED_FLOOR {
-                        " (ungated)"
-                    } else {
-                        ""
-                    };
+                    let gated = verdict::gate(Some(floor), row.build, None).is_gated();
+                    let ungated = if gated { "" } else { " (ungated)" };
                     format!("{floor:.4}%{ungated}")
                 }),
                 control.map_or_else(String::new, |base| pct(base.median)),
@@ -519,7 +523,9 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
         .iter()
         .filter_map(|&(workload, row, base)| {
             let floor = row.floor?;
-            (base.median.abs() > floor).then(|| {
+            let drifted =
+                verdict::control_drifted(&verdict::pct(Some(base.median)), &verdict::pct(Some(floor)));
+            drifted.then(|| {
                 let moved = pct(base.median);
                 format!(
                     "{workload}'s control moved {moved}, past its floor of {floor:.4}%: layout drift, \
@@ -528,11 +534,8 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
             })
         })
         .collect();
-    if !based.is_empty() {
-        notes.push(
-            "No build floor was read, so a win under twice the build floor isn't confirmed."
-                .to_owned(),
-        );
+    if based.iter().any(|(row, _)| row.build.is_none()) {
+        notes.push("No build floor was read, so no win is claimed.".to_owned());
     }
     let header = columns(&[
         ("Arm", Kind::Text),
@@ -553,30 +556,22 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
     })
 }
 
-/// The regression and win verdicts of the pair changes, in ABBA read order.
-fn verdicts(changes: &[f64], floor: Option<f64>) -> (&'static str, &'static str) {
-    let Some(floor) = floor else {
-        return ("inconclusive: no floor", "inconclusive: no floor");
-    };
-    let first: Vec<f64> = changes.iter().copied().step_by(2).collect();
-    let second: Vec<f64> = changes.iter().copied().skip(1).step_by(2).collect();
-    if let (Some(first), Some(second)) = (median(&first), median(&second))
-        && (first - second).abs() > floor
-    {
-        return ("inconclusive: drift", "inconclusive: drift");
+/// The regression and win verdicts of the pair changes, in ABBA read order, in the report's words.
+fn verdicts(
+    changes: &[f64],
+    floor: Option<f64>,
+    build: Option<f64>,
+) -> (&'static str, &'static str) {
+    match verdict::judge(changes, floor, build, Floor::Noise) {
+        Judgement::Band(Band::Win) => ("pass", "win"),
+        Judgement::Band(Band::WinUnproven) => ("pass", "unproven: no build floor"),
+        Judgement::Band(Band::Pass) => ("pass", "no win"),
+        Judgement::Band(Band::Rework) => ("rework or opt-in", "no win"),
+        Judgement::Band(Band::OwnersCall) => ("owner's call", "no win"),
+        Judgement::Band(Band::Inconclusive) => ("inconclusive", "no win"),
+        Judgement::Split => ("inconclusive: drift", "inconclusive: drift"),
+        Judgement::FloorMissing(_) => ("inconclusive: no floor", "inconclusive: no floor"),
     }
-    let low = changes.iter().copied().fold(f64::INFINITY, f64::min);
-    let high = changes.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let regression = if high < PASS_BELOW {
-        "pass"
-    } else if low >= REWORK_FROM {
-        "rework or opt-in"
-    } else if low >= PASS_BELOW {
-        "owner's call"
-    } else {
-        "inconclusive"
-    };
-    (regression, if high < -floor { "win" } else { "no win" })
 }
 
 /// One alternative against its subject: the ratio, or why the pair is left out.
@@ -716,21 +711,6 @@ fn times(ratio: f64, who: &str) -> String {
         shown
     } else {
         format!("{shown} ({who} does more)")
-    }
-}
-
-/// The median, the mean of the middle two for an even count.
-fn median(values: &[f64]) -> Option<f64> {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let half = sorted.len() / 2;
-    let upper = *sorted.get(half)?;
-    if sorted.len().is_multiple_of(2) {
-        sorted
-            .get(half - 1)
-            .map(|&lower| f64::midpoint(lower, upper))
-    } else {
-        Some(upper)
     }
 }
 
@@ -1098,7 +1078,7 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
 
 | Arm | Per | Before | After | Change | Range | Floor | Control | Regression | Win |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| W1/flat15_count | record | 13,262.7 | 12,914.5 | -2.6254% | -2.6254% to -2.6254% | 0.0000% | +0.0000% | pass | win |
+| W1/flat15_count | record | 13,262.7 | 12,914.5 | -2.6254% | -2.6254% to -2.6254% | 0.0000% | +0.0000% | pass | unproven: no build floor |
 | W1/control | record | 649.0 | 649.0 | +0.0000% | +0.0000% to +0.0000% | 0.0000% | +0.0000% | pass | no win |
 | W2/gsub | record | 6,356.1 | 6,390.0 | +0.5332% | +0.5332% to +0.5333% | 0.0000% | +0.0000% | inconclusive: drift | inconclusive: drift |
 | W2/control | record | 649.0 | 649.0 | +0.0000% | +0.0000% to +0.0000% | 0.0000% | +0.0000% | pass | no win |
@@ -1112,7 +1092,7 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
 | W9/judged | record | 10.0 | 10.0 | +0.0000% | +0.0000% to +0.0000% | 0.1000% |  | owner: kept | no win |
 
 - W9's control moved +0.5000%, past its floor of 0.1000%: layout drift, so its rows are inconclusive.
-- No build floor was read, so a win under twice the build floor isn't confirmed.
+- No build floor was read, so no win is claimed.
 ";
         // The five rows are the real run's figures, its names made neutral.
         let versus = "\
@@ -1153,6 +1133,20 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
                 options(Table::Ab, Format::Markdown),
                 "| Arm | Per | Before | After | Change | Range | Floor | Control | Regression | Win |\n\
                  | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                    .to_owned(),
+            ),
+            (
+                "ab, a build floor claims the win and one over 1% ungates",
+                [
+                    row("W1/a", "m", 90.0, &json!({"before": 100.0, "noise_floor": 0.1, "build_floor": 0.5})),
+                    row("W1/b", "m", 90.0, &json!({"before": 100.0, "noise_floor": 0.1, "build_floor": 1.5})),
+                ]
+                .join("\n"),
+                options(Table::Ab, Format::Markdown),
+                "| Arm | Per | Before | After | Change | Range | Floor | Control | Regression | Win |\n\
+                 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n\
+                 | W1/a | record | 100.0 | 90.0 | -10.0000% | -10.0000% to -10.0000% | 0.1000% |  | pass | win |\n\
+                 | W1/b | record | 100.0 | 90.0 | -10.0000% | -10.0000% to -10.0000% | 0.1000% \\(ungated\\) |  | pass | win |\n"
                     .to_owned(),
             ),
             (
@@ -1430,6 +1424,12 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
                 "line 1: noise_floor is negative or not a number",
             ),
             (
+                "negative build floor",
+                row("a", "m", 1.0, &json!({"before": 1.0, "build_floor": -0.1})),
+                Table::Ab,
+                "line 1: build_floor is negative or not a number",
+            ),
+            (
                 "regression without win",
                 row("a", "m", 1.0, &json!({"before": 1.0, "regression": "kept"})),
                 Table::Ab,
@@ -1462,35 +1462,54 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
         }
     }
 
+    /// The pair changes, the noise and build floors, and the regression and win labels.
+    type BandCase<'a> = (&'a [f64], Option<f64>, Option<f64>, (&'a str, &'a str));
+
     #[test]
     fn verdicts_follow_the_bands() {
-        let cases: [(&[f64], Option<f64>, (&str, &str)); 11] = [
-            (&[1.9], Some(0.1), ("pass", "no win")),
-            (&[2.0, 2.1], Some(0.5), ("owner's call", "no win")),
-            (&[4.0, 6.0], Some(5.0), ("owner's call", "no win")),
-            (&[5.0, 5.0], Some(0.0), ("rework or opt-in", "no win")),
-            (&[1.0, 3.0], Some(5.0), ("inconclusive", "no win")),
-            (&[-1.0, -1.2, -1.1], Some(0.5), ("pass", "win")),
-            (&[-0.4], Some(0.5), ("pass", "no win")),
-            (&[-0.4, -0.6], Some(0.5), ("pass", "no win")),
+        let cases: [BandCase<'_>; 13] = [
+            (&[1.9], Some(0.1), None, ("pass", "no win")),
+            (&[2.0, 2.1], Some(0.5), None, ("owner's call", "no win")),
+            (&[4.0, 6.0], Some(5.0), None, ("owner's call", "no win")),
+            (&[5.0, 5.0], Some(0.0), None, ("rework or opt-in", "no win")),
+            (&[1.0, 3.0], Some(5.0), None, ("inconclusive", "no win")),
+            (
+                &[-1.0, -1.2, -1.1],
+                Some(0.5),
+                None,
+                ("pass", "unproven: no build floor"),
+            ),
+            (&[-1.0, -1.2, -1.1], Some(0.5), Some(0.5), ("pass", "win")),
+            (
+                &[-1.0, -1.2, -1.1],
+                Some(0.5),
+                Some(1.0),
+                ("pass", "no win"),
+            ),
+            (&[-0.4], Some(0.5), None, ("pass", "no win")),
+            (&[-0.4, -0.6], Some(0.5), None, ("pass", "no win")),
             (
                 &[1.0, 3.0],
                 Some(0.5),
+                None,
                 ("inconclusive: drift", "inconclusive: drift"),
             ),
             (
                 &[1.0],
                 None,
+                Some(0.5),
                 ("inconclusive: no floor", "inconclusive: no floor"),
             ),
             (
                 &[f64::MAX, 1.0],
                 Some(0.0),
+                None,
                 ("inconclusive: drift", "inconclusive: drift"),
             ),
         ];
-        for (changes, floor, want) in cases {
-            assert_eq!(verdicts(changes, floor), want, "{changes:?} at {floor:?}");
+        for (changes, floor, build, want) in cases {
+            let got = verdicts(changes, floor, build);
+            assert_eq!(got, want, "{changes:?} at {floor:?} and {build:?}");
         }
     }
 
@@ -1522,14 +1541,6 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
             (0.7537, "0.75 (x does more)"),
         ] {
             assert_eq!(times(ratio, "x"), want, "{ratio}");
-        }
-        for (values, want) in [
-            (&[][..], None),
-            (&[3.0][..], Some(3.0)),
-            (&[4.0, 1.0][..], Some(2.5)),
-            (&[3.0, 1.0, 2.0][..], Some(2.0)),
-        ] {
-            assert_eq!(median(values), want, "{values:?}");
         }
     }
 }
