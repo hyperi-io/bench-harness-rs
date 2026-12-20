@@ -15,10 +15,11 @@ use serde_json::{Value, json};
 
 use crate::arm::Warming;
 use crate::case::Done;
-use crate::noise::{Ticks, host, noise_end, noise_fields};
+use crate::noise::{Ticks, noise_end, noise_fields};
 use crate::pin;
 use crate::row::{ROWS_UNSET, ROWS_VAR, append_row, line};
 use crate::threads::{Tasks, identities, tasks};
+use crate::topology::host;
 
 pub fn verify(done: &Done, now: &Tasks, end: Option<&[Ticks]>) -> Result<String, String> {
     let Done {
