@@ -73,8 +73,11 @@ pub fn verify(done: &Done, now: &Tasks, end: Option<&[Ticks]>) -> Result<String,
         "state_digest": case.state_start, "end_state_digest": (case.state)(),
         "warm_count": case.warm.count, "cold": case.meta.warming == Warming::Cold,
         "slice_cap": case.cap.bytes, "slice_cap_source": case.cap.source,
-        "view_id": "none",
+        "view_id": m.view_id,
     });
+    if let (Some(extra), Some(schedule)) = (extra.as_object_mut(), case.schedule) {
+        extra.insert("schedule".to_owned(), json!(schedule));
+    }
     if let (Some(extra), Value::Object(noise), Value::Object(host)) = (
         extra.as_object_mut(),
         noise_fields(&case.noise, end.unwrap_or_default()),
@@ -124,12 +127,13 @@ pub fn teardown(done: Done) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::panic::AssertUnwindSafe;
 
     use super::*;
     use crate::arm::Arm;
     use crate::case::{build_case, run, select};
     use crate::row::append_row;
-    use crate::testkit::{ENV, arms, built, main_only, observed, task};
+    use crate::testkit::{ENV, arms, built, emitted, main_only, observed, task, warmed};
 
     #[test]
     fn checks_the_count_the_digest_and_the_threads() {
@@ -307,6 +311,99 @@ mod tests {
         assert_eq!(row["cold"], json!(true));
         let why = check(8).expect_err("a digest other than d at N = 1");
         assert!(why.contains("fixture expects 7 x N = 7"), "{why}");
+    }
+
+    /// The observed row of the arm `name` in `arms`, after its warm iteration.
+    fn warm_row(arms: &[Arm], name: &str) -> Value {
+        let mut case = build_case("W1", arms, name, ENV);
+        case.tasks = main_only();
+        let then = [case.tasks.clone()];
+        warmed(&mut case, &then).expect("a warm iteration");
+        let done = run(case);
+        let row = verify(&done, &done.case.tasks, None).expect("a clean arm");
+        serde_json::from_str(&row["BENCH_ROW ".len()..]).expect("JSON")
+    }
+
+    /// An arm and its replay report the same call schedule, output and view, and an arm with no
+    /// sink-only arm reports no schedule and its declared view.
+    #[test]
+    fn an_arm_and_its_replay_report_one_schedule() {
+        let (arm, replay) = (warm_row(&arms(), "emits"), warm_row(&arms(), "emits-sink"));
+        for key in [
+            "schedule",
+            "expect",
+            "digest",
+            "count",
+            "n",
+            "view_id",
+            "fingerprint",
+        ] {
+            assert_eq!(arm[key], replay[key], "{key}");
+        }
+        assert!(arm["schedule"].is_u64(), "{arm}");
+        assert_eq!(
+            (&arm["view_id"], &replay["id"], &arm["expect"]),
+            (
+                &json!("bytes-v1"),
+                &json!("W1/emits_sink"),
+                &json!(emitted())
+            )
+        );
+        let plain = warm_row(&arms(), "tens");
+        assert_eq!(
+            (plain.get("schedule"), &plain["view_id"]),
+            (None, &json!("none"))
+        );
+    }
+
+    thread_local! {
+        static SETUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A source whose second setup splits its output elsewhere gives a replay of other calls. Neither
+    /// commits a digest, so only the schedule shows it, and a reader withholds the net verdict.
+    #[test]
+    fn a_replay_of_other_calls_reports_another_schedule() {
+        let source = Arm::sunk("varies", 2, || {
+            select(b"varies");
+            let split = if SETUPS.replace(SETUPS.get() + 1) == 0 {
+                2
+            } else {
+                3
+            };
+            Box::new(move |_, sink| {
+                sink.record(&b"abcde"[..split]);
+                sink.stream(&b"abcde"[split..]);
+            })
+        })
+        .digest_pending()
+        .sink_arm("varies-sink");
+        let replay = Arm::replay("varies-sink", &source);
+        let arms = [source, replay];
+        let (arm, replayed) = (warm_row(&arms, "varies"), warm_row(&arms, "varies-sink"));
+        assert!(arm["schedule"] != replayed["schedule"], "{arm} {replayed}");
+        assert_eq!(arm["expect"], json!(null));
+    }
+
+    /// An arm with a sink-only arm and no committed digest has every counted iteration checked
+    /// against its warm one, so the replay's calls are the arm's measured calls.
+    #[test]
+    fn a_counted_iteration_unlike_the_warm_one_stops_an_arm_with_a_sink_arm() {
+        let source = Arm::sunk("drifts", 3, || {
+            select(b"drifts");
+            Box::new(|i, sink| sink.record(if i == 1 { b"xy" } else { b"ab" }))
+        })
+        .digest_pending()
+        .sink_arm("drifts-sink");
+        let replay = Arm::replay("drifts-sink", &source);
+        let arms = [source, replay];
+        // The panic stops the test's run of the arm, and nothing reads the arms' state after it.
+        let stopped = std::panic::catch_unwind(AssertUnwindSafe(|| warm_row(&arms, "drifts")))
+            .map(|_| ())
+            .expect_err("a counted iteration unlike the warm one");
+        let message = stopped.downcast_ref::<String>().expect("a formatted panic");
+        assert!(message.contains("drifts: iteration 2:"), "{message}");
+        assert!(warm_row(&arms, "drifts-sink")["schedule"].is_u64());
     }
 
     #[test]

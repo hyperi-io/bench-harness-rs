@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use crate::arm::{Warming, Workload};
+use crate::arm::{Arm, Meta, Unit, Warming, Workload};
 use crate::case::committed;
 use crate::row::{bench_key, line, row_id};
 
@@ -45,15 +45,74 @@ pub fn pending_summary(workloads: &[Workload<'_>]) -> Option<String> {
     })
 }
 
+/// What an arm and its sink-only arm must declare alike for the net row to compare.
+fn declares(m: &Meta) -> (usize, usize, Unit, Option<u64>, bool, &str, &[String]) {
+    (
+        m.n,
+        m.b,
+        m.unit,
+        m.expect,
+        m.digest_pending,
+        &m.view_id,
+        &m.threads,
+    )
+}
+
+/// An arm's sink-only arm and the arm it replays name each other in one bench function, and the
+/// sink-only arm is an [`Arm::replay`] of a resettable returned-path arm that declares what it does,
+/// so the net row subtracts a replay of the arm's own calls at the arm's N, B and unit.
+fn paired(label: &str, arms: &[Arm]) -> Result<(), String> {
+    let find = |name: &str| arms.iter().find(|arm| arm.meta.name == name);
+    for arm in arms {
+        let (m, id) = (&arm.meta, row_id(label, &arm.meta.name));
+        if let Some(sink) = &m.sink_arm {
+            let Some(replay) = find(sink) else {
+                return Err(format!(
+                    "{id} names sink arm {sink}, which isn't in its bench function"
+                ));
+            };
+            if replay.meta.replay_of.as_deref() != Some(m.name.as_str()) {
+                return Err(format!(
+                    "{id} names sink arm {sink}, which isn't Arm::replay of it, so nothing shows it replays the arm's calls"
+                ));
+            }
+            if !m.sunk || m.warming != Warming::Iteration {
+                return Err(format!(
+                    "{id} names a sink arm, and only a resettable Arm::sunk arm has one: anything else is judged on its whole row"
+                ));
+            }
+            if declares(m) != declares(&replay.meta) {
+                return Err(format!(
+                    "{id} and its sink arm {sink} declare different N, B, unit, digest, view or threads: build the replay from the finished arm"
+                ));
+            }
+        }
+        if let Some(source) = &m.replay_of {
+            if find(source).and_then(|arm| arm.meta.sink_arm.as_deref()) != Some(m.name.as_str()) {
+                return Err(format!(
+                    "{id} replays {source}, which doesn't name it with sink_arm in this bench function"
+                ));
+            }
+            if m.control {
+                return Err(format!(
+                    "{id} is a sink-only arm, and a control is never subtracted"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Each workload carries one control arm, the drift check every comparison is read against, every
-/// arm commits a digest or is on the pending list, no two arms share a row id or a bench key, and
-/// no arm that names threads calls itself insensitive.
+/// arm commits a digest or is on the pending list, no two arms share a row id or a bench key, no
+/// arm that names threads calls itself insensitive, and sink-only arms pair as [`paired`] says.
 pub fn declared(module: &str, workloads: &[Workload<'_>]) -> Result<(), String> {
     let mut controls: BTreeMap<&str, usize> = BTreeMap::new();
     let mut ids: BTreeMap<String, &str> = BTreeMap::new();
     let mut keys: BTreeMap<String, String> = BTreeMap::new();
     for (label, function, arms) in workloads {
         *controls.entry(label).or_default() += arms.iter().filter(|arm| arm.meta.control).count();
+        paired(label, arms)?;
         for arm in arms {
             let id = row_id(label, &arm.meta.name);
             if arm.meta.digest_pending && arm.meta.expect.is_some() {
@@ -117,11 +176,14 @@ pub fn inventory(
                 m.n
             ));
         }
-        let extra = json!({
+        let mut extra = json!({
             "required": m.required, "control": m.control, "threads": m.threads, "bench_key": key,
             "resettable": m.warming == Warming::Iteration, "cold": cold,
-            "interference_sensitive": m.interference_sensitive, "view_id": "none",
+            "interference_sensitive": m.interference_sensitive, "view_id": m.view_id,
         });
+        if let (Some(extra), Some(sink)) = (extra.as_object_mut(), &m.sink_arm) {
+            extra.insert("sink_arm".to_owned(), json!(row_id(label, sink)));
+        }
         Ok(line(m, label, class, "inventory", extra) + "\n")
     })
     .collect()
@@ -132,8 +194,8 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::arm::Arm;
-    use crate::testkit::arms;
+    use crate::case::select;
+    use crate::testkit::{arms, folded};
 
     #[test]
     fn the_inventory_has_a_line_an_arm_with_its_declaration() {
@@ -145,8 +207,33 @@ mod tests {
                     .expect("JSON")
             })
             .collect();
-        assert_eq!(rows.len(), 14);
+        assert_eq!(rows.len(), 16);
         let get = |row: usize, key: &str| rows[row][key].clone();
+        // emits names its sink-only arm by row id, and the replay takes its declared view.
+        assert_eq!(
+            (get(14, "id"), get(14, "sink_arm"), get(14, "view_id")),
+            (json!("W1/emits"), json!("W1/emits_sink"), json!("bytes-v1"))
+        );
+        assert_eq!(
+            (
+                get(15, "id"),
+                get(15, "view_id"),
+                get(15, "n"),
+                get(15, "control")
+            ),
+            (
+                json!("W1/emits_sink"),
+                json!("bytes-v1"),
+                json!(3),
+                json!(false)
+            )
+        );
+        assert!(
+            rows.iter()
+                .filter(|row| row["id"] != json!("W1/emits"))
+                .all(|row| row.get("sink_arm").is_none()),
+            "only an arm with a sink-only arm names one"
+        );
         assert_eq!(get(0, "record"), json!("inventory"));
         assert_eq!(
             (
@@ -235,6 +322,84 @@ mod tests {
         std::fs::create_dir(&blocked).expect("a directory where the file goes");
         assert!(write_inventory(&blocked, "x").is_err());
         std::fs::remove_dir_all(&dir).expect("the temp dir goes");
+    }
+
+    /// A sunk arm that names `sink` and the workload's control, and the replay of it.
+    fn pair(sink: &str) -> (Arm, Arm) {
+        let source = sunk("a").sink_arm(sink).control();
+        let replay = Arm::replay(sink, &source);
+        (source, replay)
+    }
+
+    fn sunk(name: &'static str) -> Arm {
+        Arm::sunk(name, 1, move || {
+            select(name.as_bytes());
+            Box::new(|_, sink| sink.record(b"ab"))
+        })
+        .expect(folded(b"ab"))
+    }
+
+    /// A sink-only arm is a replay of the arm that names it, in one bench function, of a resettable
+    /// returned-path arm, declaring what the arm does. A hand-built sink arm, or a replay changed after
+    /// it was built, fails before any arm runs.
+    #[test]
+    fn a_sink_arm_is_a_replay_of_the_arm_that_names_it() {
+        let arm = |name: &'static str| Arm::new(name, 1, || Box::new(|_| 0)).expect(0);
+        let (source, replay) = pair("s");
+        assert!(declared("m", &[("W2", "f", vec![source, replay])]).is_ok());
+        let built = |source: Arm| {
+            let replay = Arm::replay("s", &source);
+            vec![source.control(), replay]
+        };
+        let (moved, apart) = pair("s");
+        let (late, replayed) = pair("s");
+        let (named, _) = pair("s");
+        let cases: [(Vec<Workload<'_>>, &str); 8] = [
+            (
+                vec![(
+                    "W2",
+                    "f",
+                    vec![sunk("a").sink_arm("b").control(), sunk("b")],
+                )],
+                "isn't Arm::replay of it",
+            ),
+            (
+                vec![("W2", "f", vec![named])],
+                "isn't in its bench function",
+            ),
+            (
+                vec![("W2", "f", built(arm("a").sink_arm("s")))],
+                "only a resettable Arm::sunk arm",
+            ),
+            (
+                vec![("W2", "f", built(sunk("a").non_resettable().sink_arm("s")))],
+                "only a resettable Arm::sunk arm",
+            ),
+            (
+                vec![("W2", "f", vec![late, replayed.expect(9)])],
+                "declare different N, B, unit, digest",
+            ),
+            (
+                vec![("W2", "f", built(sunk("a")))],
+                "doesn't name it with sink_arm",
+            ),
+            (
+                vec![("W2", "f", vec![moved]), ("W2", "g", vec![apart])],
+                "isn't in its bench function",
+            ),
+            (
+                vec![("W2", "f", {
+                    let source = sunk("a").sink_arm("s");
+                    let replay = Arm::replay("s", &source).control();
+                    vec![source, replay]
+                })],
+                "a control is never subtracted",
+            ),
+        ];
+        for (have, why) in cases {
+            let got = declared("m", &have).expect_err("an unpaired sink arm");
+            assert!(got.contains("W2/") && got.contains(why), "{got}");
+        }
     }
 
     #[test]

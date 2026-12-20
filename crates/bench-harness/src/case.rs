@@ -22,7 +22,7 @@ use crate::config::{
 use crate::noise::{Ticks, noise_start};
 use crate::pin::{self, Slot};
 use crate::row::rows_recorded;
-use crate::sink::Sink;
+use crate::sink::{Replay, Sink};
 use crate::sys;
 use crate::threads::{Tasks, identities, tasks};
 
@@ -49,6 +49,8 @@ pub struct Case {
     pub(crate) state_start: u64,
     pub(crate) warm: Warm,
     pub(crate) cap: Cap,
+    /// The warm iteration's call schedule, on an arm with a sink-only arm and on that arm.
+    pub(crate) schedule: Option<u64>,
 }
 
 /// What setup's warm read found.
@@ -296,7 +298,11 @@ pub fn build_case(workload: &str, arms: &[Arm], name: &str, env: [&str; 6]) -> C
         .unwrap_or_else(|why| panic!("{why}"));
     FINGERPRINT.set(None);
     DECLARED.with_borrow_mut(|declared| *declared = Declared::new());
-    let body = (arm.setup)();
+    let body = match (&arm.setup, &arm.meta.replay_of) {
+        (Some(setup), _) => setup(),
+        (None, Some(source)) => replay(name, source, arms, expect),
+        (None, None) => unreachable!("invariant: only Arm::replay builds an arm with no setup"),
+    };
     let Some(fingerprint) = FINGERPRINT.get() else {
         panic!("{name}: setup selected no record, so the row has no fingerprint");
     };
@@ -345,22 +351,59 @@ pub fn build_case(workload: &str, arms: &[Arm], name: &str, env: [&str; 6]) -> C
             count: declared.throwaway_count,
         },
         cap,
+        schedule: None,
     }
 }
 
-/// One warm iteration of `body`, whose sink output is checked like any other iteration's.
-pub fn warm_once(body: &mut Body, sink: &mut Sink) {
+/// A sink-only arm's iteration: `source`'s setup, one iteration of it into a sink that copies its
+/// calls, outside any count, then a replay of those calls. The source's declarations are dropped,
+/// because the replay consumes nothing and its only slices are the copy.
+///
+/// # Panics
+///
+/// When `arms` has no arm `source`, `source` is itself a replay or isn't a returned-path arm, or its
+/// iteration's output isn't the committed digest.
+fn replay(name: &str, source: &str, arms: &[Arm], expect: Option<u64>) -> Body {
+    let Some(setup) = arms
+        .iter()
+        .find(|arm| arm.meta.name == source)
+        .and_then(|arm| arm.setup.as_ref())
+    else {
+        panic!("{name} replays {source}, which isn't an arm with a setup of its own");
+    };
+    let Body::Sunk(mut one) = setup() else {
+        panic!("{name} replays {source}, which puts nothing through the sink");
+    };
+    let mut sink = Sink::new(name, expect);
+    sink.start_log(true);
+    sink.begin_warm();
+    one(0, &mut sink);
+    sink.finish();
+    let Some((_, Some(capture))) = sink.take_log() else {
+        unreachable!("invariant: the log started with a copy")
+    };
+    let size = capture.size() as u64;
+    DECLARED.with_borrow_mut(|declared| *declared = Declared::new());
+    declare_slices(size);
+    Body::Sunk(Replay::new(capture, one).iteration())
+}
+
+/// One warm iteration of `body`, whose sink output is checked like any other iteration's. Returns the
+/// sink's digest on a returned-path arm.
+pub fn warm_once(body: &mut Body, sink: &mut Sink) -> Option<u64> {
     match body {
         Body::Record(one) => {
             black_box(one(black_box(0)));
+            None
         }
         Body::Batch(one) => {
             black_box(one(black_box(0)));
+            None
         }
         Body::Sunk(one) => {
             sink.begin_warm();
             one(black_box(0), sink);
-            black_box(sink.finish());
+            Some(black_box(sink.finish()))
         }
     }
 }
@@ -368,6 +411,9 @@ pub fn warm_once(body: &mut Body, sink: &mut Sink) {
 /// Setup's last steps for a resettable arm: one untimed iteration under the warm counters, a check
 /// that it started no thread, the arm's reset, and a check that the reset started none and left the
 /// declared state as setup built it. A non-resettable arm runs none of it.
+///
+/// On an arm with a sink-only arm, and on that arm, the warm iteration notes the call schedule. Where
+/// such an arm commits no digest, every counted iteration must then match the warm one's.
 ///
 /// `now` reads the thread set, and `bits` is the counter config's PMU bits.
 pub fn warm_up(
@@ -383,15 +429,26 @@ pub fn warm_up(
     }
     let before = case.state_start;
     let tids: Vec<u32> = case.tasks.keys().copied().collect();
+    let paired = case.meta.sink_arm.is_some() || case.meta.replay_of.is_some();
+    if paired {
+        case.sink.start_log(false);
+    }
+    let mut digest = None;
     case.warm.count = if rows {
-        let warm = || warm_once(&mut case.body, &mut case.sink);
+        let warm = || digest = warm_once(&mut case.body, &mut case.sink);
         let counted = sys::count_instructions(&tids, sys::current_tid(), bits, warm)
             .map_err(|why| format!("{name}: the warm read: {why}"))?;
         Some(counted)
     } else {
-        warm_once(&mut case.body, &mut case.sink);
+        digest = warm_once(&mut case.body, &mut case.sink);
         None
     };
+    if paired {
+        case.schedule = case.sink.take_log().map(|(log, _)| log.schedule());
+        if let (None, Some(digest)) = (case.expect, digest) {
+            case.sink.expect_each(digest);
+        }
+    }
     let after = now();
     if identities(&after) != identities(&case.tasks) {
         return Err(format!(

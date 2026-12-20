@@ -51,6 +51,14 @@ pub struct Meta {
     pub(crate) interference_sensitive: bool,
     pub(crate) digest_pending: bool,
     pub(crate) diagnosis_n: bool,
+    /// The arm's output goes through the [`Sink`].
+    pub(crate) sunk: bool,
+    /// The name of the arm's sink-only arm, in the same workload.
+    pub(crate) sink_arm: Option<String>,
+    /// The name of the arm a sink-only arm replays.
+    pub(crate) replay_of: Option<String>,
+    /// The byte view the arm's output takes before the sink, `none` with no view.
+    pub(crate) view_id: String,
 }
 
 impl Meta {
@@ -88,13 +96,16 @@ pub type Workload<'a> = (&'a str, &'a str, Vec<Arm>);
 /// An arm's declaration, and its setup, which reads the fixture and builds the plans.
 pub struct Arm {
     pub(crate) meta: Meta,
-    pub(crate) setup: Box<dyn Fn() -> Body>,
+    /// None on a sink-only arm, whose setup is its source's.
+    pub(crate) setup: Option<Box<dyn Fn() -> Body>>,
 }
 
 impl Arm {
     /// A record arm of `n` iterations, whose setup runs only for the arm a bench id names.
     pub fn new(name: impl Into<String>, n: usize, setup: impl Fn() -> Iteration + 'static) -> Self {
-        Self::build(name, n, 1, Unit::Record, move || Body::Record(setup()))
+        Self::build(name, (n, 1), Unit::Record, false, move || {
+            Body::Record(setup())
+        })
     }
 
     /// A batch arm of `n` iterations, each completing `b` records.
@@ -104,14 +115,16 @@ impl Arm {
         b: usize,
         setup: impl Fn() -> BatchIteration + 'static,
     ) -> Self {
-        Self::build(name, n, b, Unit::Batch, move || Body::Batch(setup()))
+        Self::build(name, (n, b), Unit::Batch, false, move || {
+            Body::Batch(setup())
+        })
     }
 
     fn build(
         name: impl Into<String>,
-        n: usize,
-        b: usize,
+        (n, b): (usize, usize),
         unit: Unit,
+        sunk: bool,
         setup: impl Fn() -> Body + 'static,
     ) -> Self {
         let meta = Meta {
@@ -129,10 +142,14 @@ impl Arm {
             interference_sensitive: true,
             digest_pending: false,
             diagnosis_n: false,
+            sunk,
+            sink_arm: None,
+            replay_of: None,
+            view_id: "none".to_owned(),
         };
         Self {
             meta,
-            setup: Box::new(setup),
+            setup: Some(Box::new(setup)),
         }
     }
 
@@ -157,7 +174,47 @@ impl Arm {
         n: usize,
         setup: impl Fn() -> SunkIteration + 'static,
     ) -> Self {
-        Self::build(name, n, 1, Unit::Record, move || Body::Sunk(setup()))
+        Self::build(
+            name,
+            (n, 1),
+            Unit::Record,
+            true,
+            move || Body::Sunk(setup()),
+        )
+    }
+
+    /// The sink-only arm of a returned-path arm: each iteration feeds the [`Sink`] the calls one
+    /// iteration of `source` made, the same bytes in the same lengths and kinds, so the arm's net row
+    /// is its count less this one's.
+    ///
+    /// Its setup runs `source`'s, takes one iteration's calls outside the count, and replays them. It
+    /// takes `source`'s N, B, unit, digest, view, threads and path, and `source` names it with
+    /// [`Arm::sink_arm`]. Both rows record the warm iteration's call schedule, so a reader can see the
+    /// replay made the arm's calls.
+    #[must_use]
+    pub fn replay(name: impl Into<String>, source: &Self) -> Self {
+        let mut meta = source.meta.clone();
+        meta.name = name.into();
+        meta.control = false;
+        meta.sink_arm = None;
+        meta.replay_of = Some(source.meta.name.clone());
+        Self { meta, setup: None }
+    }
+
+    /// Name the arm's sink-only arm, an [`Arm::replay`] of this arm in the same bench function. Only a
+    /// resettable returned-path arm has one.
+    #[must_use]
+    pub fn sink_arm(mut self, name: impl Into<String>) -> Self {
+        self.meta.sink_arm = Some(name.into());
+        self
+    }
+
+    /// Name the byte view the arm's output takes before the [`Sink`], so a change to it shows. An arm
+    /// with no view declares nothing and reports `none`.
+    #[must_use]
+    pub fn view(mut self, id: impl Into<String>) -> Self {
+        self.meta.view_id = id.into();
+        self
     }
 
     /// One iteration's expected result digest, from an independent source and never the bench's own
