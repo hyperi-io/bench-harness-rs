@@ -1,0 +1,710 @@
+// Project:   bench-harness
+// File:      crates/cargo-bench-harness/src/cli.rs
+// Purpose:   The command line: subcommands, global flags, exit codes and structured errors
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+//! The command line, noun-verb, flags over position.
+//!
+//! JSON goes to stdout and everything else to stderr, `-o` defaults to text on a terminal and JSON
+//! elsewhere, and a failure is data with a stable `error_type` and its own exit code. Nothing
+//! prompts.
+
+use std::ffi::OsString;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+
+const EXIT_CODES: &str = "\
+Exit codes:
+  0  done, a run that warns included (unconfirmed, below the floor, filtered)
+  1  the run failed
+  2  usage
+  3  not found: a bundle, side, run directory or host name
+  4  permission: perf counters or /proc/stat unreadable
+  5  conflict: the host lock held past --lock-wait, or --out holds another bundle
+
+Example:
+  cargo bench-harness ab --base main --filter 'instr::app::receiver::*' -o json";
+
+/// `cargo bench-harness`: build, measure and judge instruction-count A/B runs.
+#[derive(Debug, Parser)]
+#[command(
+    name = "cargo-bench-harness",
+    bin_name = "cargo bench-harness",
+    version,
+    about = "Build, measure and judge instruction-count A/B runs of bench-harness benches",
+    after_help = EXIT_CODES
+)]
+pub struct Cli {
+    /// The flags every subcommand takes.
+    #[command(flatten)]
+    pub global: Global,
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The flags every subcommand takes.
+#[derive(Debug, Args)]
+pub struct Global {
+    /// More detail on stderr, repeatable
+    #[arg(short, long, action = ArgAction::Count, global = true)]
+    pub verbose: u8,
+    /// Bare values only on stdout, for piping
+    #[arg(short, long, global = true)]
+    pub quiet: bool,
+    /// Output format, text on a terminal and json elsewhere by default
+    #[arg(short, long, value_enum, global = true)]
+    pub output: Option<Output>,
+    /// The hosts file `remote` reads
+    #[arg(short, long, value_name = "FILE", global = true)]
+    pub config: Option<PathBuf>,
+    /// Debug-level diagnostics on stderr
+    #[arg(short, long, global = true)]
+    pub debug: bool,
+}
+
+/// What stdout carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Output {
+    /// One JSON document, or JSON lines for a stream.
+    Json,
+    /// Text for a person.
+    Text,
+}
+
+/// The subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Measure an A/B of two revisions or two prebuilt benches and judge every arm
+    Ab(Ab),
+    /// The host a run measures on
+    #[command(subcommand)]
+    Host(Host),
+    /// Rank the functions and lines a change moved, under Callgrind
+    Callgrind(Callgrind),
+    /// One primitive against its alternative, in a micro example
+    #[command(subcommand)]
+    Micro(Micro),
+    /// Run a subcommand on a host from the hosts file
+    Remote(Remote),
+}
+
+/// `ab`: an exploratory A/B, or `ab build` for a portable bundle.
+#[derive(Debug, Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    group(ArgGroup::new("input").required(true).multiple(false))
+)]
+pub struct Ab {
+    /// `build`, else a measured A/B.
+    #[command(subcommand)]
+    pub command: Option<AbCommand>,
+    /// The A/B's flags.
+    #[command(flatten)]
+    pub run: AbRun,
+}
+
+/// What `ab` does besides a measured A/B.
+#[derive(Debug, Subcommand)]
+pub enum AbCommand {
+    /// Build a portable bundle of two revisions, and floor and recheck rebuilds on request
+    Build(AbBuild),
+}
+
+/// A measured A/B: two revisions built in one path, or a prebuilt pair.
+#[derive(Debug, Args)]
+pub struct AbRun {
+    /// The base revision
+    #[arg(long, value_name = "REV", group = "input")]
+    pub base: Option<String>,
+    /// The head revision, else the working tree
+    #[arg(long, value_name = "REV", requires = "base")]
+    pub head: Option<String>,
+    /// A prebuilt bench executable, the head of the pair
+    #[arg(long, value_name = "PATH", group = "input", requires = "against")]
+    pub exe: Option<PathBuf>,
+    /// The prebuilt executable the head is measured against
+    #[arg(long, value_name = "PATH", requires = "exe")]
+    pub against: Option<PathBuf>,
+    /// The gungraun-runner a prebuilt pair runs under, else one on PATH of the matching version
+    #[arg(long, value_name = "PATH", requires = "exe")]
+    pub runner: Option<PathBuf>,
+    /// A prebuilt pair's fixtures, else the bench: block's
+    #[arg(long, value_name = "DIR", requires = "exe")]
+    pub fixtures: Option<PathBuf>,
+    /// Which arms and which bench.
+    #[command(flatten)]
+    pub select: Select,
+    /// Rebuild the base twice more for a build floor, without which no win is claimed
+    #[arg(long)]
+    pub build_floor: bool,
+    /// Rebuild both sides once more to settle a row near its build floor
+    #[arg(long, requires = "build_floor")]
+    pub recheck: bool,
+    /// The host and its lock.
+    #[command(flatten)]
+    pub host: Pinning,
+    /// Measure without the host check, which the run records
+    #[arg(long)]
+    pub no_host_check: bool,
+}
+
+/// Which arms and which bench target.
+#[derive(Debug, Args)]
+pub struct Select {
+    /// The arms shown, a `GUNGRAUN_FILTER` pattern. Their sink-only arms and controls are measured too
+    #[arg(long, value_name = "PATTERN")]
+    pub filter: Option<String>,
+    /// The bench's package
+    #[arg(short, long, value_name = "PKG")]
+    pub package: Option<String>,
+    /// The bench target
+    #[arg(long, value_name = "TARGET")]
+    pub bench: Option<String>,
+    /// Features to enable, comma-separated
+    #[arg(long, value_name = "FEATURES")]
+    pub features: Option<String>,
+}
+
+/// The CPUs a run pins to and how long it waits for the host lock.
+#[derive(Debug, Args)]
+pub struct Pinning {
+    /// The CPUs to pin to, else two physical cores picked from /sys
+    #[arg(long, value_name = "LIST", default_value = "auto")]
+    pub cpus: String,
+    /// How long to wait for the host lock, such as 15m
+    #[arg(long, value_name = "DURATION", default_value = "15m")]
+    pub lock_wait: String,
+}
+
+/// `ab build`.
+#[derive(Debug, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one of the command line's own switches"
+)]
+pub struct AbBuild {
+    /// The base revision
+    #[arg(long, value_name = "REV")]
+    pub before: String,
+    /// The head revision, or `worktree`
+    #[arg(long, value_name = "REV", default_value = "worktree")]
+    pub after: String,
+    /// The bundle directory
+    #[arg(long, value_name = "DIR")]
+    pub out: PathBuf,
+    /// Two more rebuilds of the base, for a build floor
+    #[arg(long)]
+    pub build_floor: bool,
+    /// One more rebuild of each side, for a recheck
+    #[arg(long, requires = "build_floor")]
+    pub recheck: bool,
+    /// Replace another bundle in --out
+    #[arg(short, long)]
+    pub force: bool,
+    /// Show what would be built as JSON, and build nothing
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+}
+
+/// `host`.
+#[derive(Debug, Subcommand)]
+pub enum Host {
+    /// Report the CPUs, load and warm-up a run here would take, measuring nothing
+    Check(HostCheck),
+}
+
+/// `host check`.
+#[derive(Debug, Args)]
+pub struct HostCheck {
+    /// The CPUs to pin to, else two physical cores picked from /sys
+    #[arg(long, value_name = "LIST", default_value = "auto")]
+    pub cpus: String,
+    /// The 1-minute load a run waits under
+    #[arg(long, value_name = "LOAD", default_value = "0.1")]
+    pub load_ceiling: f64,
+    /// How long to wait for the load, such as 15m
+    #[arg(long, value_name = "DURATION", default_value = "15m")]
+    pub wait: String,
+    /// How long the pinned CPUs warm before a run, such as 45s
+    #[arg(long, value_name = "DURATION", default_value = "45s")]
+    pub warm: String,
+}
+
+/// `callgrind`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("pair").multiple(false)))]
+pub struct Callgrind {
+    /// The base revision, else the working tree alone
+    #[arg(long, value_name = "REV", group = "pair")]
+    pub base: Option<String>,
+    /// A prebuilt bench executable, the head of the pair
+    #[arg(long, value_name = "PATH", group = "pair", requires = "against")]
+    pub exe: Option<PathBuf>,
+    /// The prebuilt executable the head is compared with
+    #[arg(long, value_name = "PATH", requires = "exe")]
+    pub against: Option<PathBuf>,
+    /// Which arms and which bench.
+    #[command(flatten)]
+    pub select: Select,
+    /// The functions shown
+    #[arg(long, value_name = "N", default_value_t = 12)]
+    pub top: usize,
+    /// The source lines shown
+    #[arg(long, value_name = "N", default_value_t = 20)]
+    pub lines: usize,
+}
+
+/// `micro`.
+#[derive(Debug, Subcommand)]
+pub enum Micro {
+    /// One raw count of an arm at N iterations, as JSON
+    Count(MicroCount),
+    /// The arms a micro example has
+    List(MicroList),
+    /// A micro A/B, or with --raw each repeat's figures
+    Ab(MicroAb),
+    /// Build a bench target with PGO, and BOLT on request
+    Pgo(MicroPgo),
+}
+
+/// `micro count`.
+#[derive(Debug, Args)]
+pub struct MicroCount {
+    /// The micro example's executable
+    pub exe: PathBuf,
+    /// The arm
+    pub arm: String,
+    /// The iterations
+    pub iterations: u64,
+    /// The CPU to pin to
+    #[arg(long, value_name = "CPU")]
+    pub pin: Option<usize>,
+    /// glibc's tcache count
+    #[arg(long, value_name = "COUNT", default_value_t = 4096)]
+    pub tcache: u32,
+    /// Count under Callgrind instead of perf stat
+    #[arg(long)]
+    pub callgrind: bool,
+    /// The perf events, comma-separated
+    #[arg(long, value_name = "EVENTS")]
+    pub events: Option<String>,
+    /// How long to wait for the host lock, such as 15m
+    #[arg(long, value_name = "DURATION", default_value = "15m")]
+    pub lock_wait: String,
+}
+
+/// `micro list`.
+#[derive(Debug, Args)]
+pub struct MicroList {
+    /// The micro example's executable
+    pub exe: PathBuf,
+}
+
+/// `micro ab`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("against_what").multiple(false)))]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one of the command line's own switches"
+)]
+pub struct MicroAb {
+    /// The micro example
+    pub example: String,
+    /// Features to enable, comma-separated
+    #[arg(long, value_name = "FEATURES")]
+    pub features: Option<String>,
+    /// The arms, comma-separated
+    #[arg(long, value_name = "ARMS")]
+    pub arms: Option<String>,
+    /// The base revision
+    #[arg(long, value_name = "REV", group = "against_what")]
+    pub base: Option<String>,
+    /// A prebuilt example executable
+    #[arg(long, value_name = "PATH", group = "against_what")]
+    pub exe: Option<PathBuf>,
+    /// The prebuilt executable it is measured against
+    #[arg(long, value_name = "PATH", requires = "exe")]
+    pub against: Option<PathBuf>,
+    /// Each arm against the example's control arm
+    #[arg(long, group = "against_what")]
+    pub control: bool,
+    /// Elapsed time as well as instructions
+    #[arg(long)]
+    pub elapsed: bool,
+    /// Count under Callgrind instead of perf stat
+    #[arg(long)]
+    pub callgrind: bool,
+    /// Cycles and branch misses as well
+    #[arg(long)]
+    pub side: bool,
+    /// The iterations, else sized from a timed probe
+    #[arg(long = "n", value_name = "N")]
+    pub iterations: Option<u64>,
+    /// The ABBA blocks, each two reads a side
+    #[arg(long, value_name = "N", default_value_t = 3)]
+    pub repeats: usize,
+    /// The time each count is sized to fill
+    #[arg(long, value_name = "SECONDS", default_value_t = 2.0)]
+    pub seconds: f64,
+    /// glibc's tcache count
+    #[arg(long, value_name = "COUNT", default_value_t = 4096)]
+    pub tcache: u32,
+    /// The CPU to pin to
+    #[arg(long, value_name = "CPU")]
+    pub pin: Option<usize>,
+    /// Seconds of warm-up before counting
+    #[arg(long, value_name = "SECONDS")]
+    pub warmup: Option<f64>,
+    /// Each repeat's full-precision figures, and no verdict
+    #[arg(long)]
+    pub raw: bool,
+    /// How long to wait for the host lock, such as 15m
+    #[arg(long, value_name = "DURATION", default_value = "15m")]
+    pub lock_wait: String,
+}
+
+/// `micro pgo`.
+#[derive(Debug, Args)]
+pub struct MicroPgo {
+    /// The bench target
+    pub bench: String,
+    /// Features to enable, comma-separated
+    #[arg(long, value_name = "FEATURES")]
+    pub features: Option<String>,
+    /// BOLT the PGO build as well
+    #[arg(long)]
+    pub bolt: bool,
+    /// Build for plain x86-64 as the baseline
+    #[arg(long)]
+    pub baseline: bool,
+    /// Seconds the profiling run takes
+    #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+    pub profile_time: u64,
+    /// Run the built bench
+    #[arg(long)]
+    pub run: bool,
+}
+
+/// `remote`.
+#[derive(Debug, Args)]
+pub struct Remote {
+    /// The host, by its name in the hosts file
+    #[arg(long, value_name = "NAME")]
+    pub host: String,
+    /// Show the transfers and the command as JSON, and run nothing
+    #[arg(short = 'n', long)]
+    pub dry_run: bool,
+    /// The subcommand and its flags, after --
+    #[arg(last = true, required = true, value_name = "SUBCOMMAND")]
+    pub args: Vec<OsString>,
+}
+
+/// How a command ended when it didn't finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// The run failed.
+    Failed = 1,
+    /// The command line was wrong.
+    Usage = 2,
+    /// A bundle, side, run directory or host name doesn't exist.
+    NotFound = 3,
+    /// Perf counters or `/proc/stat` can't be read.
+    Permission = 4,
+    /// The host lock was held past `--lock-wait`, or `--out` holds another bundle.
+    Conflict = 5,
+}
+
+impl Exit {
+    /// The `error_type` a failure reports.
+    #[must_use]
+    pub const fn error_type(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Usage => "usage",
+            Self::NotFound => "not_found",
+            Self::Permission => "permission",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+/// A command that didn't finish: why, the input that was wrong, and what to do instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The exit code and `error_type`.
+    pub exit: Exit,
+    /// What went wrong.
+    pub message: String,
+    /// The input it concerns.
+    pub input: Value,
+    /// What to do instead.
+    pub suggestion: String,
+    /// Whether running it again could work.
+    pub retryable: bool,
+}
+
+impl Failure {
+    /// The failure as the JSON document `-o json` prints.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        json!({
+            "error_type": self.exit.error_type(), "message": self.message, "input": self.input,
+            "suggestion": self.suggestion, "retryable": self.retryable,
+        })
+    }
+}
+
+/// The subcommand's name, for a failure that names it.
+const fn name(command: &Command) -> &'static str {
+    match command {
+        Command::Ab(Ab {
+            command: Some(AbCommand::Build(_)),
+            ..
+        }) => "ab build",
+        Command::Ab(_) => "ab",
+        Command::Host(Host::Check(_)) => "host check",
+        Command::Callgrind(_) => "callgrind",
+        Command::Micro(Micro::Count(_)) => "micro count",
+        Command::Micro(Micro::List(_)) => "micro list",
+        Command::Micro(Micro::Ab(_)) => "micro ab",
+        Command::Micro(Micro::Pgo(_)) => "micro pgo",
+        Command::Remote(_) => "remote",
+    }
+}
+
+/// Run the parsed command.
+///
+/// # Errors
+///
+/// Every subcommand, until it is built, fails with exit 1 and says so.
+pub fn run(cli: &Cli) -> Result<(), Failure> {
+    let command = name(&cli.command);
+    Err(Failure {
+        exit: Exit::Failed,
+        message: format!("`{command}` isn't implemented in this version"),
+        input: json!({ "command": command }),
+        suggestion: "run `cargo bench-harness --help` for what this version does".to_owned(),
+        retryable: false,
+    })
+}
+
+/// The arguments with the `bench-harness` cargo adds when it runs `cargo bench-harness` taken out,
+/// so the binary runs the same either way.
+#[must_use]
+pub fn arguments(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args: Vec<OsString> = args.into_iter().collect();
+    if args.get(1).is_some_and(|arg| arg == "bench-harness") {
+        args.remove(1);
+    }
+    args
+}
+
+/// The whole command: parse, run, report and exit. Help and version exit 0, and bad usage 2.
+pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
+    let cli = match Cli::try_parse_from(arguments(args)) {
+        Ok(cli) => cli,
+        Err(why) => {
+            why.print().ok();
+            return ExitCode::from(u8::try_from(why.exit_code()).unwrap_or(2));
+        }
+    };
+    let output = cli.global.output.unwrap_or_else(|| {
+        if std::io::stdout().is_terminal() {
+            Output::Text
+        } else {
+            Output::Json
+        }
+    });
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            match output {
+                Output::Json => println!("{}", failure.json()),
+                Output::Text => {
+                    eprintln!(
+                        "cargo bench-harness: {}\n  {}",
+                        failure.message, failure.suggestion
+                    );
+                }
+            }
+            ExitCode::from(failure.exit as u8)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(line: &str) -> Result<Cli, ErrorKind> {
+        let args = std::iter::once("cargo-bench-harness").chain(line.split_whitespace());
+        Cli::try_parse_from(arguments(args.map(OsString::from))).map_err(|why| why.kind())
+    }
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    /// `--help` lists every subcommand, a child's help lists its own, and the exit codes are there.
+    #[test]
+    fn help_lists_every_subcommand_and_the_exit_codes() {
+        let help = |path: &[&str]| {
+            let mut command = Cli::command();
+            for name in path {
+                command = command.find_subcommand(name).expect("a subcommand").clone();
+            }
+            command.render_long_help().to_string()
+        };
+        let top = help(&[]);
+        for name in [
+            "ab",
+            "host",
+            "callgrind",
+            "micro",
+            "remote",
+            "Exit codes:",
+            "--output",
+        ] {
+            assert!(top.contains(name), "{name} in {top}");
+        }
+        let children: [(&[&str], &[&str]); 5] = [
+            (
+                &["ab"],
+                &["build", "--base", "--exe", "--build-floor", "--lock-wait"],
+            ),
+            (&["host"], &["check"]),
+            (&["micro"], &["count", "list", "ab", "pgo"]),
+            (&["micro", "ab"], &["--repeats", "--raw", "--control"]),
+            (&["remote"], &["--host", "--dry-run"]),
+        ];
+        for (path, names) in children {
+            let text = help(path);
+            for name in names {
+                assert!(text.contains(name), "{name} in {path:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_subcommand_parses_its_flags_and_refuses_a_wrong_mix() {
+        let cases: [(&str, Result<(), ErrorKind>); 20] = [
+            ("bench-harness ab --base v1", Ok(())),
+            (
+                "ab --base v1 --cpus 0,2 --no-host-check --lock-wait 5m -p pkg --bench instr",
+                Ok(()),
+            ),
+            (
+                "micro ab instr_csv --exe a --against b --arms x,y --side --pin 0",
+                Ok(()),
+            ),
+            (
+                "ab --base v1 --head v2 --filter *::a --build-floor --recheck",
+                Ok(()),
+            ),
+            ("ab --exe a --against b --runner r", Ok(())),
+            ("ab", Err(ErrorKind::MissingRequiredArgument)),
+            (
+                "ab --base v1 --exe a --against b",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            ("ab --exe a", Err(ErrorKind::MissingRequiredArgument)),
+            (
+                "ab --base v1 --recheck",
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+            ("ab build --before v1 --out bundle -n", Ok(())),
+            (
+                "ab build --out bundle",
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+            ("host check --cpus 0,2 --load-ceiling 0.2", Ok(())),
+            ("callgrind", Ok(())),
+            (
+                "callgrind --base v1 --exe a --against b",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            ("micro count exe arm 100 --pin 0", Ok(())),
+            ("micro ab instr_csv --n 20 --repeats 3 --raw", Ok(())),
+            (
+                "micro ab instr_csv --base v1 --control",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            ("remote --host quiet -- ab --base v1", Ok(())),
+            (
+                "remote --host quiet",
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+            ("frobnicate", Err(ErrorKind::InvalidSubcommand)),
+        ];
+        for (line, want) in cases {
+            assert_eq!(parse(line).map(|_| ()), want, "{line}");
+        }
+        let Ok(Cli {
+            global,
+            command: Command::Remote(remote),
+        }) = parse("-o json remote --host quiet -- micro count exe arm 10")
+        else {
+            panic!("a remote command");
+        };
+        assert_eq!(global.output, Some(Output::Json));
+        assert_eq!(remote.args.len(), 5, "{:?}", remote.args);
+        assert_eq!(parse("-V").map(|_| ()), Err(ErrorKind::DisplayVersion));
+        assert!(parse("-vv host check").is_ok_and(|cli| cli.global.verbose == 2));
+    }
+
+    /// Until a subcommand is built it fails as data: exit 1, `error_type` failed, the command named.
+    #[test]
+    fn an_unbuilt_subcommand_fails_with_a_structured_error() {
+        for (line, command) in [
+            ("ab --base v1", "ab"),
+            ("ab build --before v1 --out b", "ab build"),
+            ("micro list exe", "micro list"),
+            ("remote --host quiet -- ab --base v1", "remote"),
+        ] {
+            let cli = parse(line).expect("a parsed command");
+            let failure = run(&cli).expect_err("not built");
+            assert_eq!(failure.exit as u8, 1);
+            let shown = failure.json();
+            assert_eq!(
+                (
+                    &shown["error_type"],
+                    &shown["input"]["command"],
+                    &shown["retryable"]
+                ),
+                (&json!("failed"), &json!(command), &json!(false))
+            );
+        }
+        let codes: Vec<(u8, &str)> = [
+            Exit::Failed,
+            Exit::Usage,
+            Exit::NotFound,
+            Exit::Permission,
+            Exit::Conflict,
+        ]
+        .map(|exit| (exit as u8, exit.error_type()))
+        .into();
+        assert_eq!(
+            codes,
+            [
+                (1, "failed"),
+                (2, "usage"),
+                (3, "not_found"),
+                (4, "permission"),
+                (5, "conflict")
+            ]
+        );
+    }
+}
