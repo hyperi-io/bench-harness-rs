@@ -29,6 +29,7 @@ use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
 use crate::lock::{lock_path, parse_duration};
+use crate::micro::{self, count, perf_stat};
 use crate::run::output;
 
 const EXIT_CODES: &str = "\
@@ -232,6 +233,14 @@ fn duration(text: &str) -> Result<Duration, String> {
     parse_duration(text).ok_or_else(|| format!("{text:?} isn't a duration such as 90s, 15m or 1h"))
 }
 
+/// Seconds as a finite number of 0 or more, such as 0.5.
+fn seconds(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .ok_or_else(|| format!("{text:?} isn't a number of seconds such as 0.5 or 45"))
+}
+
 /// `ab build`.
 #[derive(Debug, Args)]
 #[allow(
@@ -321,6 +330,9 @@ pub struct Callgrind {
     /// The source lines shown
     #[arg(long, value_name = "N", default_value_t = 20)]
     pub lines: usize,
+    /// The CPUs both sides run pinned to, else two physical cores picked from /sys
+    #[arg(long, value_name = "LIST", default_value = "auto", value_parser = host::parse_cpus)]
+    pub cpus: CpuChoice,
     /// How long to wait for the host lock, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
@@ -346,20 +358,21 @@ pub struct MicroCount {
     pub exe: PathBuf,
     /// The arm
     pub arm: String,
-    /// The iterations
-    pub iterations: u64,
-    /// The CPU to pin to
+    /// The iterations, each counted in turn in one host session
+    #[arg(required = true, num_args = 1..)]
+    pub iterations: Vec<u64>,
+    /// The CPU to pin to, else the host check's pick
     #[arg(long, value_name = "CPU")]
     pub pin: Option<usize>,
     /// glibc's tcache count
     #[arg(long, value_name = "COUNT", default_value_t = 4096)]
     pub tcache: u32,
     /// Count under Callgrind instead of perf stat
-    #[arg(long)]
+    #[arg(long, conflicts_with = "events")]
     pub callgrind: bool,
     /// The perf events, comma-separated
-    #[arg(long, value_name = "EVENTS")]
-    pub events: Option<String>,
+    #[arg(long, value_name = "EVENTS", default_value = "instructions:u")]
+    pub events: String,
     /// How long to wait for the host lock, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
@@ -382,50 +395,53 @@ pub struct MicroList {
 pub struct MicroAb {
     /// The micro example
     pub example: String,
+    /// The example's package, else the one cargo finds
+    #[arg(short, long, value_name = "PKG")]
+    pub package: Option<String>,
     /// Features to enable, comma-separated
     #[arg(long, value_name = "FEATURES")]
     pub features: Option<String>,
     /// The arms, comma-separated
     #[arg(long, value_name = "ARMS")]
     pub arms: Option<String>,
-    /// The base revision
+    /// A revision built as A, with the working tree as B, both in one path
     #[arg(long, value_name = "REV", group = "against_what")]
     pub base: Option<String>,
-    /// A prebuilt example executable
+    /// A prebuilt example executable, A
     #[arg(long, value_name = "PATH", group = "against_what")]
     pub exe: Option<PathBuf>,
-    /// The prebuilt executable it is measured against
+    /// A prebuilt example executable, B, read against A
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub against: Option<PathBuf>,
-    /// Each arm against the example's control arm
+    /// The working tree built twice in one path, B read against A, the run void if B moves
     #[arg(long, group = "against_what")]
     pub control: bool,
-    /// Elapsed time as well as instructions
+    /// Elapsed time in place of instructions
     #[arg(long)]
     pub elapsed: bool,
     /// Count under Callgrind instead of perf stat
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["elapsed", "side"])]
     pub callgrind: bool,
-    /// Cycles and branch misses as well
+    /// Cycles and branch misses of A as well, when counting instructions
     #[arg(long)]
     pub side: bool,
-    /// The iterations, else sized from a timed probe
+    /// The iterations, else sized from timed runs to fill --seconds
     #[arg(long = "n", value_name = "N")]
     pub iterations: Option<u64>,
-    /// The ABBA blocks, each two reads a side
-    #[arg(long, value_name = "N", default_value_t = 3)]
-    pub repeats: usize,
-    /// The time each count is sized to fill
-    #[arg(long, value_name = "SECONDS", default_value_t = 2.0)]
+    /// Estimates of one build, or ABBA blocks of two, each two estimates a side
+    #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
+    pub repeats: u16,
+    /// The time a sized N fills
+    #[arg(long, value_name = "SECONDS", default_value_t = 2.0, value_parser = seconds)]
     pub seconds: f64,
     /// glibc's tcache count
     #[arg(long, value_name = "COUNT", default_value_t = 4096)]
     pub tcache: u32,
-    /// The CPU to pin to
+    /// The CPU to pin to, else the host check's pick
     #[arg(long, value_name = "CPU")]
     pub pin: Option<usize>,
-    /// Seconds of warm-up before counting
-    #[arg(long, value_name = "SECONDS")]
+    /// Seconds of runs of A's first arm before timing, with --elapsed
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
     pub warmup: Option<f64>,
     /// Each repeat's full-precision figures, and no verdict
     #[arg(long)]
@@ -440,6 +456,9 @@ pub struct MicroAb {
 pub struct MicroPgo {
     /// The bench target
     pub bench: String,
+    /// The bench's package, else the one cargo finds
+    #[arg(short, long, value_name = "PKG")]
+    pub package: Option<String>,
     /// Features to enable, comma-separated
     #[arg(long, value_name = "FEATURES")]
     pub features: Option<String>,
@@ -593,6 +612,10 @@ pub fn run(cli: &Cli) -> Result<Done, Failure> {
         Command::Ab(Ab { command: None, run }) => return ab_exploratory(&cli.global, run),
         Command::Host(Host::Check(args)) => return host_check(args),
         Command::Callgrind(args) => return callgrind(&cli.global, args),
+        Command::Micro(Micro::Count(args)) => return micro_count(args),
+        Command::Micro(Micro::List(args)) => return micro_list(args),
+        Command::Micro(Micro::Ab(args)) => return micro_ab(&cli.global, args),
+        Command::Micro(Micro::Pgo(args)) => return micro_pgo(args),
         _ => {}
     }
     let command = name(&cli.command);
@@ -673,6 +696,10 @@ fn ab_failure(why: &AbError, input: Value) -> Failure {
         AbError::Conflict(_) => (
             Exit::Conflict,
             "wait for the other run or raise --lock-wait, or name another --out",
+        ),
+        AbError::Permission(_) => (
+            Exit::Permission,
+            "lower kernel.perf_event_paranoid to 2 or under, or count with --callgrind",
         ),
         AbError::Interrupted(signal) => (Exit::Interrupted(*signal), "run it again"),
     };
@@ -905,6 +932,7 @@ fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
         filter: args.select.filter.clone(),
         top: args.top,
         lines: args.lines,
+        cpus: args.cpus.clone(),
         lock_wait: args.lock_wait,
     };
     let quiet = global.quiet;
@@ -913,18 +941,237 @@ fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
             eprintln!("callgrind: {line}");
         }
     };
-    let (report, lock) = callgrind::run(&tools, &asked, &progress, &interrupt)
+    let (report, record) = callgrind::run(&tools, &asked, &progress, &interrupt)
         .map_err(|why| ab_failure(&why, input.clone()))?;
     for warning in &report.warnings {
         eprintln!("callgrind: {warning}");
     }
+    let cpus = record["host_check"]["cpus"].clone();
+    let pinned: Vec<String> = cpus
+        .as_array()
+        .map_or_default(|cpus| cpus.iter().map(Value::to_string).collect());
     let mut json = report.json;
     json["out"] = json!(out);
-    json["lock"] = lock;
+    json["cpus"] = cpus;
+    json["host_check"] = record["host_check"].clone();
+    json["lock"] = record["lock"].clone();
+    Ok(Done {
+        json,
+        text: format!(
+            "{}\n\nPinned to CPUs {}",
+            report.text.trim_end(),
+            pinned.join(",")
+        ),
+        bare: out.display().to_string(),
+    })
+}
+
+/// A usage failure: exit 2, with what to do instead.
+fn usage(message: String, input: Value, suggestion: &str) -> Failure {
+    Failure {
+        exit: Exit::Usage,
+        message,
+        input,
+        suggestion: suggestion.to_owned(),
+        retryable: false,
+    }
+}
+
+/// The CPUs a micro run takes, a shared bench slot's refusal of a timing a usage failure.
+fn micro_cpus(pin: Option<usize>, elapsed: bool, input: &Value) -> Result<CpuChoice, Failure> {
+    let shared = std::env::var(micro::SHARED_CPU).ok();
+    micro::cpus(shared.as_deref(), pin, elapsed).map_err(|why| {
+        usage(
+            why,
+            input.clone(),
+            "count instructions, or unset HYPERI_AI_BENCH_CPU",
+        )
+    })
+}
+
+/// `micro count`: raw counts of one arm at each N asked, in one host session.
+fn micro_count(args: &MicroCount) -> Result<Done, Failure> {
+    let input = json!({ "command": "micro count", "exe": args.exe, "arm": args.arm });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    let cpus = micro_cpus(args.pin, false, &input)?;
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let exe =
+        absolute(&args.exe).map_err(|why| failed(format!("{}: {why}", args.exe.display())))?;
+    let events = if args.callgrind {
+        Vec::new()
+    } else {
+        args.events.split(',').map(str::to_owned).collect()
+    };
+    let ask = count::Ask {
+        exe: &exe,
+        arm: &args.arm,
+        iterations: &args.iterations,
+        events,
+        tcache: args.tcache,
+        cpus,
+        lock_wait: args.lock_wait,
+    };
+    let (counted, record) =
+        count::run(&ask, &interrupt).map_err(|why| ab_failure(&why, input.clone()))?;
+    let line = |counted: &count::Counted| {
+        let counts: Vec<String> = counted
+            .counts
+            .iter()
+            .map(|(event, count)| format!("{event} {count}"))
+            .collect();
+        format!("{} {}", counted.n, counts.join(" "))
+    };
+    let bare: Vec<String> = counted
+        .iter()
+        .map(|counted| {
+            counted
+                .counts
+                .first()
+                .map_or_default(|(_, count)| count.to_string())
+        })
+        .collect();
+    Ok(Done {
+        json: json!({
+            "exe": exe, "arm": args.arm,
+            "counts": counted.iter().map(count::Counted::json).collect::<Vec<_>>(),
+            "host_check": record["host_check"], "lock": record["lock"],
+        }),
+        text: counted.iter().map(line).collect::<Vec<_>>().join("\n"),
+        bare: bare.join("\n"),
+    })
+}
+
+/// `micro list`: the arms an example has.
+fn micro_list(args: &MicroList) -> Result<Done, Failure> {
+    let input = json!({ "command": "micro list", "exe": args.exe });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let exe =
+        absolute(&args.exe).map_err(|why| failed(format!("{}: {why}", args.exe.display())))?;
+    let arms = micro::arms(&exe, &interrupt).map_err(|why| ab_failure(&why, input.clone()))?;
+    Ok(Done {
+        json: json!({ "exe": exe, "arms": arms }),
+        text: arms.join("\n"),
+        bare: arms.join("\n"),
+    })
+}
+
+/// `micro ab`: an estimate an iteration for each arm of one build or two, B judged against A.
+fn micro_ab(global: &Global, args: &MicroAb) -> Result<Done, Failure> {
+    let input = json!({ "command": "micro ab", "example": args.example });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    let cpus = micro_cpus(args.pin, args.elapsed, &input)?;
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let tools = Tools::from_env();
+    let here =
+        std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
+    let found = Git::top_level(&tools.git, &here);
+    let path =
+        |path: &PathBuf| absolute(path).map_err(|why| failed(format!("{}: {why}", path.display())));
+    let builds = match (&args.base, &args.exe, args.control) {
+        (Some(base), _, _) => micro::ab::Builds::Base(base.clone()),
+        (_, Some(exe), _) => micro::ab::Builds::Prebuilt {
+            exe: path(exe)?,
+            against: args.against.as_ref().map(path).transpose()?,
+        },
+        (_, _, true) => micro::ab::Builds::Control,
+        _ => micro::ab::Builds::Tree,
+    };
+    let needs_git = matches!(
+        builds,
+        micro::ab::Builds::Base(_) | micro::ab::Builds::Control
+    );
+    let repo = match found {
+        Some(repo) => repo,
+        None if needs_git => {
+            return Err(failed(format!(
+                "{} isn't inside a git repository",
+                here.display()
+            )));
+        }
+        None => here,
+    };
+    let measure = if args.elapsed {
+        perf_stat::Measure::Elapsed
+    } else if args.callgrind {
+        perf_stat::Measure::Callgrind
+    } else {
+        perf_stat::Measure::Instructions
+    };
+    let ask = micro::ab::Ask {
+        example: args.example.clone(),
+        package: args.package.clone(),
+        features: args.features.clone(),
+        arms: args.arms.clone(),
+        builds,
+        measure,
+        side: args.side,
+        n: args.iterations,
+        repeats: usize::from(args.repeats),
+        seconds: args.seconds,
+        tcache: args.tcache,
+        cpus,
+        warmup: args.warmup.unwrap_or_default(),
+        raw: args.raw,
+        lock_wait: args.lock_wait,
+        repo,
+    };
+    let quiet = global.quiet;
+    let progress = |line: &str| {
+        if !quiet {
+            eprintln!("micro ab: {line}");
+        }
+    };
+    let (report, record) = micro::ab::run(&tools, &ask, &progress, &interrupt)
+        .map_err(|why| ab_failure(&why, input.clone()))?;
+    let mut json = report.json;
+    json["host_check"] = record["host_check"].clone();
+    json["lock"] = record["lock"].clone();
+    if let Some(why) = report.void {
+        return Err(Failure {
+            exit: Exit::Failed,
+            message: why,
+            input: json,
+            suggestion: "find what a rebuild of the same tree moves before reading a change"
+                .to_owned(),
+            retryable: false,
+        });
+    }
     Ok(Done {
         json,
         text: report.text.trim_end().to_owned(),
-        bare: out.display().to_string(),
+        bare: report.text.trim_end().to_owned(),
+    })
+}
+
+/// `micro pgo`: a bench target built through PGO, and BOLT on request.
+fn micro_pgo(args: &MicroPgo) -> Result<Done, Failure> {
+    let input = json!({ "command": "micro pgo", "bench": args.bench });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let tools = Tools::from_env();
+    let here =
+        std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
+    let ask = micro::pgo::Ask {
+        bench: args.bench.clone(),
+        package: args.package.clone(),
+        features: args.features.clone(),
+        bolt: args.bolt,
+        baseline: args.baseline,
+        profile_time: args.profile_time,
+        run: args.run,
+        repo: Git::top_level(&tools.git, &here).unwrap_or(here),
+    };
+    let exe = micro::pgo::build(&tools.cargo, &ask, &interrupt)
+        .map_err(|why| ab_failure(&why, input.clone()))?;
+    Ok(Done {
+        json: json!({ "exe": exe }),
+        text: exe.display().to_string(),
+        bare: exe.display().to_string(),
     })
 }
 
@@ -1136,7 +1383,7 @@ mod tests {
 
     #[test]
     fn each_subcommand_parses_its_flags_and_refuses_a_wrong_mix() {
-        let cases: [(&str, Result<(), ErrorKind>); 26] = [
+        let cases: [(&str, Result<(), ErrorKind>); 35] = [
             (
                 "host check --cpus 0 --warm 0 --wait 90 --lock-wait 1h",
                 Ok(()),
@@ -1188,7 +1435,40 @@ mod tests {
             ),
             ("callgrind --exe a", Err(ErrorKind::MissingRequiredArgument)),
             ("micro count exe arm 100 --pin 0", Ok(())),
+            (
+                "micro count exe arm 0 100 400 2000 --events cycles:u",
+                Ok(()),
+            ),
+            (
+                "micro count exe arm",
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+            (
+                "micro count exe arm 100 --callgrind --events cycles:u",
+                Err(ErrorKind::ArgumentConflict),
+            ),
             ("micro ab instr_csv --n 20 --repeats 3 --raw", Ok(())),
+            (
+                "micro ab instr_csv --callgrind --elapsed",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            (
+                "micro ab instr_csv --callgrind --side",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            (
+                "micro ab instr_csv --repeats 0",
+                Err(ErrorKind::ValueValidation),
+            ),
+            (
+                "micro ab instr_csv --elapsed --warmup 45 --seconds 0.5",
+                Ok(()),
+            ),
+            (
+                "micro ab instr_csv --elapsed --warmup inf",
+                Err(ErrorKind::ValueValidation),
+            ),
+            ("micro pgo lines -p grippo --bolt --baseline --run", Ok(())),
             (
                 "micro ab instr_csv --base v1 --control",
                 Err(ErrorKind::ArgumentConflict),
@@ -1219,24 +1499,18 @@ mod tests {
     /// Until a subcommand is built it fails as data: exit 1, `error_type` failed, the command named.
     #[test]
     fn an_unbuilt_subcommand_fails_with_a_structured_error() {
-        for (line, command) in [
-            ("micro count exe arm 10", "micro count"),
-            ("micro list exe", "micro list"),
-            ("remote --host quiet -- ab --base v1", "remote"),
-        ] {
-            let cli = parse(line).expect("a parsed command");
-            let failure = run(&cli).expect_err("not built");
-            assert_eq!(failure.exit.code(), 1);
-            let shown = failure.json();
-            assert_eq!(
-                (
-                    &shown["error_type"],
-                    &shown["input"]["command"],
-                    &shown["retryable"]
-                ),
-                (&json!("failed"), &json!(command), &json!(false))
-            );
-        }
+        let cli = parse("remote --host quiet -- ab --base v1").expect("a parsed command");
+        let failure = run(&cli).expect_err("not built");
+        assert_eq!(failure.exit.code(), 1);
+        let shown = failure.json();
+        assert_eq!(
+            (
+                &shown["error_type"],
+                &shown["input"]["command"],
+                &shown["retryable"]
+            ),
+            (&json!("failed"), &json!("remote"), &json!(false))
+        );
         let codes: Vec<(u8, &str)> = [
             Exit::Failed,
             Exit::Usage,

@@ -321,11 +321,67 @@ pub(crate) fn python_json(value: &Value) -> String {
     }
 }
 
+/// `text` split as Python's `str.splitlines` splits it.
+pub(crate) fn python_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.char_indices().find(|(_, c)| {
+            matches!(
+                c,
+                '\n' | '\r'
+                    | '\u{b}'
+                    | '\u{c}'
+                    | '\u{1c}'
+                    | '\u{1d}'
+                    | '\u{1e}'
+                    | '\u{85}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+            )
+        });
+        let (line, next) = match end {
+            None => (rest, ""),
+            Some((at, c)) => {
+                let after = &rest[at + c.len_utf8()..];
+                let after = if c == '\r' {
+                    after.strip_prefix('\n').unwrap_or(after)
+                } else {
+                    after
+                };
+                (&rest[..at], after)
+            }
+        };
+        rest = next;
+        Some(line)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_text_splits_into_lines_where_python_splits_it() {
+        let cases: [(&str, &[&str]); 6] = [
+            ("", &[]),
+            ("a", &["a"]),
+            ("a\n", &["a"]),
+            ("a\r\nb\rc\n\nd", &["a", "b", "c", "", "d"]),
+            (
+                "a\u{b}b\u{c}c\u{1c}d\u{85}e\u{2028}f",
+                &["a", "b", "c", "d", "e", "f"],
+            ),
+            ("\n", &[""]),
+        ];
+        for (text, want) in cases {
+            assert_eq!(python_lines(text).collect::<Vec<_>>(), want, "{text:?}");
+        }
+    }
 
     /// The run as hyperi-ci's tests dump it: maps, sets as sorted lists.
     fn dumped(run: &SideRun) -> Value {

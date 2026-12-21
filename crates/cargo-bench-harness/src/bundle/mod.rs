@@ -186,7 +186,7 @@ fn side_block(tree: &Path) -> Result<Block, BundleError> {
 }
 
 /// Replaces `dest` with the tree at `commit`.
-fn extract(git: &Git<'_>, commit: &str, dest: &Path) -> Result<(), BundleError> {
+pub(crate) fn extract(git: &Git<'_>, commit: &str, dest: &Path) -> Result<(), BundleError> {
     if dest.exists() {
         fs::remove_dir_all(dest).map_err(io_error(dest))?;
     }
@@ -224,7 +224,7 @@ fn generate_lock(
 /// The pathspecs a working-tree snapshot leaves out: the build's own directories, and the bundle
 /// when it sits in the repo and git doesn't ignore it already. `git add` refuses a pathspec that
 /// names an ignored path, an exclude included.
-fn snapshot_excludes(git: &Git<'_>, repo: &Path, out: &Path) -> Vec<String> {
+pub(crate) fn snapshot_excludes(git: &Git<'_>, repo: &Path, out: &Path) -> Vec<String> {
     let mut excludes = vec![
         ":(exclude,glob).bench-src*".to_owned(),
         ":(exclude,glob).bench-src*/**".to_owned(),

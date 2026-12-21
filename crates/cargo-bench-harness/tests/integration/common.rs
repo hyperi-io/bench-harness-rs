@@ -44,6 +44,15 @@ impl Drop for Scratch {
     }
 }
 
+/// The first CPU this process may run on, for a pinned run, since a lease or a container can
+/// leave CPU 0 out.
+pub fn a_cpu() -> usize {
+    let allowed = rustix::thread::sched_getaffinity(None).expect("the affinity mask");
+    (0..rustix::thread::CpuSet::MAX_CPU)
+        .find(|cpu| allowed.is_set(*cpu))
+        .expect("a CPU this process may run on")
+}
+
 /// Runs git in `repo` with a test identity, old times and no hooks or signing, and returns stdout.
 pub fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -135,7 +144,10 @@ pub fn script(path: &Path, body: &str) -> PathBuf {
 /// `cargo metadata` prints, `install-fails` fails `cargo install`, each call's arguments are
 /// appended to `calls`, and `install-pwd` holds where the last install ran. `bench` writes an
 /// "executable" holding the `GUNGRAUN_RUNNER` it saw, as gungraun's `option_env!` would bake it in,
-/// and appends to `bench-debug` its target and every profile `debug` setting it was given.
+/// and appends to `bench-debug` its target and every profile `debug` setting it was given. `build`
+/// makes an example from the `example.sh` template, the tree's `slopes` and the build number when
+/// `drift` exists, and appends to `build-dirs` where it ran and whether a `target` was there. `clean`
+/// and `pgo` only record their call.
 pub fn fake_cargo(dir: &Path) -> PathBuf {
     let control = dir.display();
     script(
@@ -164,6 +176,25 @@ case "$1" in
     echo "$target" $(env | grep '^CARGO_PROFILE_[A-Z0-9_]*_DEBUG=' | sort) >> "{control}/bench-debug"
     printf '%s' "${{GUNGRAUN_RUNNER-unset}}" > "$PWD/bench-exe"
     printf '{{"executable":"%s","target":{{"name":"%s"}}}}\n' "$PWD/bench-exe" "$target" ;;
+  build)
+    while [ $# -gt 0 ]; do
+      case "$1" in --example) example=$2 ;; esac
+      shift
+    done
+    builds=$(( $(cat "{control}/builds" 2>/dev/null || echo 0) + 1 ))
+    echo "$builds" > "{control}/builds"
+    drift=0
+    if [ -f "{control}/drift" ]; then drift=$builds; fi
+    if [ -d target ]; then found=kept; else found=fresh; fi
+    echo "$PWD $found" >> "{control}/build-dirs"
+    exe="$PWD/target/release/examples/$example"
+    mkdir -p "$(dirname "$exe")"
+    sed -e "s|@TREE@|$PWD|" -e "s|@SLOPES@|$(cat "$PWD/slopes")|" -e "s|@DRIFT@|$drift|" \
+      "{control}/example.sh" > "$exe"
+    chmod +x "$exe"
+    printf '{{"executable":"%s","target":{{"name":"%s"}}}}\n' "$exe" "$example" ;;
+  clean) ;;
+  pgo) ;;
   tree) ;;
   *) exit 1 ;;
 esac

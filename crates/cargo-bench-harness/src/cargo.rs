@@ -29,7 +29,7 @@ pub const HARNESSES: [&str; 2] = ["bench-harness", "grippo-bench-harness"];
 pub type Package = (String, String, String);
 
 /// A list as Python prints one, for messages hyperi-ci also prints.
-fn python_list(items: &[String]) -> String {
+pub(crate) fn python_list(items: &[String]) -> String {
     let quoted: Vec<String> = items.iter().map(|item| format!("'{item}'")).collect();
     format!("[{}]", quoted.join(", "))
 }
@@ -55,6 +55,40 @@ pub fn profile_env(profile: &str, key: &str) -> String {
     format!("CARGO_PROFILE_{profile}_{key}")
         .to_ascii_uppercase()
         .replace('-', "_")
+}
+
+/// The executable cargo's JSON messages name last for target `name`.
+#[must_use]
+pub fn built_executable(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|message| {
+            message["executable"]
+                .as_str()
+                .is_some_and(|exe| !exe.is_empty())
+                && message["target"]["name"].as_str() == Some(name)
+        })
+        .and_then(|message| message["executable"].as_str().map(PathBuf::from))
+}
+
+/// The package of `cargo metadata`'s `packages` that has example `name`.
+#[must_use]
+pub fn example_package(packages: &[Value], name: &str) -> Option<String> {
+    packages
+        .iter()
+        .find(|package| {
+            package["targets"].as_array().is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    target["name"].as_str() == Some(name)
+                        && target["kind"]
+                            .as_array()
+                            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "example"))
+                })
+            })
+        })
+        .and_then(|package| package["name"].as_str().map(str::to_owned))
 }
 
 /// A finished cargo run's output, or the last `chars` characters of its stderr.
@@ -416,18 +450,43 @@ impl<'a> Cargo<'a> {
             command.env(profile_env(profile, "debug"), debug);
         }
         let out = finished(command.output(), self.program, 2000)?;
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .rev()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|message| {
-                message["executable"]
-                    .as_str()
-                    .is_some_and(|exe| !exe.is_empty())
-                    && message["target"]["name"].as_str() == Some(target)
-            })
-            .and_then(|message| message["executable"].as_str().map(PathBuf::from))
+        built_executable(&String::from_utf8_lossy(&out.stdout), target)
             .ok_or_else(|| format!("no executable for bench target {target}"))
+    }
+
+    /// Builds example `name` under the release profile and returns its executable.
+    ///
+    /// # Errors
+    ///
+    /// cargo fails, with the end of its stderr, or names no executable for the example.
+    pub fn example_build(
+        &self,
+        package: Option<&str>,
+        name: &str,
+        features: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let mut args = vec!["build", "--release"];
+        if let Some(package) = package {
+            args.extend(["-p", package]);
+        }
+        args.extend(["--example", name]);
+        if let Some(features) = features.filter(|features| !features.is_empty()) {
+            args.extend(["--features", features]);
+        }
+        args.push("--message-format=json-render-diagnostics");
+        let out = self.run(&args, 2000)?;
+        built_executable(&String::from_utf8_lossy(&out.stdout), name)
+            .ok_or_else(|| format!("no {name} executable built"))
+    }
+
+    /// `cargo clean --release -p <package>`, so the next build compiles the package again.
+    ///
+    /// # Errors
+    ///
+    /// cargo fails, with the end of its stderr.
+    pub fn clean_release(&self, package: &str) -> Result<(), String> {
+        self.run(&["clean", "--release", "-p", package], 1000)
+            .map(drop)
     }
 
     /// `cargo tree -e features --prefix none` for one package, `None` when cargo fails.

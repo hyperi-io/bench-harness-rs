@@ -43,6 +43,8 @@ pub enum AbError {
     NotFound(String),
     /// Another run held the host lock past the wait, or `--out` holds something else.
     Conflict(String),
+    /// perf may not count here.
+    Permission(String),
     /// A stopping signal arrived, its number.
     Interrupted(i32),
 }
@@ -50,7 +52,10 @@ pub enum AbError {
 impl std::fmt::Display for AbError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Failed(why) | Self::NotFound(why) | Self::Conflict(why) => f.write_str(why),
+            Self::Failed(why)
+            | Self::NotFound(why)
+            | Self::Conflict(why)
+            | Self::Permission(why) => f.write_str(why),
             Self::Interrupted(signal) => write!(f, "stopped by signal {signal}"),
         }
     }

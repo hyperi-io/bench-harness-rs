@@ -23,7 +23,7 @@ use cargo_bench_harness::lock::{HostLock, LOCK_ENV, LockError};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
-use crate::common::{MARK, Scratch, marked, within, write};
+use crate::common::{MARK, Scratch, a_cpu, marked, within, write};
 
 fn built(out: &Path) {
     write(
@@ -178,8 +178,9 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
         let between = HostLock::acquire(&path, Duration::ZERO);
         assert!(between.is_ok(), "step {step}: {between:?}");
     }
+    let cpu = a_cpu();
     let plan = Plan {
-        cpus: CpuChoice::List(vec![0]),
+        cpus: CpuChoice::List(vec![cpu]),
         load_ceiling: 1000.0,
         wait: Duration::from_secs(1),
         warm: Duration::ZERO,
@@ -194,11 +195,11 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
         );
         assert_eq!(session.check(), &checked, "step {step}");
     }
-    assert_eq!(checked.cpus, [0]);
+    assert_eq!(checked.cpus, [cpu]);
     assert_ne!(checked.pmus, Vec::<String>::new());
     assert_ne!(checked.host["hostname"], "");
     let record = session.close();
-    assert_eq!(record["host_check"]["cpus"], serde_json::json!([0]));
+    assert_eq!(record["host_check"]["cpus"], serde_json::json!([cpu]));
     assert!(record["lock"]["released_at"].is_string(), "{record}");
     HostLock::acquire(&path, Duration::ZERO).unwrap();
 }
@@ -206,16 +207,9 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
 fn host_check(lock: &Path, mark: &str, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-bench-harness"));
     command
-        .args([
-            "-o",
-            "json",
-            "host",
-            "check",
-            "--cpus",
-            "0",
-            "--load-ceiling",
-            "1000",
-        ])
+        .args(["-o", "json", "host", "check", "--cpus"])
+        .arg(a_cpu().to_string())
+        .args(["--load-ceiling", "1000"])
         .args(args)
         .env(LOCK_ENV, lock)
         .env(MARK, mark)
@@ -257,7 +251,7 @@ fn a_second_run_on_a_held_host_exits_5() {
         String::from_utf8_lossy(&first.stderr)
     );
     let record = json(&first);
-    assert_eq!(record["host_check"]["cpus"], serde_json::json!([0]));
+    assert_eq!(record["host_check"]["cpus"], serde_json::json!([a_cpu()]));
     assert_eq!(record["host_check"]["warm_seconds"], 3);
     assert_eq!(record["lock"]["path"], lock.display().to_string());
     let third = host_check(&lock, "third", &["--warm", "0", "--lock-wait", "0"])

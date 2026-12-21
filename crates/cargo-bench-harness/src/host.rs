@@ -397,6 +397,20 @@ pub struct Plan {
     pub warm: Duration,
 }
 
+impl Plan {
+    /// A plan that picks and pins `cpus` and waits for and warms nothing, for a count the host's
+    /// load and clock don't move.
+    #[must_use]
+    pub const fn pin_only(cpus: CpuChoice) -> Self {
+        Self {
+            cpus,
+            load_ceiling: f64::INFINITY,
+            wait: Duration::ZERO,
+            warm: Duration::ZERO,
+        }
+    }
+}
+
 /// The host check a run records.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostCheck {

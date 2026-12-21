@@ -12,11 +12,12 @@
 //! child's own group outlives this process unless it's killed here. The lock goes with this
 //! process when it exits.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -97,6 +98,64 @@ pub fn run_group(
     interrupt: &Interrupt,
 ) -> io::Result<Ended> {
     let mut child = command.process_group(0).spawn()?;
+    wait_group(&mut child, timeout, interrupt)
+}
+
+/// How a child in its own group ended, and what it printed.
+#[derive(Debug)]
+pub struct Captured {
+    /// How it ended.
+    pub ended: Ended,
+    /// Its stdout.
+    pub stdout: Vec<u8>,
+    /// Its stderr.
+    pub stderr: Vec<u8>,
+}
+
+/// [`run_group`] with the child's stdout and stderr read in full as it runs.
+///
+/// # Errors
+///
+/// The child can't start or be waited on, or a stream can't be read.
+pub fn capture_group(
+    command: &mut Command,
+    timeout: Duration,
+    interrupt: &Interrupt,
+) -> io::Result<Captured> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let stdout = read_all(child.stdout.take());
+    let stderr = read_all(child.stderr.take());
+    let ended = wait_group(&mut child, timeout, interrupt)?;
+    let joined = |reader: JoinHandle<io::Result<Vec<u8>>>| {
+        reader
+            .join()
+            .map_err(|_| io::Error::other("a stream reader panicked"))?
+    };
+    Ok(Captured {
+        ended,
+        stdout: joined(stdout)?,
+        stderr: joined(stderr)?,
+    })
+}
+
+/// Reads `stream` to its end on a thread of its own, so a full pipe never stalls the child.
+fn read_all<R: Read + Send + 'static>(stream: Option<R>) -> JoinHandle<io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stream {
+            stream.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    })
+}
+
+/// Waits for `child`, the leader of its own group, killing the group past `timeout` or on a
+/// signal.
+fn wait_group(child: &mut Child, timeout: Duration, interrupt: &Interrupt) -> io::Result<Ended> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {

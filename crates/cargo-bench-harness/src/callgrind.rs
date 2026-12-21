@@ -29,11 +29,11 @@ use crate::ab::{AbError, prebuilt_fixtures, prebuilt_runner};
 use crate::bundle::open::{OpenSide, Tool, gungraun_command};
 use crate::bundle::{self, Request, SIDES, Tools, WORKTREE};
 use crate::group::Interrupt;
-use crate::host::HostError;
-use crate::lock::{HostLock, lock_path};
+use crate::host::{CpuChoice, Plan, Session};
+use crate::lock::lock_path;
 use crate::parse::Source;
 use crate::run::{FILTER_ENV, INVENTORY_SUFFIX, Invocations, ROWS_ENV, bench_key};
-use crate::run_record::python_str;
+use crate::run_record::{python_lines, python_str};
 
 /// The note a report opens with.
 pub const NOTE: &str = "Callgrind runs under Valgrind's CPUID, so a runtime-dispatched kernel \
@@ -102,44 +102,6 @@ pub struct Costs {
     pub functions: Tally<String, i64>,
     /// Each source line's self cost, by file and line.
     pub lines: Tally<(String, i64), i64>,
-}
-
-/// `text` split as Python's `str.splitlines` splits it.
-fn python_lines(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let end = rest.char_indices().find(|(_, c)| {
-            matches!(
-                c,
-                '\n' | '\r'
-                    | '\u{b}'
-                    | '\u{c}'
-                    | '\u{1c}'
-                    | '\u{1d}'
-                    | '\u{1e}'
-                    | '\u{85}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-            )
-        });
-        let (line, next) = match end {
-            None => (rest, ""),
-            Some((at, c)) => {
-                let after = &rest[at + c.len_utf8()..];
-                let after = if c == '\r' {
-                    after.strip_prefix('\n').unwrap_or(after)
-                } else {
-                    after
-                };
-                (&rest[..at], after)
-            }
-        };
-        rest = next;
-        Some(line)
-    })
 }
 
 /// `token` as Python's `int(token, base)` reads it, for base 10 and base 0, where a `0x`, `0o` or
@@ -373,7 +335,7 @@ const fn python_nan(value: f64, signed: bool) -> &'static str {
 }
 
 /// `text`, a formatted number, with a comma between each three digits of its whole part.
-fn commas(text: &str) -> String {
+pub(crate) fn commas(text: &str) -> String {
     let (sign, rest) = match text.as_bytes().first() {
         Some(b'-' | b'+') => text.split_at(1),
         _ => ("", text),
@@ -819,6 +781,8 @@ pub struct Run {
     pub top: usize,
     /// Source lines an arm.
     pub lines: usize,
+    /// The CPUs both sides run pinned to, so the harness makes the same pin check on each run.
+    pub cpus: CpuChoice,
     /// How long to wait for the host lock.
     pub lock_wait: Duration,
 }
@@ -1007,12 +971,13 @@ pub fn inventory(home: &Path, source: &str) -> Result<HashMap<String, Map<String
     Ok(rows)
 }
 
-/// Builds what `asked` names, runs each side under Callgrind under the host lock, and reports.
-/// Returns the report and the lock's record.
+/// Builds what `asked` names, runs each side under Callgrind in one host session, pinned to the
+/// host check's CPUs, and reports. Returns the report and the session's `host_check` and `lock`.
 ///
 /// # Errors
 ///
-/// A build or a run fails, the host lock is held past the wait, or a signal arrives.
+/// A build or a run fails, the host lock is held past the wait, the CPUs can't be picked, or a
+/// signal arrives.
 pub fn run(
     tools: &Tools,
     asked: &Run,
@@ -1049,7 +1014,14 @@ pub fn run(
             built_sides(asked, &built?)?
         }
     };
-    let lock = HostLock::acquire(&lock_path(), asked.lock_wait).map_err(HostError::from)?;
+    // A count under Callgrind doesn't move with the host's load, but the harness reads the CPU
+    // each iteration only when its mask passes the pin check, so the mask is fixed.
+    let session = Session::open(
+        &lock_path(),
+        asked.lock_wait,
+        &Plan::pin_only(asked.cpus.clone()),
+        interrupt,
+    )?;
     let home = asked.out.join("home");
     let logs = asked.out.join("invocations");
     for dir in [&home, &logs] {
@@ -1068,7 +1040,7 @@ pub fn run(
         )?;
         runs.push((side.tag.to_owned(), found));
     }
-    let lock = lock.release();
+    let record = session.close();
     let rows = inventory(&home, &source).map_err(AbError::Failed)?;
     let root = asked.repo.to_string_lossy();
     let shown = Shown {
@@ -1077,30 +1049,12 @@ pub fn run(
         lines: asked.lines,
     };
     let report = report(&runs, &rows, &shown).map_err(AbError::Failed)?;
-    Ok((report, lock))
+    Ok((report, record))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_text_splits_into_lines_where_python_splits_it() {
-        let cases: [(&str, &[&str]); 6] = [
-            ("", &[]),
-            ("a", &["a"]),
-            ("a\n", &["a"]),
-            ("a\r\nb\rc\n\nd", &["a", "b", "c", "", "d"]),
-            (
-                "a\u{b}b\u{c}c\u{1c}d\u{85}e\u{2028}f",
-                &["a", "b", "c", "d", "e", "f"],
-            ),
-            ("\n", &[""]),
-        ];
-        for (text, want) in cases {
-            assert_eq!(python_lines(text).collect::<Vec<_>>(), want, "{text:?}");
-        }
-    }
 
     #[test]
     fn a_number_reads_as_python_int_reads_it() {

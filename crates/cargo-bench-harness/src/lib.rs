@@ -15,7 +15,8 @@
 //! [`host`] checks the host under [`lock`]'s host lock, and [`group`] runs a child in a process
 //! group a timeout or a signal kills whole. [`ab`] measures a bundle or a prebuilt pair through
 //! [`run`] and judges every arm with the verdict module. [`callgrind`] shows where an arm's cost
-//! sits, by function and by source line.
+//! sits, by function and by source line. [`micro`] counts and compares an example's arms, and
+//! builds a bench through PGO.
 
 pub mod ab;
 pub mod bundle;
@@ -26,6 +27,7 @@ pub mod git;
 pub mod group;
 pub mod host;
 pub mod lock;
+pub mod micro;
 pub mod parse;
 pub mod run;
 pub mod run_record;

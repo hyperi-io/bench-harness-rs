@@ -20,14 +20,15 @@ use std::time::Duration;
 use cargo_bench_harness::bundle::sums::hex;
 use cargo_bench_harness::bundle::{self, Request};
 use cargo_bench_harness::callgrind::{self, ArmRun, Input, Run, Runs, Shown};
+use cargo_bench_harness::host::CpuChoice;
 use cargo_bench_harness::lock::{HostLock, LOCK_ENV};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::common::{
-    MARK, Scratch, commit, fake_cargo, init_repo, leftovers, lock, marked, metadata, script, tools,
-    within,
+    MARK, Scratch, a_cpu, commit, fake_cargo, init_repo, leftovers, lock, marked, metadata, script,
+    tools, within,
 };
 
 /// `w_ab.py`'s answers on its own inputs, made by running its `parse_callgrind` and
@@ -255,6 +256,7 @@ fn a_callgrind_build_gives_the_profile_it_builds_line_tables() {
                 filter: None,
                 top: 12,
                 lines: 20,
+                cpus: CpuChoice::Auto,
                 lock_wait: Duration::ZERO,
             };
             let sides = callgrind::build(&tools, &asked, &|_| {}).unwrap();
@@ -344,6 +346,7 @@ fn fake_callgrind(dir: &Path, arms: &[Arm]) -> PathBuf {
         &dir.join("bench"),
         &format!(
             r#"echo "$*" >> "{spec}/calls"
+grep Cpus_allowed_list /proc/$$/status | cut -f2 >> "{spec}/cpus"
 while [ $# -gt 0 ]; do
   case "$1" in --home) home=$2 ;; --save-baseline=*) tag=${{1#--save-baseline=}} ;; esac
   shift
@@ -434,6 +437,8 @@ fn a_prebuilt_pair_runs_under_callgrind_and_reports() {
     let runner = script(&scratch.join("runner/gungraun-runner"), "exit 0\n");
     let lock = scratch.join("lock");
     let out = scratch.join("out");
+    let cpu = a_cpu();
+    let pinned = cpu.to_string();
     let pair = [
         "--exe",
         base.to_str().unwrap(),
@@ -443,6 +448,8 @@ fn a_prebuilt_pair_runs_under_callgrind_and_reports() {
         out.to_str().unwrap(),
         "--filter",
         "instr::w1::*",
+        "--cpus",
+        pinned.as_str(),
     ];
     let with_runner = [&pair[..], &["--runner", runner.to_str().unwrap()]].concat();
     let ran = callgrind_binary(&scratch.join("."), &lock, &with_runner)
@@ -450,11 +457,24 @@ fn a_prebuilt_pair_runs_under_callgrind_and_reports() {
         .unwrap();
     assert!(
         ran.status.success(),
-        "{}",
+        "{}{}",
+        String::from_utf8_lossy(&ran.stdout),
         String::from_utf8_lossy(&ran.stderr)
     );
     let report = json_of(&ran);
     assert_eq!(report["tags"], json!(["base", "head"]));
+    // Both sides ran pinned to the CPUs the report records, so two runs compare.
+    assert_eq!(report["cpus"], json!([cpu]));
+    assert_eq!(report["host_check"]["cpus"], json!([cpu]));
+    for bench in [&base, &head] {
+        let cpus = fs::read_to_string(bench.parent().unwrap().join("spec/cpus")).unwrap();
+        assert_eq!(
+            cpus.lines().collect::<Vec<_>>(),
+            [pinned.as_str()],
+            "{}",
+            bench.display()
+        );
+    }
     assert_eq!(
         report["warnings"],
         json!([
@@ -519,6 +539,7 @@ fn an_interrupted_callgrind_kills_its_bench_and_exits_143() {
     let runner = script(&scratch.join("runner/gungraun-runner"), "exit 0\n");
     let lock = scratch.join("lock");
     let mark = format!("callgrind-interrupted-{}", std::process::id());
+    let pinned = a_cpu().to_string();
     let child = callgrind_binary(
         &scratch.join("."),
         &lock,
@@ -529,6 +550,8 @@ fn an_interrupted_callgrind_kills_its_bench_and_exits_143() {
             base.to_str().unwrap(),
             "--runner",
             runner.to_str().unwrap(),
+            "--cpus",
+            pinned.as_str(),
             "--out",
             scratch.join("out").to_str().unwrap(),
         ],

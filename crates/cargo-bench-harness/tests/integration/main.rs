@@ -23,4 +23,5 @@ mod common;
 mod compare;
 mod extract;
 mod host;
+mod micro;
 mod runner;
