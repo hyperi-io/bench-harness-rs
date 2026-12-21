@@ -65,8 +65,39 @@ pub fn fingerprint(dir: &Path) -> io::Result<String> {
     Ok(hex(&digest.finalize()))
 }
 
-fn md5_of(path: &Path) -> io::Result<String> {
+/// The lower-case hex MD5 of the file at `path`.
+///
+/// # Errors
+///
+/// The file can't be read.
+pub fn md5_of(path: &Path) -> io::Result<String> {
     Ok(hex(&Md5::digest(fs::read(path)?)))
+}
+
+/// One `<md5>  <prefix>/<path>` line, as `md5sum` prints it, for each file under `dir` but `skip`,
+/// in path order. `dir` may be a file, which is one line named `prefix`.
+///
+/// # Errors
+///
+/// A file or directory can't be read.
+pub fn md5_lines(dir: &Path, prefix: &Path, skip: &Path) -> io::Result<Vec<u8>> {
+    let named: Vec<(PathBuf, PathBuf)> = if fs::metadata(dir)?.is_dir() {
+        files(dir)?
+            .into_iter()
+            .filter(|path| path != skip)
+            .map(|path| (dir.join(&path), prefix.join(path)))
+            .collect()
+    } else {
+        vec![(dir.to_path_buf(), prefix.to_path_buf())]
+    };
+    let mut text = Vec::new();
+    for (path, name) in named {
+        text.extend_from_slice(md5_of(&path)?.as_bytes());
+        text.extend_from_slice(b"  ");
+        text.extend_from_slice(name.as_os_str().as_bytes());
+        text.push(b'\n');
+    }
+    Ok(text)
 }
 
 /// Writes `dir`'s MD5SUMS, one `<md5>  <path>` line a file but itself.
@@ -75,16 +106,7 @@ fn md5_of(path: &Path) -> io::Result<String> {
 ///
 /// A file can't be read or the sums can't be written.
 pub fn write_sums(dir: &Path) -> io::Result<()> {
-    let mut text = Vec::new();
-    for path in files(dir)? {
-        if path == Path::new(SUMS) {
-            continue;
-        }
-        text.extend_from_slice(md5_of(&dir.join(&path))?.as_bytes());
-        text.extend_from_slice(b"  ");
-        text.extend_from_slice(path.as_os_str().as_bytes());
-        text.push(b'\n');
-    }
+    let text = md5_lines(dir, Path::new(""), Path::new(SUMS))?;
     fs::write(dir.join(SUMS), text)
 }
 

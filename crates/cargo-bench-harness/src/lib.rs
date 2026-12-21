@@ -16,7 +16,7 @@
 //! group a timeout or a signal kills whole. [`ab`] measures a bundle or a prebuilt pair through
 //! [`run`] and judges every arm with the verdict module. [`callgrind`] shows where an arm's cost
 //! sits, by function and by source line. [`micro`] counts and compares an example's arms, and
-//! builds a bench through PGO.
+//! builds a bench through PGO. [`remote`] runs any of them on a host from the hosts file.
 
 pub mod ab;
 pub mod bundle;
@@ -29,6 +29,7 @@ pub mod host;
 pub mod lock;
 pub mod micro;
 pub mod parse;
+pub mod remote;
 pub mod run;
 pub mod run_record;
 pub mod runner;

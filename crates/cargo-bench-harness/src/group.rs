@@ -12,7 +12,7 @@
 //! child's own group outlives this process unless it's killed here. The lock goes with this
 //! process when it exits.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -122,19 +122,49 @@ pub fn capture_group(
     timeout: Duration,
     interrupt: &Interrupt,
 ) -> io::Result<Captured> {
+    captured(command, None, timeout, interrupt)
+}
+
+/// [`capture_group`] with `input` written to the child's stdin, which then closes.
+///
+/// # Errors
+///
+/// The child can't start or be waited on, or a stream can't be read.
+pub fn feed_group(
+    command: &mut Command,
+    input: Vec<u8>,
+    timeout: Duration,
+    interrupt: &Interrupt,
+) -> io::Result<Captured> {
+    captured(command, Some(input), timeout, interrupt)
+}
+
+fn captured(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    interrupt: &Interrupt,
+) -> io::Result<Captured> {
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
+    let writer = child
+        .stdin
+        .take()
+        .zip(input)
+        .map(|(mut stdin, bytes)| std::thread::spawn(move || stdin.write_all(&bytes)));
     let stdout = read_all(child.stdout.take());
     let stderr = read_all(child.stderr.take());
     let ended = wait_group(&mut child, timeout, interrupt)?;
-    let joined = |reader: JoinHandle<io::Result<Vec<u8>>>| {
-        reader
-            .join()
-            .map_err(|_| io::Error::other("a stream reader panicked"))?
-    };
+    // A child that exits without reading its input fails the write, and its exit says why.
+    if let Some(writer) = writer {
+        writer.join().ok();
+    }
     Ok(Captured {
         ended,
         stdout: joined(stdout)?,
@@ -142,8 +172,21 @@ pub fn capture_group(
     })
 }
 
+/// What a [`read_all`] thread read.
+///
+/// # Errors
+///
+/// The stream couldn't be read, or its reader panicked.
+pub(crate) fn joined(reader: JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
+    reader
+        .join()
+        .map_err(|_| io::Error::other("a stream reader panicked"))?
+}
+
 /// Reads `stream` to its end on a thread of its own, so a full pipe never stalls the child.
-fn read_all<R: Read + Send + 'static>(stream: Option<R>) -> JoinHandle<io::Result<Vec<u8>>> {
+pub(crate) fn read_all<R: Read + Send + 'static>(
+    stream: Option<R>,
+) -> JoinHandle<io::Result<Vec<u8>>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut stream) = stream {
@@ -155,7 +198,15 @@ fn read_all<R: Read + Send + 'static>(stream: Option<R>) -> JoinHandle<io::Resul
 
 /// Waits for `child`, the leader of its own group, killing the group past `timeout` or on a
 /// signal.
-fn wait_group(child: &mut Child, timeout: Duration, interrupt: &Interrupt) -> io::Result<Ended> {
+///
+/// # Errors
+///
+/// The child can't be waited on.
+pub(crate) fn wait_group(
+    child: &mut Child,
+    timeout: Duration,
+    interrupt: &Interrupt,
+) -> io::Result<Ended> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {

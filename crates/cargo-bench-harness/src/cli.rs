@@ -14,7 +14,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -30,17 +30,19 @@ use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
 use crate::lock::{lock_path, parse_duration};
 use crate::micro::{self, count, perf_stat};
+use crate::remote;
 use crate::run::output;
 
 const EXIT_CODES: &str = "\
 Exit codes:
   0  done, a run that warns included (unconfirmed, below the floor, filtered)
-  1  the run failed
+  1  the run failed, or remote lost its host (error_type transport)
   2  usage
   3  not found: a bundle, side, run directory or host name
   4  permission: perf counters or /proc/stat unreadable
   5  conflict: the host lock held past --lock-wait, or --out holds another bundle
   128+n  stopped by signal n, after its children's process groups were killed
+remote exits with its subcommand's code.
 
 Example:
   cargo bench-harness ab --base main --filter 'instr::app::receiver::*' -o json";
@@ -505,6 +507,8 @@ pub enum Exit {
     Conflict,
     /// A signal stopped it after its children were killed: its number.
     Interrupted(i32),
+    /// `remote` couldn't reach its host, or lost it: ssh's 255.
+    Transport,
 }
 
 impl Exit {
@@ -518,6 +522,7 @@ impl Exit {
             Self::Permission => "permission",
             Self::Conflict => "conflict",
             Self::Interrupted(_) => "interrupted",
+            Self::Transport => "transport",
         }
     }
 
@@ -525,7 +530,7 @@ impl Exit {
     #[must_use]
     pub fn code(self) -> u8 {
         match self {
-            Self::Failed => 1,
+            Self::Failed | Self::Transport => 1,
             Self::Usage => 2,
             Self::NotFound => 3,
             Self::Permission => 4,
@@ -594,38 +599,37 @@ pub struct Done {
     pub bare: String,
 }
 
-/// Run the parsed command.
+/// Run the parsed command. `remote` prints its subcommand's own output, so [`main`] runs it, and
+/// here it's a usage failure.
 ///
 /// # Errors
 ///
-/// The command fails, or isn't built in this version, which fails with exit 1 and says so.
+/// The command fails.
 pub fn run(cli: &Cli) -> Result<Done, Failure> {
     match &cli.command {
         Command::Ab(Ab {
             command: Some(AbCommand::Build(build)),
             ..
-        }) => return ab_build(&cli.global, build),
+        }) => ab_build(&cli.global, build),
         Command::Ab(Ab {
             command: Some(AbCommand::Run(args)),
             ..
-        }) => return ab_run_bundle(args),
-        Command::Ab(Ab { command: None, run }) => return ab_exploratory(&cli.global, run),
-        Command::Host(Host::Check(args)) => return host_check(args),
-        Command::Callgrind(args) => return callgrind(&cli.global, args),
-        Command::Micro(Micro::Count(args)) => return micro_count(args),
-        Command::Micro(Micro::List(args)) => return micro_list(args),
-        Command::Micro(Micro::Ab(args)) => return micro_ab(&cli.global, args),
-        Command::Micro(Micro::Pgo(args)) => return micro_pgo(args),
-        _ => {}
+        }) => ab_run_bundle(args),
+        Command::Ab(Ab { command: None, run }) => ab_exploratory(&cli.global, run),
+        Command::Host(Host::Check(args)) => host_check(args),
+        Command::Callgrind(args) => callgrind(&cli.global, args),
+        Command::Micro(Micro::Count(args)) => micro_count(args),
+        Command::Micro(Micro::List(args)) => micro_list(args),
+        Command::Micro(Micro::Ab(args)) => micro_ab(&cli.global, args),
+        Command::Micro(Micro::Pgo(args)) => micro_pgo(args),
+        Command::Remote(_) => Err(usage(
+            "`remote` relays its subcommand's output and exit code, so only the command line runs \
+             it"
+            .to_owned(),
+            json!({ "command": name(&cli.command) }),
+            "run `cargo bench-harness remote ...`",
+        )),
     }
-    let command = name(&cli.command);
-    Err(Failure {
-        exit: Exit::Failed,
-        message: format!("`{command}` isn't implemented in this version"),
-        input: json!({ "command": command }),
-        suggestion: "run `cargo bench-harness --help` for what this version does".to_owned(),
-        retryable: false,
-    })
 }
 
 /// A host check's failure: a held lock is a conflict, and a signal exits 128 and its number.
@@ -1176,7 +1180,7 @@ fn micro_pgo(args: &MicroPgo) -> Result<Done, Failure> {
 }
 
 /// `path` made absolute with its `.` and `..` resolved by name, as Python's `os.path.abspath` does.
-fn absolute(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn absolute(path: &Path) -> std::io::Result<PathBuf> {
     let mut clean = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         match part {
@@ -1296,7 +1300,20 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             Output::Json
         }
     });
-    match run(&cli) {
+    let ran = if let Command::Remote(args) = &cli.command {
+        match remote::relay(&cli.global, args, output) {
+            Ok(remote::Outcome::Relayed { stdout, code }) => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&stdout).and_then(|()| out.flush()).ok();
+                return ExitCode::from(code);
+            }
+            Ok(remote::Outcome::Planned(done)) => Ok(done),
+            Err(failure) => Err(failure),
+        }
+    } else {
+        run(&cli)
+    };
+    match ran {
         Ok(done) => {
             match (cli.global.quiet, output) {
                 (true, _) => println!("{}", done.bare),
@@ -1496,12 +1513,13 @@ mod tests {
         assert!(parse("-vv host check").is_ok_and(|cli| cli.global.verbose == 2));
     }
 
-    /// Until a subcommand is built it fails as data: exit 1, `error_type` failed, the command named.
+    /// A failure is data: its exit code, `error_type` and the command named. `remote` relays its
+    /// subcommand's output, so `run` refuses it as usage.
     #[test]
-    fn an_unbuilt_subcommand_fails_with_a_structured_error() {
+    fn a_failure_is_structured_and_names_its_exit() {
         let cli = parse("remote --host quiet -- ab --base v1").expect("a parsed command");
-        let failure = run(&cli).expect_err("not built");
-        assert_eq!(failure.exit.code(), 1);
+        let failure = run(&cli).expect_err("relayed from main");
+        assert_eq!(failure.exit.code(), 2);
         let shown = failure.json();
         assert_eq!(
             (
@@ -1509,7 +1527,7 @@ mod tests {
                 &shown["input"]["command"],
                 &shown["retryable"]
             ),
-            (&json!("failed"), &json!("remote"), &json!(false))
+            (&json!("usage"), &json!("remote"), &json!(false))
         );
         let codes: Vec<(u8, &str)> = [
             Exit::Failed,
@@ -1518,6 +1536,7 @@ mod tests {
             Exit::Permission,
             Exit::Conflict,
             Exit::Interrupted(15),
+            Exit::Transport,
         ]
         .map(|exit| (exit.code(), exit.error_type()))
         .into();
@@ -1529,7 +1548,8 @@ mod tests {
                 (3, "not_found"),
                 (4, "permission"),
                 (5, "conflict"),
-                (143, "interrupted")
+                (143, "interrupted"),
+                (1, "transport")
             ]
         );
     }
