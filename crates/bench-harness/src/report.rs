@@ -40,8 +40,9 @@
 //! over +5% is reworked or goes opt-in, and a min at or over +2% is the owner's call. A win is a
 //! whole range below minus the larger of the noise and build floors, and a row with no build floor
 //! claims none. First and second pairs of each ABBA whose medians differ by more than the floor are
-//! drift, and a row with no floor is inconclusive. A control past its floor and a missing build
-//! floor are notes under the table, not verdicts.
+//! drift, and a row with no floor is inconclusive. An instruction count is judged on a floor of at
+//! least [`verdict::COUNT_FLOOR`], and the table prints the floor as measured. A control past its
+//! floor and a missing build floor are notes under the table, not verdicts.
 
 #![deny(clippy::panic, clippy::expect_used)]
 
@@ -497,7 +498,9 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
         .iter()
         .map(|&(row, base)| {
             let (regression, win) = base.verdict.clone().unwrap_or_else(|| {
-                let (regression, win) = verdicts(&base.changes, row.floor, row.build);
+                let counts = verdict::counts_instructions(Some(&row.metric));
+                let floor = row.floor.map(|floor| verdict::judged_noise(floor, counts));
+                let (regression, win) = verdicts(&base.changes, floor, row.build);
                 (regression.to_owned(), win.to_owned())
             });
             let control = row.workload.as_deref().and_then(|w| control_of.get(w));
@@ -1080,7 +1083,7 @@ instr instr::app::*, instructions:u, 3 ABBA blocks
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | W1/flat15_count | record | 13,262.7 | 12,914.5 | -2.6254% | -2.6254% to -2.6254% | 0.0000% | +0.0000% | pass | unproven: no build floor |
 | W1/control | record | 649.0 | 649.0 | +0.0000% | +0.0000% to +0.0000% | 0.0000% | +0.0000% | pass | no win |
-| W2/gsub | record | 6,356.1 | 6,390.0 | +0.5332% | +0.5332% to +0.5333% | 0.0000% | +0.0000% | inconclusive: drift | inconclusive: drift |
+| W2/gsub | record | 6,356.1 | 6,390.0 | +0.5332% | +0.5332% to +0.5333% | 0.0000% | +0.0000% | pass | no win |
 | W2/control | record | 649.0 | 649.0 | +0.0000% | +0.0000% to +0.0000% | 0.0000% | +0.0000% | pass | no win |
 | W3/scrub | record | 73,775.1 | 75,891.2 | +2.8642% | +2.7316% to +2.9268% | 0.1419% | +0.0000% | owner's call | no win |
 | W3/control | record | 649.0 | 649.0 | +0.0000% | +0.0000% to +0.0000% | 0.0000% | +0.0000% | pass | no win |

@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bench_harness::verdict::{
     self, ArmTicks, Cpu, Floor, Floors, Host, Line, NetError, ReadCpus, Recheck, RowKind, Side,
-    SideReads, counts_instructions, expected_reads, gate, median, median_text, net_floor,
-    net_reads, pct, predates_cpus,
+    SideReads, counts_instructions, expected_reads, gate, judged_noise, median, median_text,
+    net_floor, net_reads, pct, predates_cpus,
 };
 use serde_json::{Map, Value};
 
@@ -530,7 +530,11 @@ pub fn compare_arm(
                 Floor::Net,
             )
         } else {
-            (floors.gate, floors.build, Floor::Noise)
+            (
+                floors.gate.map(|floor| judged_noise(floor, instructions)),
+                floors.build,
+                Floor::Noise,
+            )
         };
         if let Err(why) = line.judge(before, after, noise, build, floor) {
             line.status = why.to_string();

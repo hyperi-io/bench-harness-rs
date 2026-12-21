@@ -51,6 +51,9 @@ pub const PASS_BELOW: f64 = 2.0;
 pub const REWORK_FROM: f64 = 5.0;
 /// A floor over this percent leaves a row ungated.
 pub const GATE_FLOOR: f64 = 1.0;
+/// The least noise floor in percent an instruction count is judged against. Two builds of one tree
+/// move a count about this much through allocator and hash seeds.
+pub const COUNT_FLOOR: f64 = 0.01;
 /// A non-resettable arm whose printed median is at or over this percent goes to the owner.
 pub const NON_RESETTABLE_FROM: f64 = 1.0;
 /// A read spanning fewer ticks than this is inconclusive.
@@ -255,6 +258,17 @@ pub fn larger(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
         (Some(a), Some(b)) => Some(if b > a { b } else { a }),
         (a, b) => a.or(b),
+    }
+}
+
+/// The noise floor a row is judged against: at least [`COUNT_FLOOR`] for an instruction count, as
+/// measured for any other metric.
+#[must_use]
+pub const fn judged_noise(noise: f64, counts: bool) -> f64 {
+    if counts {
+        noise.max(COUNT_FLOOR)
+    } else {
+        noise
     }
 }
 
@@ -1459,7 +1473,14 @@ mod tests {
         let rising = [101.0, 102.0, 103.0, 104.0, 105.0, 106.0];
         let drift = [100.0, 104.0, 100.0, 104.0, 100.0, 104.0];
         let interference = [103.0, 100.0, 103.0, 100.0, 103.0, 100.0];
-        let cases: [(&[f64], &[f64], f64, &str, bool, &str); 5] = [
+        // One arm of identical code built twice, perf stat's estimates an iteration on a live host.
+        let (built, rebuilt) = (
+            [3_467.167_525, 3_467.175_937_5],
+            [3_467.173_237_5, 3_467.171_675],
+        );
+        let spread = larger(spread_pct(&built), spread_pct(&rebuilt)).expect("a spread");
+        let floor = |counts| judged_noise(spread, counts);
+        let cases: [(&[f64], &[f64], f64, &str, bool, &str); 7] = [
             (&[100.0; 6], &rising, 1.5, "3.500", false, "inconclusive"),
             (&[100.0; 6], &rising, 1.0, "3.500", false, "inconclusive"),
             (&drift, &[102.0; 6], 0.5, "0.038", true, SPLIT),
@@ -1473,6 +1494,9 @@ mod tests {
                 true,
                 SPLIT,
             ),
+            // Its 0.00024% spread splits the halves as a timing's floor, but a count's is 0.01%.
+            (&built, &rebuilt, floor(false), "0.000", true, SPLIT),
+            (&built, &rebuilt, floor(true), "0.000", false, "pass"),
         ];
         for (before, after, noise, median, split, verdict) in cases {
             let deltas = abba_deltas(before, after, noise).expect("paired reads");

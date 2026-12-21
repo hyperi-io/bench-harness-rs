@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bench_harness::verdict::{
-    self, Floor, Side, abba_deltas, abba_order, gate, judge, larger, spread_pct,
+    self, Floor, Side, abba_deltas, abba_order, gate, judge, judged_noise, larger, spread_pct,
 };
 use serde_json::{Map, Value, json};
 
@@ -46,9 +46,6 @@ pub const MAX_N: u64 = 100_000_000;
 pub const PROBE_SECONDS: f64 = 0.25;
 /// The least N a slope reads, so N is past M.
 pub const MIN_SLOPE_N: u64 = 10;
-/// Percent. Two builds of one tree move a count this much from the allocator and hash seeds, so
-/// a control's count is held to at least this.
-pub const NOISE_FLOOR: f64 = 0.01;
 /// Where a build's executables wait while the next build reuses the build path.
 const HELD_DIR: &str = ".bench-src-held";
 
@@ -397,8 +394,9 @@ fn read_arm(
     } else {
         let again = slope(ask.measure, counter, (first, arm), 2 * n)?;
         let centre = verdict::median(&reads[0]).unwrap_or_default();
-        let agrees = noise(ask.measure, &reads[0])
-            .is_some_and(|floor| (again - centre).abs() <= centre.abs() * floor / 100.0);
+        let agrees = noise(ask.measure, &reads[0]).is_some_and(|floor| {
+            (again - centre).abs() <= centre.abs() * judged_noise(floor, true) / 100.0
+        });
         Some((2 * n, again, agrees))
     };
     let side = if ask.side && ask.measure == Measure::Instructions {
@@ -469,7 +467,8 @@ pub struct Report {
 /// One arm's comparison of B against A: the JSON, the table row, and whether a control holds.
 fn compare(arm: &ArmReads, measure: Measure, labels: [&str; 2]) -> (Value, String, bool) {
     let (a, b) = (&arm.reads[0], &arm.reads[1]);
-    let floor = larger(noise(measure, a), noise(measure, b));
+    let floor = larger(noise(measure, a), noise(measure, b))
+        .map(|floor| judged_noise(floor, measure != Measure::Elapsed));
     let Ok(deltas) = abba_deltas(a, b, floor.unwrap_or_default()) else {
         let row = format!("| {} | | | | | inconclusive (a zero read) |", arm.arm);
         return (
@@ -488,12 +487,7 @@ fn compare(arm: &ArmReads, measure: Measure, labels: [&str; 2]) -> (Value, Strin
     } else {
         format!("{judged}, ungated")
     };
-    let least = if measure == Measure::Elapsed {
-        0.0
-    } else {
-        NOISE_FLOOR
-    };
-    let holds = floor.is_some_and(|floor| deltas.median().abs() <= floor.max(least));
+    let holds = floor.is_some_and(|floor| deltas.median().abs() <= floor);
     let centre = |reads: &[f64]| verdict::median(reads).unwrap_or_default();
     let row = format!(
         "| {} | {} | {} | {:+.3}% | {} | {text_verdict} |",
