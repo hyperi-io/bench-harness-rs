@@ -23,10 +23,7 @@ use cargo_bench_harness::lock::{HostLock, LOCK_ENV, LockError};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
-use crate::common::{Scratch, write};
-
-/// Marks the processes one test starts, so it can find its warm-up's loops in `/proc`.
-const MARK: &str = "CARGO_BENCH_HARNESS_TEST_MARK";
+use crate::common::{MARK, Scratch, marked, within, write};
 
 fn built(out: &Path) {
     write(
@@ -204,35 +201,6 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
     assert_eq!(record["host_check"]["cpus"], serde_json::json!([0]));
     assert!(record["lock"]["released_at"].is_string(), "{record}");
     HostLock::acquire(&path, Duration::ZERO).unwrap();
-}
-
-/// The processes whose environment carries `MARK=mark`.
-fn marked(mark: &str) -> Vec<u32> {
-    let wanted = format!("{MARK}={mark}");
-    fs::read_dir("/proc")
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| {
-            fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
-                environ
-                    .split(|&byte| byte == 0)
-                    .any(|var| var == wanted.as_bytes())
-            })
-        })
-        .collect()
-}
-
-/// Polls `done` every 50 ms for up to 10 s.
-fn within(done: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
 }
 
 fn host_check(lock: &Path, mark: &str, args: &[&str]) -> Command {

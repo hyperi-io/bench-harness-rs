@@ -45,6 +45,32 @@ pub fn tail(text: &str, chars: usize) -> &str {
     if chars == 0 { "" } else { &text[start..] }
 }
 
+/// The `debug` setting that gives Callgrind source lines and adds no code.
+pub const LINE_TABLES: &str = "line-tables-only";
+
+/// The variable that sets `key` in cargo profile `profile`: `CARGO_PROFILE_<PROFILE>_<KEY>`,
+/// upper case with dashes as underscores.
+#[must_use]
+pub fn profile_env(profile: &str, key: &str) -> String {
+    format!("CARGO_PROFILE_{profile}_{key}")
+        .to_ascii_uppercase()
+        .replace('-', "_")
+}
+
+/// A finished cargo run's output, or the last `chars` characters of its stderr.
+fn finished(
+    output: std::io::Result<Output>,
+    program: &Path,
+    chars: usize,
+) -> Result<Output, String> {
+    let out = output.map_err(|why| format!("{}: {why}", program.display()))?;
+    if out.status.success() {
+        Ok(out)
+    } else {
+        Err(tail(&String::from_utf8_lossy(&out.stderr), chars).to_owned())
+    }
+}
+
 /// Every package a `Cargo.lock` lists.
 ///
 /// # Errors
@@ -329,7 +355,7 @@ impl<'a> Cargo<'a> {
         Self { program, dir }
     }
 
-    fn output(&self, args: &[&str]) -> Result<Output, String> {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(self.program);
         command.current_dir(self.dir).args(args);
         // A bench bakes these into its binary, and a bundle runs its own runner from PATH.
@@ -337,18 +363,11 @@ impl<'a> Cargo<'a> {
             command.env_remove(name);
         }
         command
-            .output()
-            .map_err(|why| format!("{}: {why}", self.program.display()))
     }
 
     /// Runs cargo, and on failure gives the last `chars` characters of its stderr.
     fn run(&self, args: &[&str], chars: usize) -> Result<Output, String> {
-        let out = self.output(args)?;
-        if out.status.success() {
-            Ok(out)
-        } else {
-            Err(tail(&String::from_utf8_lossy(&out.stderr), chars).to_owned())
-        }
+        finished(self.command(args).output(), self.program, chars)
     }
 
     /// `cargo generate-lockfile`.
@@ -370,7 +389,8 @@ impl<'a> Cargo<'a> {
             .map(drop)
     }
 
-    /// Builds a bench target without running it and returns its executable.
+    /// Builds a bench target without running it and returns its executable. `debug` sets the
+    /// profile's `debug` for this build alone.
     ///
     /// # Errors
     ///
@@ -380,7 +400,7 @@ impl<'a> Cargo<'a> {
         package: &str,
         target: &str,
         features: &[String],
-        profile: &str,
+        (profile, debug): (&str, Option<&str>),
     ) -> Result<PathBuf, String> {
         let mut args = vec!["bench", "-p", package, "--bench", target];
         args.extend(features.iter().map(String::as_str));
@@ -391,7 +411,11 @@ impl<'a> Cargo<'a> {
             "--no-run",
             "--message-format=json-render-diagnostics",
         ]);
-        let out = self.run(&args, 2000)?;
+        let mut command = self.command(&args);
+        if let Some(debug) = debug {
+            command.env(profile_env(profile, "debug"), debug);
+        }
+        let out = finished(command.output(), self.program, 2000)?;
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .rev()
@@ -668,6 +692,23 @@ cel v0.16.1 (https://github.com/x/cel#0a1b2c3) (*)
             ("ab", 0, ""),
         ] {
             assert_eq!(tail(text, chars), want);
+        }
+    }
+
+    /// cargo reads a profile's settings from `CARGO_PROFILE_<NAME>_<KEY>`, a dash an underscore.
+    #[test]
+    fn a_profile_setting_is_named_as_cargo_reads_it() {
+        for (profile, key, want) in [
+            ("release", "debug", "CARGO_PROFILE_RELEASE_DEBUG"),
+            ("bench", "debug", "CARGO_PROFILE_BENCH_DEBUG"),
+            ("fast-bench", "debug", "CARGO_PROFILE_FAST_BENCH_DEBUG"),
+            (
+                "release",
+                "split-debuginfo",
+                "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO",
+            ),
+        ] {
+            assert_eq!(profile_env(profile, key), want);
         }
     }
 }

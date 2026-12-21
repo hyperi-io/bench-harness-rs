@@ -28,19 +28,38 @@ use super::{
 use crate::parse::{self, Block, Source};
 use crate::runner::{RUNNER, RUNNER_ENV};
 
-/// The arguments every saved gungraun bench runs with: as a bench, under perf, reporting JSON.
-pub const GUNGRAUN_ARGS: [&str; 3] = ["--bench", "--default-tool=perf", "--output-format=json"];
 /// Where a bench reads its fixtures from.
 pub const FIXTURES_ENV: &str = "BENCH_FIXTURES";
 
-/// The command that runs a saved gungraun bench: homed at `home`, under `workspace_root`, with
-/// `runner` first on PATH and `fixtures` as `BENCH_FIXTURES`.
+/// The tool gungraun runs a bench under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    /// perf, the counts a comparison reads.
+    Perf,
+    /// Callgrind, for where the cost sits.
+    Callgrind,
+}
+
+impl Tool {
+    /// gungraun's `--default-tool` argument.
+    #[must_use]
+    pub const fn argument(self) -> &'static str {
+        match self {
+            Self::Perf => "--default-tool=perf",
+            Self::Callgrind => "--default-tool=callgrind",
+        }
+    }
+}
+
+/// The command that runs a saved gungraun bench as a bench under `tool`, reporting JSON: homed at
+/// `home`, under `workspace_root`, with `runner` first on PATH and `fixtures` as `BENCH_FIXTURES`.
 ///
 /// # Errors
 ///
 /// `home` can't be made, or PATH can't take the runner's directory.
 pub fn gungraun_command(
     binary: &Path,
+    tool: Tool,
     home: &Path,
     workspace_root: &Path,
     runner: &Path,
@@ -55,7 +74,7 @@ pub fn gungraun_command(
         std::env::join_paths(path).map_err(|why| io::Error::other(why.to_string()))?;
     let mut command = Command::new(binary);
     command
-        .args(GUNGRAUN_ARGS)
+        .args(["--bench", tool.argument(), "--output-format=json"])
         .arg("--home")
         .arg(home)
         .arg("--workspace-root")
@@ -140,7 +159,14 @@ impl OpenSide {
 
     /// A saved gungraun bench, homed at `home`, with `runner` first on PATH.
     fn gungraun(&self, binary: &Path, home: &Path, runner: &Path) -> io::Result<Command> {
-        gungraun_command(binary, home, &self.dir, runner, &self.fixtures()?)
+        gungraun_command(
+            binary,
+            Tool::Perf,
+            home,
+            &self.dir,
+            runner,
+            &self.fixtures()?,
+        )
     }
 
     /// The command that runs gungraun source `name`'s saved bench.

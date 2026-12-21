@@ -85,6 +85,13 @@ impl<'a> Git<'a> {
         ])
     }
 
+    /// Whether git ignores `path`, relative to the repo.
+    #[must_use]
+    pub fn ignored(&self, path: &str) -> bool {
+        self.stdout(&["check-ignore", "--quiet", "--", path])
+            .is_some()
+    }
+
     /// The text of `path` at `commit`, `None` when the commit has no such file.
     #[must_use]
     pub fn show(&self, commit: &str, path: &str) -> Option<String> {

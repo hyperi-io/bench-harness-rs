@@ -345,9 +345,9 @@ pub fn run_bundle(bundle: &Path, how: &Measure, interrupt: &Interrupt) -> Result
 /// A prebuilt pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prebuilt {
-    /// The head's bench executable.
+    /// The base's bench executable, `--exe` as `w_ab.py` and `bench_optimised.py` take it.
     pub exe: PathBuf,
-    /// The base's.
+    /// The head's, measured against the base.
     pub against: PathBuf,
     /// The gungraun-runner both run under, else one on PATH.
     pub runner: Option<PathBuf>,
@@ -361,11 +361,47 @@ pub struct Prebuilt {
     pub repo: PathBuf,
 }
 
-/// The first `gungraun-runner` on PATH.
-fn runner_on_path() -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join(crate::runner::RUNNER))
-        .find(|path| path.is_file())
+/// A prebuilt pair's runner: `runner` when given, else the first `gungraun-runner` on PATH.
+///
+/// # Errors
+///
+/// Neither is there.
+pub(crate) fn prebuilt_runner(runner: Option<&Path>) -> Result<PathBuf, AbError> {
+    runner
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join(crate::runner::RUNNER))
+                .find(|path| path.is_file())
+        })
+        .ok_or_else(|| {
+            AbError::Failed("no gungraun-runner: pass --runner or put one on PATH".to_owned())
+        })
+}
+
+/// A prebuilt pair's fixtures and its repo's control arm: `fixtures` when given, else the repo's
+/// `bench:` block's, else an empty `corpus/` made under `out`.
+///
+/// # Errors
+///
+/// The repo's `bench:` block doesn't parse, or the fixtures directory can't be made.
+pub(crate) fn prebuilt_fixtures(
+    fixtures: Option<&Path>,
+    repo: &Path,
+    out: &Path,
+) -> Result<(PathBuf, String), AbError> {
+    let block = parse::load_block(repo).map_err(|why| AbError::Failed(why.to_string()))?;
+    let control_arm = block
+        .as_ref()
+        .map_or_default(|block| block.control_arm.clone());
+    let fixtures = match (fixtures, &block) {
+        (Some(fixtures), _) => fixtures.to_path_buf(),
+        (None, Some(block)) if !block.fixtures.is_empty() => repo.join(&block.fixtures),
+        _ => out.join("corpus"),
+    };
+    fs::create_dir_all(&fixtures)
+        .map_err(|why| AbError::Failed(format!("{}: {why}", fixtures.display())))?;
+    Ok((fixtures, control_arm))
 }
 
 /// Measures a prebuilt pair and writes the run under `out/runs/`.
@@ -379,21 +415,8 @@ pub fn run_prebuilt(
     how: &Measure,
     interrupt: &Interrupt,
 ) -> Result<Report, AbError> {
-    let runner = pair.runner.clone().or_else(runner_on_path).ok_or_else(|| {
-        AbError::Failed("no gungraun-runner: pass --runner or put one on PATH".to_owned())
-    })?;
-    let repo_block =
-        parse::load_block(&pair.repo).map_err(|why| AbError::Failed(why.to_string()))?;
-    let control_arm = repo_block
-        .as_ref()
-        .map_or_default(|block| block.control_arm.clone());
-    let fixtures = match (&pair.fixtures, &repo_block) {
-        (Some(fixtures), _) => fixtures.clone(),
-        (None, Some(block)) if !block.fixtures.is_empty() => pair.repo.join(&block.fixtures),
-        _ => out.join("corpus"),
-    };
-    fs::create_dir_all(&fixtures)
-        .map_err(|why| AbError::Failed(format!("{}: {why}", fixtures.display())))?;
+    let runner = prebuilt_runner(pair.runner.as_deref())?;
+    let (fixtures, control_arm) = prebuilt_fixtures(pair.fixtures.as_deref(), &pair.repo, out)?;
     let block = Block {
         sources: vec![Source::Gungraun {
             name: pair.source.clone(),
@@ -408,7 +431,7 @@ pub fn run_prebuilt(
     };
     let mut targets = BTreeMap::new();
     let mut revisions = BTreeMap::new();
-    for (side, exe) in [(SIDES[0], &pair.against), (SIDES[1], &pair.exe)] {
+    for (side, exe) in [(SIDES[0], &pair.exe), (SIDES[1], &pair.against)] {
         let target = Target {
             side: side.to_owned(),
             block: block.clone(),

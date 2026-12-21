@@ -460,6 +460,17 @@ fn the_working_tree_builds_as_a_commit_on_head() {
         .as_ref()
         .map(|snapshot| snapshot.tree.clone());
     assert_eq!(again_tree, Some(tree));
+    // A bundle under a path git ignores, as the default under target/ is, stays out as well.
+    write(&repo, &[(".gitignore", "target\nbundle\n")]);
+    let ignored = repo.join("target/bench-harness/ab");
+    write(&ignored, &[("after/manifest.json", "{}")]);
+    let planned = bundle::plan(&tools, &request(&repo, "HEAD", "worktree", &ignored)).unwrap();
+    let commit = &planned[1].snapshot.as_ref().unwrap().commit;
+    let files = git(&repo, &["ls-tree", "-r", "--name-only", commit]);
+    assert!(
+        files.lines().all(|file| !file.starts_with("target")),
+        "{files}"
+    );
 }
 
 /// The bundle is consumable whole: moved away with its repo gone, every side opens against its own

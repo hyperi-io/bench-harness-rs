@@ -17,6 +17,7 @@
 
 mod ab;
 mod bundle;
+mod callgrind;
 mod cli;
 mod common;
 mod compare;

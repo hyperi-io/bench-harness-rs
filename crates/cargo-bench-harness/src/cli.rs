@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::ab::{self, AbError, Measure, Prebuilt, Report};
 use crate::bundle::{self, Request, Tools};
+use crate::callgrind;
 use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
@@ -160,10 +161,10 @@ pub struct AbRun {
     /// The head revision, else the working tree
     #[arg(long, value_name = "REV", requires = "base")]
     pub head: Option<String>,
-    /// A prebuilt bench executable, the head of the pair
+    /// A prebuilt bench executable, the base of the pair
     #[arg(long, value_name = "PATH", group = "input", requires = "against")]
     pub exe: Option<PathBuf>,
-    /// The prebuilt executable the head is measured against
+    /// A prebuilt bench executable, the head of the pair, measured against the base
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub against: Option<PathBuf>,
     /// The gungraun-runner a prebuilt pair runs under, else one on PATH of the matching version
@@ -293,15 +294,24 @@ pub struct HostCheck {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("pair").multiple(false)))]
 pub struct Callgrind {
-    /// The base revision, else the working tree alone
+    /// The base revision, built with the working tree as the head, else the working tree alone
     #[arg(long, value_name = "REV", group = "pair")]
     pub base: Option<String>,
-    /// A prebuilt bench executable, the head of the pair
+    /// A prebuilt bench executable, the base of the pair
     #[arg(long, value_name = "PATH", group = "pair", requires = "against")]
     pub exe: Option<PathBuf>,
-    /// The prebuilt executable the head is compared with
+    /// A prebuilt bench executable, the head of the pair
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub against: Option<PathBuf>,
+    /// The gungraun-runner a prebuilt pair runs under, else one on PATH of the matching version
+    #[arg(long, value_name = "PATH", requires = "exe")]
+    pub runner: Option<PathBuf>,
+    /// A prebuilt pair's fixtures, else the bench: block's
+    #[arg(long, value_name = "DIR", requires = "exe")]
+    pub fixtures: Option<PathBuf>,
+    /// Where the builds and the Gungraun home go, else target/bench-harness/callgrind under the repo
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
     /// Which arms and which bench.
     #[command(flatten)]
     pub select: Select,
@@ -311,6 +321,9 @@ pub struct Callgrind {
     /// The source lines shown
     #[arg(long, value_name = "N", default_value_t = 20)]
     pub lines: usize,
+    /// How long to wait for the host lock, such as 15m
+    #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
+    pub lock_wait: Duration,
 }
 
 /// `micro`.
@@ -579,6 +592,7 @@ pub fn run(cli: &Cli) -> Result<Done, Failure> {
         }) => return ab_run_bundle(args),
         Command::Ab(Ab { command: None, run }) => return ab_exploratory(&cli.global, run),
         Command::Host(Host::Check(args)) => return host_check(args),
+        Command::Callgrind(args) => return callgrind(&cli.global, args),
         _ => {}
     }
     let command = name(&cli.command);
@@ -752,15 +766,21 @@ fn ab_run_bundle(args: &AbRunBundle) -> Result<Done, Failure> {
     report_done(&report, "ab run")
 }
 
+/// Why `-p` or `--features` can't be taken: the `bench:` block names each source's package and
+/// features.
+fn sources_named(select: &Select) -> Option<String> {
+    (select.package.is_some() || select.features.is_some()).then(|| {
+        "-p and --features aren't built in this version: the bench: block names the sources"
+            .to_owned()
+    })
+}
+
 /// `ab`: two revisions built into a bundle and measured, or a prebuilt pair measured.
 fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
     let input = json!({ "command": "ab" });
     let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
-    if args.select.package.is_some() || args.select.features.is_some() {
-        return Err(failed(
-            "-p and --features aren't built in this version: the bench: block names the sources"
-                .to_owned(),
-        ));
+    if let Some(why) = sources_named(&args.select) {
+        return Err(failed(why));
     }
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
@@ -826,11 +846,86 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
                 eprintln!("ab: {line}");
             }
         };
-        bundle::build(&tools, &request, &progress).map_err(|why| failed(why.0))?;
+        let built = bundle::build(&tools, &request, &progress);
+        if let Some(signal) = interrupt.signal() {
+            return Err(ab_failure(&AbError::Interrupted(signal), input.clone()));
+        }
+        built.map_err(|why| failed(why.0))?;
         ab::run_bundle(&out, &how, &interrupt)
     }
     .map_err(|why| ab_failure(&why, input.clone()))?;
     report_done(&report, "ab")
+}
+
+/// `callgrind`: the working tree, a base and the working tree, or a prebuilt pair, run under
+/// Callgrind and shown by function and by source line.
+fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
+    let input = json!({ "command": "callgrind" });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    if let Some(why) = sources_named(&args.select) {
+        return Err(failed(why));
+    }
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let tools = Tools::from_env();
+    let here =
+        std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
+    let repo = Git::top_level(&tools.git, &here);
+    let path =
+        |path: &PathBuf| absolute(path).map_err(|why| failed(format!("{}: {why}", path.display())));
+    let read = match (&args.base, &args.exe, &args.against) {
+        (_, Some(exe), Some(against)) => callgrind::Input::Prebuilt {
+            base: path(exe)?,
+            head: path(against)?,
+            runner: args.runner.as_ref().map(path).transpose()?,
+            fixtures: args.fixtures.as_ref().map(path).transpose()?,
+        },
+        (Some(base), _, _) => callgrind::Input::Base(base.clone()),
+        _ => callgrind::Input::Tree,
+    };
+    let root = match (&read, repo) {
+        (_, Some(repo)) => repo,
+        (callgrind::Input::Prebuilt { .. }, None) => here,
+        (_, None) => {
+            return Err(failed(format!(
+                "{} isn't inside a git repository",
+                here.display()
+            )));
+        }
+    };
+    let out = match &args.out {
+        Some(out) => path(out)?,
+        None => root.join("target").join("bench-harness").join("callgrind"),
+    };
+    let asked = callgrind::Run {
+        input: read,
+        repo: root,
+        out: out.clone(),
+        bench: args.select.bench.clone(),
+        filter: args.select.filter.clone(),
+        top: args.top,
+        lines: args.lines,
+        lock_wait: args.lock_wait,
+    };
+    let quiet = global.quiet;
+    let progress = |line: &str| {
+        if !quiet {
+            eprintln!("callgrind: {line}");
+        }
+    };
+    let (report, lock) = callgrind::run(&tools, &asked, &progress, &interrupt)
+        .map_err(|why| ab_failure(&why, input.clone()))?;
+    for warning in &report.warnings {
+        eprintln!("callgrind: {warning}");
+    }
+    let mut json = report.json;
+    json["out"] = json!(out);
+    json["lock"] = lock;
+    Ok(Done {
+        json,
+        text: report.text.trim_end().to_owned(),
+        bare: out.display().to_string(),
+    })
 }
 
 /// `path` made absolute with its `.` and `..` resolved by name, as Python's `os.path.abspath` does.
@@ -1017,12 +1112,16 @@ mod tests {
         ] {
             assert!(top.contains(name), "{name} in {top}");
         }
-        let children: [(&[&str], &[&str]); 5] = [
+        let children: [(&[&str], &[&str]); 6] = [
             (
                 &["ab"],
                 &["build", "--base", "--exe", "--build-floor", "--lock-wait"],
             ),
             (&["host"], &["check"]),
+            (
+                &["callgrind"],
+                &["--base", "--against", "--top", "--lines", "--lock-wait"],
+            ),
             (&["micro"], &["count", "list", "ab", "pgo"]),
             (&["micro", "ab"], &["--repeats", "--raw", "--control"]),
             (&["remote"], &["--host", "--dry-run"]),
@@ -1037,7 +1136,7 @@ mod tests {
 
     #[test]
     fn each_subcommand_parses_its_flags_and_refuses_a_wrong_mix() {
-        let cases: [(&str, Result<(), ErrorKind>); 23] = [
+        let cases: [(&str, Result<(), ErrorKind>); 26] = [
             (
                 "host check --cpus 0 --warm 0 --wait 90 --lock-wait 1h",
                 Ok(()),
@@ -1079,6 +1178,15 @@ mod tests {
                 "callgrind --base v1 --exe a --against b",
                 Err(ErrorKind::ArgumentConflict),
             ),
+            (
+                "callgrind --exe a --against b --runner r --fixtures f --out o --lock-wait 5m --top 3",
+                Ok(()),
+            ),
+            (
+                "callgrind --base v1 --runner r",
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+            ("callgrind --exe a", Err(ErrorKind::MissingRequiredArgument)),
             ("micro count exe arm 100 --pin 0", Ok(())),
             ("micro ab instr_csv --n 20 --repeats 3 --raw", Ok(())),
             (
@@ -1112,8 +1220,7 @@ mod tests {
     #[test]
     fn an_unbuilt_subcommand_fails_with_a_structured_error() {
         for (line, command) in [
-            ("ab --base v1", "ab"),
-            ("callgrind", "callgrind"),
+            ("micro count exe arm 10", "micro count"),
             ("micro list exe", "micro list"),
             ("remote --host quiet -- ab --base v1", "remote"),
         ] {

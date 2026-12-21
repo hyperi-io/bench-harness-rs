@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use simplematch::{DoWild, Options};
 
-use crate::bundle::open::{OpenSide, gungraun_command};
+use crate::bundle::open::{OpenSide, Tool, gungraun_command};
 use crate::bundle::{PROOF, name_of};
 use crate::cargo::{self, LOCK, tail};
 use crate::group::{Ended, Interrupt, run_group};
@@ -269,7 +269,7 @@ impl Invocations {
 
     /// Runs `command` in its own process group with its output in files here, and returns its
     /// stdout.
-    fn run(
+    pub(crate) fn run(
         &mut self,
         side: &str,
         source: &str,
@@ -381,6 +381,7 @@ impl Target {
         let home = self.dir.join("gungraun-home").join(source);
         let command = gungraun_command(
             exe,
+            Tool::Perf,
             &home,
             &self.workspace_root,
             &self.runner,
@@ -1067,6 +1068,7 @@ pub fn prebuilt_proof(
     let home = target.dir.join("proof-home");
     let command = gungraun_command(
         proof,
+        Tool::Perf,
         &home,
         &target.workspace_root,
         &target.runner,

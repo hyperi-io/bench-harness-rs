@@ -164,8 +164,9 @@ fn calls(bench: &Path) -> usize {
     fs::read_to_string(spec).map_or(0, |text| text.lines().count())
 }
 
-/// A prebuilt pair reads before, after, after, before, judges each arm, records that the host
-/// check was skipped, and writes its run. Without a proof bench every row is unconfirmed.
+/// A prebuilt pair, `--exe` the base and `--against` the head as `w_ab.py` takes them, reads
+/// before, after, after, before, judges each arm, records that the host check was skipped, and
+/// writes its run. Without a proof bench every row is unconfirmed.
 #[test]
 fn a_prebuilt_pair_reads_abba_and_writes_its_run() {
     let scratch = Scratch::new("ab-prebuilt");
@@ -189,9 +190,9 @@ fn a_prebuilt_pair_reads_abba_and_writes_its_run() {
     let out = scratch.join("out");
     let common = [
         "--exe",
-        head.to_str().unwrap(),
-        "--against",
         base.to_str().unwrap(),
+        "--against",
+        head.to_str().unwrap(),
         "--runner",
         runner.to_str().unwrap(),
         "--out",
@@ -308,9 +309,9 @@ fn a_filter_reads_the_sink_and_control_its_arms_need() {
         &scratch.join("lock"),
         &[
             "--exe",
-            head.to_str().unwrap(),
-            "--against",
             base.to_str().unwrap(),
+            "--against",
+            head.to_str().unwrap(),
             "--runner",
             runner.to_str().unwrap(),
             "--proof",
@@ -378,9 +379,9 @@ fn a_filter_reads_the_sink_and_control_its_arms_need() {
         &scratch.join("lock"),
         &[
             "--exe",
-            head.to_str().unwrap(),
-            "--against",
             base.to_str().unwrap(),
+            "--against",
+            head.to_str().unwrap(),
             "--runner",
             runner.to_str().unwrap(),
             "--out",
@@ -427,9 +428,9 @@ fn a_cold_arm_reaching_the_cap_is_below_the_floor_and_the_run_succeeds() {
         &scratch.join("lock"),
         &[
             "--exe",
-            head.to_str().unwrap(),
-            "--against",
             base.to_str().unwrap(),
+            "--against",
+            head.to_str().unwrap(),
             "--runner",
             runner.to_str().unwrap(),
             "--proof",

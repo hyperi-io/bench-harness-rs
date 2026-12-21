@@ -12,6 +12,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use cargo_bench_harness::bundle::Tools;
 
@@ -133,7 +134,8 @@ pub fn script(path: &Path, body: &str) -> PathBuf {
 /// A stand-in `cargo` in `dir/bin`, steered by files in `dir`: `metadata.json` is what
 /// `cargo metadata` prints, `install-fails` fails `cargo install`, each call's arguments are
 /// appended to `calls`, and `install-pwd` holds where the last install ran. `bench` writes an
-/// "executable" holding the `GUNGRAUN_RUNNER` it saw, as gungraun's `option_env!` would bake it in.
+/// "executable" holding the `GUNGRAUN_RUNNER` it saw, as gungraun's `option_env!` would bake it in,
+/// and appends to `bench-debug` its target and every profile `debug` setting it was given.
 pub fn fake_cargo(dir: &Path) -> PathBuf {
     let control = dir.display();
     script(
@@ -159,6 +161,7 @@ case "$1" in
       case "$1" in --bench) target=$2 ;; esac
       shift
     done
+    echo "$target" $(env | grep '^CARGO_PROFILE_[A-Z0-9_]*_DEBUG=' | sort) >> "{control}/bench-debug"
     printf '%s' "${{GUNGRAUN_RUNNER-unset}}" > "$PWD/bench-exe"
     printf '{{"executable":"%s","target":{{"name":"%s"}}}}\n' "$PWD/bench-exe" "$target" ;;
   tree) ;;
@@ -208,6 +211,38 @@ pub fn lock(packages: &[(&str, &str)]) -> String {
         })
         .collect();
     format!("version = 4\n\n{}", blocks.join("\n"))
+}
+
+/// Marks the processes one test starts, so it can find them, and any left running, in `/proc`.
+pub const MARK: &str = "CARGO_BENCH_HARNESS_TEST_MARK";
+
+/// The processes whose environment carries `MARK=mark`.
+pub fn marked(mark: &str) -> Vec<u32> {
+    let wanted = format!("{MARK}={mark}");
+    fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| {
+                environ
+                    .split(|&byte| byte == 0)
+                    .any(|var| var == wanted.as_bytes())
+            })
+        })
+        .collect()
+}
+
+/// Polls `done` every 50 ms for up to 10 s.
+pub fn within(done: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 /// Every `.bench-src*` directory left in `repo`.

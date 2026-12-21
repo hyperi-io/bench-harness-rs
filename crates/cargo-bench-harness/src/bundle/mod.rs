@@ -166,6 +166,8 @@ pub struct Side {
     pub overlay_to: String,
     /// The lockfile generated for a revision that commits none, empty otherwise.
     pub generated_lock: String,
+    /// Its benches build with line tables in the profile, for Callgrind's source lines.
+    pub line_tables: bool,
 }
 
 /// The last part of `path`, empty for none.
@@ -220,8 +222,9 @@ fn generate_lock(
 }
 
 /// The pathspecs a working-tree snapshot leaves out: the build's own directories, and the bundle
-/// when it sits in the repo.
-fn snapshot_excludes(repo: &Path, out: &Path) -> Vec<String> {
+/// when it sits in the repo and git doesn't ignore it already. `git add` refuses a pathspec that
+/// names an ignored path, an exclude included.
+fn snapshot_excludes(git: &Git<'_>, repo: &Path, out: &Path) -> Vec<String> {
     let mut excludes = vec![
         ":(exclude,glob).bench-src*".to_owned(),
         ":(exclude,glob).bench-src*/**".to_owned(),
@@ -231,6 +234,7 @@ fn snapshot_excludes(repo: &Path, out: &Path) -> Vec<String> {
         && inside
             .components()
             .all(|part| matches!(part, std::path::Component::Normal(_)))
+        && !git.ignored(&inside.to_string_lossy())
     {
         excludes.push(format!(":(exclude,literal){}", inside.display()));
     }
@@ -256,7 +260,7 @@ pub fn plan(tools: &Tools, request: &Request<'_>) -> Result<Vec<Side>, BundleErr
         }
         let found = if rev == WORKTREE {
             let snapshot = git
-                .snapshot(&snapshot_excludes(request.repo, request.out))
+                .snapshot(&snapshot_excludes(&git, request.repo, request.out))
                 .map_err(BundleError)?;
             (snapshot.commit.clone(), Some(snapshot))
         } else {
@@ -288,6 +292,7 @@ pub fn plan(tools: &Tools, request: &Request<'_>) -> Result<Vec<Side>, BundleErr
             src_dir,
             overlay_to: String::new(),
             generated_lock,
+            line_tables: false,
         }
     };
     let mut sides = vec![
@@ -381,12 +386,13 @@ pub fn missing_lock(manifest: &Value, side: &Path) -> bool {
     from_cargo && !side.join(LOCK).is_file()
 }
 
-/// Builds a gungraun bench in `tree` and copies its executable to `dest/<name>`.
+/// Builds a gungraun bench in `tree` under `profile`, its `debug` set when given, and copies its
+/// executable to `dest/<name>`.
 fn build_gungraun(
     tools: &Tools,
     tree: &Path,
     source: &BenchTarget<'_>,
-    profile: &str,
+    profile: (&str, Option<&str>),
     dest: &Path,
 ) -> Result<(), BundleError> {
     let exe = Cargo::new(&tools.cargo, tree)
@@ -432,7 +438,7 @@ pub fn build_proof(tools: &Tools, tree: &Path, profile: &str, dest: &Path) -> (S
             target: PROOF,
             features: Vec::new(),
         };
-        build_gungraun(tools, tree, &proof, profile, &dest.join(PROOF))?;
+        build_gungraun(tools, tree, &proof, (profile, None), &dest.join(PROOF))?;
         if !dest.join("runner").join(RUNNER).is_file() {
             tools
                 .install()
@@ -490,20 +496,25 @@ fn build_command(
     Ok(())
 }
 
-/// What built `tree`: `rustc -vV`, `RUSTFLAGS`, the profile and the effective lock's sha256.
-fn provenance(tools: &Tools, tree: &Path, profile: &str) -> Value {
+/// What built `tree`: `rustc -vV`, `RUSTFLAGS`, the profile, its `debug` when set, and the
+/// effective lock's sha256.
+fn provenance(tools: &Tools, tree: &Path, (profile, debug): (&str, Option<&str>)) -> Value {
     let rustc = Command::new(&tools.rustc)
         .arg("-vV")
         .current_dir(tree)
         .output()
         .map_or_default(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
     let lock = fs::read(tree.join(LOCK)).map_or_default(|bytes| hex(&Sha256::digest(bytes)));
-    json!({
+    let mut provenance = json!({
         "rustc": rustc,
         "rustflags": std::env::var("RUSTFLAGS").unwrap_or_default(),
         "profile": profile,
         "cargo_lock": lock,
-    })
+    });
+    if let Some(debug) = debug {
+        provenance["debug"] = Value::from(debug);
+    }
+    provenance
 }
 
 /// Each source's git tree id of its bench target's directory, so a reader can tell whether the
@@ -609,6 +620,10 @@ pub fn build_side(
         Ok(text) => cargo::gungraun_version(&text)?,
         Err(_) => String::new(),
     };
+    let profile = (
+        block.profile.as_str(),
+        side.line_tables.then_some(cargo::LINE_TABLES),
+    );
     let mut feature_digests = Map::new();
     let mut runner = String::new();
     for source in &block.sources {
@@ -628,7 +643,7 @@ pub fn build_side(
                     target,
                     features: features.clone(),
                 };
-                build_gungraun(tools, &tree, &bench, &block.profile, &dest.join("bin"))?;
+                build_gungraun(tools, &tree, &bench, profile, &dest.join("bin"))?;
                 let digest = Cargo::new(&tools.cargo, &tree)
                     .feature_tree(package, &features)
                     .map_or_default(|text| cargo::feature_set_digest(&text));
@@ -679,7 +694,7 @@ pub fn build_side(
         "fixtures": fixtures,
         "selection_trees": selection_trees(tools, repo, &side.commit, &tree, &block),
         "sources": block.sources.iter().map(Source::name).collect::<Vec<_>>(),
-        "provenance": provenance(tools, &tree, &block.profile),
+        "provenance": provenance(tools, &tree, profile),
     });
     if let Some(snapshot) = &side.snapshot {
         manifest["parent"] = Value::from(snapshot.parent.clone());
@@ -738,6 +753,32 @@ fn apply_overlay(
     Ok(())
 }
 
+/// Removes every directory a build extracts into under `repo`.
+fn clean(repo: &Path) {
+    for dir in SRC_DIRS {
+        fs::remove_dir_all(repo.join(dir)).ok();
+    }
+}
+
+/// Builds each of `sides` into `out`, in order, then removes the extract directories.
+///
+/// # Errors
+///
+/// Any [`build_side`] failure, the directories removed all the same.
+pub fn build_sides(
+    tools: &Tools,
+    repo: &Path,
+    sides: &[Side],
+    out: &Path,
+    progress: &dyn Fn(&str),
+) -> Result<(), BundleError> {
+    let built = sides
+        .iter()
+        .try_for_each(|side| build_side(tools, repo, side, out, progress));
+    clean(repo);
+    built
+}
+
 /// Builds both revisions, and the floor and recheck rebuilds asked for, into `request.out`.
 ///
 /// Returns the sides built. The extract directories go once it ends, and rebuilds an earlier
@@ -756,16 +797,8 @@ pub fn build(
             "--recheck needs --build-floor, its label reads that floor".to_owned(),
         ));
     }
-    let built = plan(tools, request).and_then(|sides| {
-        for side in &sides {
-            build_side(tools, request.repo, side, request.out, progress)?;
-        }
-        Ok(sides)
-    });
-    for dir in SRC_DIRS {
-        fs::remove_dir_all(request.repo.join(dir)).ok();
-    }
-    let sides = built?;
+    let sides = plan(tools, request).inspect_err(|_| clean(request.repo))?;
+    build_sides(tools, request.repo, &sides, request.out, progress)?;
     let stale = [
         (request.build_floor, FLOOR_SIDES),
         (request.recheck, RECHECK_SIDES),
