@@ -72,6 +72,7 @@ impl From<LockError> for HostError {
         match why {
             LockError::Held { .. } => Self::Held(why.to_string()),
             LockError::Failed(why) => Self::Failed(why),
+            LockError::Interrupted(signal) => Self::Interrupted(signal),
         }
     }
 }
@@ -131,8 +132,14 @@ pub fn pick(
     match cores.as_slice() {
         [first, second, ..] => Ok(vec![*first, *second]),
         _ => Err(format!(
-            "{} physical core(s) qualify, and a run needs two",
-            cores.len()
+            "{} physical core(s) qualify of the CPUs this process may run on ({allowed:?}{}), and a \
+             run picks two: widen its affinity, or name one with --cpus, or --pin under micro",
+            cores.len(),
+            if matches!(types, CoreTypes::Hybrid(_)) {
+                ", performance cores only"
+            } else {
+                ""
+            }
         )),
     }
 }
@@ -219,14 +226,53 @@ pub fn read_load() -> Result<f64, String> {
         .ok_or_else(|| "/proc/loadavg can't be read".to_owned())
 }
 
-/// `wait` as people say it: whole minutes, else seconds.
+/// `wait` as people say it: whole minutes past the first, else seconds.
 fn spoken(wait: Duration) -> String {
     let seconds = wait.as_secs();
-    if seconds >= 60 && seconds.is_multiple_of(60) {
+    if seconds > 60 && seconds.is_multiple_of(60) {
         format!("{} minutes", seconds / 60)
     } else {
         format!("{seconds}s")
     }
+}
+
+/// A sleep for one wait: it passes `what` to `say` the first time it's called, and stops with a
+/// signal.
+fn told(
+    interrupt: &Interrupt,
+    say: &dyn Fn(&str),
+    what: impl Fn() -> String,
+) -> impl FnMut(Duration) -> Result<(), i32> {
+    let mut told = false;
+    move |wait| {
+        if !told {
+            say(&what());
+            told = true;
+        }
+        interrupt.sleep(wait)
+    }
+}
+
+/// Takes the host lock at `path`, waiting up to `wait` and telling `say` when it waits.
+///
+/// # Errors
+///
+/// As [`HostLock::acquire`].
+pub fn take_lock(
+    path: &Path,
+    wait: Duration,
+    interrupt: &Interrupt,
+    say: &dyn Fn(&str),
+) -> Result<HostLock, HostError> {
+    let waiting = || {
+        format!(
+            "another run holds {}, waiting up to {}",
+            path.display(),
+            spoken(wait)
+        )
+    };
+    let sleep = told(interrupt, say, waiting);
+    Ok(HostLock::acquire(path, wait, sleep)?)
 }
 
 /// The first 1-minute load under `ceiling`, read every [`POLL`].
@@ -442,21 +488,37 @@ impl HostCheck {
     }
 }
 
-/// Picks the CPUs, waits for a quiet host, warms the CPUs and pins this thread to them.
+/// Picks the CPUs, waits for a quiet host, warms the CPUs and pins this thread to them, telling
+/// `say` of each wait.
 ///
 /// # Errors
 ///
 /// Any step's failure, or a signal arriving.
-pub fn check(plan: &Plan, interrupt: &Interrupt) -> Result<HostCheck, HostError> {
+pub fn check(
+    plan: &Plan,
+    interrupt: &Interrupt,
+    say: &dyn Fn(&str),
+) -> Result<HostCheck, HostError> {
     let (cpus, types) = select(&plan.cpus).map_err(HostError::Failed)?;
     let start = Instant::now();
+    let waiting = || {
+        format!(
+            "waiting up to {} for the 1-minute load, {:.2}, to fall under {}",
+            spoken(plan.wait),
+            read_load().unwrap_or_default(),
+            plan.load_ceiling
+        )
+    };
     let load_1m = wait_for_quiet(
         read_load,
         || start.elapsed(),
-        |wait| interrupt.sleep(wait),
+        told(interrupt, say, waiting),
         plan.load_ceiling,
         plan.wait,
     )?;
+    if !plan.warm.is_zero() {
+        say(&format!("warming CPUs {cpus:?} for {}", spoken(plan.warm)));
+    }
     warm_up(&cpus, plan.warm, interrupt)?;
     let warm_ended_at = jiff::Timestamp::now().to_string();
     pin(&cpus).map_err(HostError::Failed)?;
@@ -488,7 +550,8 @@ pub struct Session {
 }
 
 impl Session {
-    /// Takes the lock at `lock_path`, waiting up to `lock_wait`, then checks the host once.
+    /// Takes the lock at `lock_path`, waiting up to `lock_wait`, then checks the host once, telling
+    /// `say` of each wait.
     ///
     /// # Errors
     ///
@@ -498,9 +561,10 @@ impl Session {
         lock_wait: Duration,
         plan: &Plan,
         interrupt: &Interrupt,
+        say: &dyn Fn(&str),
     ) -> Result<Self, HostError> {
-        let lock = HostLock::acquire(lock_path, lock_wait)?;
-        let check = check(plan, interrupt)?;
+        let lock = take_lock(lock_path, lock_wait, interrupt, say)?;
+        let check = check(plan, interrupt, say)?;
         Ok(Self { lock, check })
     }
 

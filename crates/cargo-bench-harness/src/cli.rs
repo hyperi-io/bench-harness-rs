@@ -44,8 +44,9 @@ Exit codes:
   128+n  stopped by signal n, after its children's process groups were killed
 remote exits with its subcommand's code.
 
-Example:
-  cargo bench-harness ab --base main --filter 'instr::app::receiver::*' -o json";
+Examples:
+  cargo bench-harness micro ab instr_fields --base HEAD
+  cargo bench-harness ab --base main --filter 'instr::app::parse::*' -o json";
 
 /// `cargo bench-harness`: build, measure and judge instruction-count A/B runs.
 #[derive(Debug, Parser)]
@@ -185,9 +186,12 @@ pub struct AbRun {
     /// The ABBA blocks, each two reads a side
     #[arg(long, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..))]
     pub blocks: u16,
-    /// Which arms and which bench.
-    #[command(flatten)]
-    pub select: Select,
+    /// The arms shown, a `GUNGRAUN_FILTER` pattern. Their sink-only arms and controls are measured too
+    #[arg(long, value_name = "PATTERN")]
+    pub filter: Option<String>,
+    /// A prebuilt pair's bench target, else instr
+    #[arg(long, value_name = "TARGET", requires = "exe")]
+    pub bench: Option<String>,
     /// Rebuild the base twice more for a build floor, without which no win is claimed
     #[arg(long)]
     pub build_floor: bool,
@@ -200,23 +204,6 @@ pub struct AbRun {
     /// Measure without the host check, which the run records
     #[arg(long)]
     pub no_host_check: bool,
-}
-
-/// Which arms and which bench target.
-#[derive(Debug, Args)]
-pub struct Select {
-    /// The arms shown, a `GUNGRAUN_FILTER` pattern. Their sink-only arms and controls are measured too
-    #[arg(long, value_name = "PATTERN")]
-    pub filter: Option<String>,
-    /// The bench's package
-    #[arg(short, long, value_name = "PKG")]
-    pub package: Option<String>,
-    /// The bench target
-    #[arg(long, value_name = "TARGET")]
-    pub bench: Option<String>,
-    /// Features to enable, comma-separated
-    #[arg(long, value_name = "FEATURES")]
-    pub features: Option<String>,
 }
 
 /// The CPUs a run pins to and how long it waits for the host lock.
@@ -323,9 +310,12 @@ pub struct Callgrind {
     /// Where the builds and the Gungraun home go, else target/bench-harness/callgrind under the repo
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
-    /// Which arms and which bench.
-    #[command(flatten)]
-    pub select: Select,
+    /// The arms run, a `GUNGRAUN_FILTER` pattern
+    #[arg(long, value_name = "PATTERN")]
+    pub filter: Option<String>,
+    /// The bench target, for a bench: block with more than one
+    #[arg(long, value_name = "TARGET")]
+    pub bench: Option<String>,
     /// The functions shown
     #[arg(long, value_name = "N", default_value_t = 12)]
     pub top: usize,
@@ -614,11 +604,11 @@ pub fn run(cli: &Cli) -> Result<Done, Failure> {
         Command::Ab(Ab {
             command: Some(AbCommand::Run(args)),
             ..
-        }) => ab_run_bundle(args),
+        }) => ab_run_bundle(&cli.global, args),
         Command::Ab(Ab { command: None, run }) => ab_exploratory(&cli.global, run),
-        Command::Host(Host::Check(args)) => host_check(args),
+        Command::Host(Host::Check(args)) => host_check(&cli.global, args),
         Command::Callgrind(args) => callgrind(&cli.global, args),
-        Command::Micro(Micro::Count(args)) => micro_count(args),
+        Command::Micro(Micro::Count(args)) => micro_count(&cli.global, args),
         Command::Micro(Micro::List(args)) => micro_list(args),
         Command::Micro(Micro::Ab(args)) => micro_ab(&cli.global, args),
         Command::Micro(Micro::Pgo(args)) => micro_pgo(args),
@@ -629,6 +619,16 @@ pub fn run(cli: &Cli) -> Result<Done, Failure> {
             json!({ "command": name(&cli.command) }),
             "run `cargo bench-harness remote ...`",
         )),
+    }
+}
+
+/// Prints each line of `command`'s progress on stderr, none under `--quiet`.
+fn progress(global: &Global, command: &'static str) -> impl Fn(&str) + use<> {
+    let quiet = global.quiet;
+    move |line| {
+        if !quiet {
+            eprintln!("{command}: {line}");
+        }
     }
 }
 
@@ -655,7 +655,7 @@ fn host_failure(why: &HostError, input: Value) -> Failure {
 }
 
 /// `host check`: the check a run here makes, under the host lock, with nothing measured.
-fn host_check(args: &HostCheck) -> Result<Done, Failure> {
+fn host_check(global: &Global, args: &HostCheck) -> Result<Done, Failure> {
     let input = json!({ "command": "host check" });
     let interrupt = Interrupt::install().map_err(|why| {
         host_failure(
@@ -669,7 +669,8 @@ fn host_check(args: &HostCheck) -> Result<Done, Failure> {
         wait: args.wait,
         warm: args.warm,
     };
-    let session = Session::open(&lock_path(), args.lock_wait, &plan, &interrupt)
+    let progress = progress(global, "host check");
+    let session = Session::open(&lock_path(), args.lock_wait, &plan, &interrupt, &progress)
         .map_err(|why| host_failure(&why, input))?;
     let cpus: Vec<String> = session.check().cpus.iter().map(usize::to_string).collect();
     let check = session.check().clone();
@@ -733,6 +734,7 @@ fn measure_of(
             wait: host::WAIT,
             warm: host::WARM,
         }),
+        cpus: host.cpus.clone(),
         lock_wait: host.lock_wait,
     }
 }
@@ -776,7 +778,7 @@ fn report_done(report: &Report, command: &str) -> Result<Done, Failure> {
 }
 
 /// `ab run DIR`: a bundle built before, measured and judged.
-fn ab_run_bundle(args: &AbRunBundle) -> Result<Done, Failure> {
+fn ab_run_bundle(global: &Global, args: &AbRunBundle) -> Result<Done, Failure> {
     let input = json!({ "command": "ab run", "dir": args.dir });
     let interrupt = Interrupt::install().map_err(|why| {
         ab_failure(
@@ -792,27 +794,16 @@ fn ab_run_bundle(args: &AbRunBundle) -> Result<Done, Failure> {
         args.filter.as_ref(),
         args.blocks,
     );
-    let report =
-        ab::run_bundle(&dir, &how, &interrupt).map_err(|why| ab_failure(&why, input.clone()))?;
+    let report = ab::run_bundle(&dir, &how, &progress(global, "ab run"), &interrupt)
+        .map_err(|why| ab_failure(&why, input.clone()))?;
     report_done(&report, "ab run")
-}
-
-/// Why `-p` or `--features` can't be taken: the `bench:` block names each source's package and
-/// features.
-fn sources_named(select: &Select) -> Option<String> {
-    (select.package.is_some() || select.features.is_some()).then(|| {
-        "-p and --features aren't built in this version: the bench: block names the sources"
-            .to_owned()
-    })
 }
 
 /// `ab`: two revisions built into a bundle and measured, or a prebuilt pair measured.
 fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
     let input = json!({ "command": "ab" });
     let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
-    if let Some(why) = sources_named(&args.select) {
-        return Err(failed(why));
-    }
+    let progress = progress(global, "ab");
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
     let tools = Tools::from_env();
@@ -827,7 +818,7 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
     let how = measure_of(
         &args.host,
         args.no_host_check,
-        args.select.filter.as_ref(),
+        args.filter.as_ref(),
         args.blocks,
     );
     let report = if let (Some(exe), Some(against)) = (&args.exe, &args.against) {
@@ -840,14 +831,10 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
             runner: args.runner.as_ref().map(path).transpose()?,
             fixtures: args.fixtures.as_ref().map(path).transpose()?,
             proof: args.proof.as_ref().map(path).transpose()?,
-            source: args
-                .select
-                .bench
-                .clone()
-                .unwrap_or_else(|| "instr".to_owned()),
+            source: args.bench.clone().unwrap_or_else(|| "instr".to_owned()),
             repo: base_dir,
         };
-        ab::run_prebuilt(&pair, &out, &how, &interrupt)
+        ab::run_prebuilt(&pair, &out, &how, &progress, &interrupt)
     } else {
         let repo = repo
             .ok_or_else(|| failed(format!("{} isn't inside a git repository", here.display())))?;
@@ -871,18 +858,12 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
             build_floor: args.build_floor,
             recheck: args.recheck,
         };
-        let quiet = global.quiet;
-        let progress = |line: &str| {
-            if !quiet {
-                eprintln!("ab: {line}");
-            }
-        };
         let built = bundle::build(&tools, &request, &progress);
         if let Some(signal) = interrupt.signal() {
             return Err(ab_failure(&AbError::Interrupted(signal), input.clone()));
         }
         built.map_err(|why| failed(why.0))?;
-        ab::run_bundle(&out, &how, &interrupt)
+        ab::run_bundle(&out, &how, &progress, &interrupt)
     }
     .map_err(|why| ab_failure(&why, input.clone()))?;
     report_done(&report, "ab")
@@ -893,9 +874,6 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
 fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
     let input = json!({ "command": "callgrind" });
     let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
-    if let Some(why) = sources_named(&args.select) {
-        return Err(failed(why));
-    }
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
     let tools = Tools::from_env();
@@ -932,21 +910,16 @@ fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
         input: read,
         repo: root,
         out: out.clone(),
-        bench: args.select.bench.clone(),
-        filter: args.select.filter.clone(),
+        bench: args.bench.clone(),
+        filter: args.filter.clone(),
         top: args.top,
         lines: args.lines,
         cpus: args.cpus.clone(),
         lock_wait: args.lock_wait,
     };
-    let quiet = global.quiet;
-    let progress = |line: &str| {
-        if !quiet {
-            eprintln!("callgrind: {line}");
-        }
-    };
-    let (report, record) = callgrind::run(&tools, &asked, &progress, &interrupt)
-        .map_err(|why| ab_failure(&why, input.clone()))?;
+    let (report, record) =
+        callgrind::run(&tools, &asked, &progress(global, "callgrind"), &interrupt)
+            .map_err(|why| ab_failure(&why, input.clone()))?;
     for warning in &report.warnings {
         eprintln!("callgrind: {warning}");
     }
@@ -994,7 +967,7 @@ fn micro_cpus(pin: Option<usize>, elapsed: bool, input: &Value) -> Result<CpuCho
 }
 
 /// `micro count`: raw counts of one arm at each N asked, in one host session.
-fn micro_count(args: &MicroCount) -> Result<Done, Failure> {
+fn micro_count(global: &Global, args: &MicroCount) -> Result<Done, Failure> {
     let input = json!({ "command": "micro count", "exe": args.exe, "arm": args.arm });
     let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
     let cpus = micro_cpus(args.pin, false, &input)?;
@@ -1016,8 +989,8 @@ fn micro_count(args: &MicroCount) -> Result<Done, Failure> {
         cpus,
         lock_wait: args.lock_wait,
     };
-    let (counted, record) =
-        count::run(&ask, &interrupt).map_err(|why| ab_failure(&why, input.clone()))?;
+    let (counted, record) = count::run(&ask, &progress(global, "micro count"), &interrupt)
+        .map_err(|why| ab_failure(&why, input.clone()))?;
     let line = |counted: &count::Counted| {
         let counts: Vec<String> = counted
             .counts
@@ -1123,13 +1096,7 @@ fn micro_ab(global: &Global, args: &MicroAb) -> Result<Done, Failure> {
         lock_wait: args.lock_wait,
         repo,
     };
-    let quiet = global.quiet;
-    let progress = |line: &str| {
-        if !quiet {
-            eprintln!("micro ab: {line}");
-        }
-    };
-    let (report, record) = micro::ab::run(&tools, &ask, &progress, &interrupt)
+    let (report, record) = micro::ab::run(&tools, &ask, &progress(global, "micro ab"), &interrupt)
         .map_err(|why| ab_failure(&why, input.clone()))?;
     let mut json = report.json;
     json["host_check"] = record["host_check"].clone();
@@ -1230,16 +1197,10 @@ fn ab_build(global: &Global, build: &AbBuild) -> Result<Done, Failure> {
         build_floor: build.build_floor,
         recheck: build.recheck,
     };
-    let quiet = global.quiet;
-    let progress = |line: &str| {
-        if !quiet {
-            eprintln!("ab build: {line}");
-        }
-    };
     let sides = if build.dry_run {
         bundle::plan(&tools, &request)
     } else {
-        bundle::build(&tools, &request, &progress)
+        bundle::build(&tools, &request, &progress(global, "ab build"))
     }
     .map_err(|why| failed(why.0))?;
     let listed: Vec<Value> = sides
@@ -1400,7 +1361,7 @@ mod tests {
 
     #[test]
     fn each_subcommand_parses_its_flags_and_refuses_a_wrong_mix() {
-        let cases: [(&str, Result<(), ErrorKind>); 35] = [
+        let cases: [(&str, Result<(), ErrorKind>); 38] = [
             (
                 "host check --cpus 0 --warm 0 --wait 90 --lock-wait 1h",
                 Ok(()),
@@ -1409,9 +1370,16 @@ mod tests {
             ("ab --base v1 --cpus 0,0", Err(ErrorKind::ValueValidation)),
             ("bench-harness ab --base v1", Ok(())),
             (
-                "ab --base v1 --cpus 0,2 --no-host-check --lock-wait 5m -p pkg --bench instr",
+                "ab --base v1 --cpus 0,2 --no-host-check --lock-wait 5m",
                 Ok(()),
             ),
+            // The bench: block names a build's package, features and targets.
+            ("ab --base v1 -p pkg", Err(ErrorKind::UnknownArgument)),
+            (
+                "ab --base v1 --bench instr",
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+            ("ab --exe a --against b --bench instr", Ok(())),
             (
                 "micro ab instr_csv --exe a --against b --arms x,y --side --pin 0",
                 Ok(()),

@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 use crate::bundle::open::{self, OpenSide};
 use crate::bundle::{FLOOR_SIDES, MANIFEST, RECHECK_SIDES, SIDES};
 use crate::group::Interrupt;
-use crate::host::{HostError, Plan, Session};
+use crate::host::{self, CpuChoice, HostError, Plan, Session};
 use crate::lock::{HostLock, lock_path};
 use crate::parse::{self, Block, Source};
 use crate::run::compare::{self, Context, Outcome};
@@ -89,6 +89,8 @@ pub struct Measure {
     pub blocks: usize,
     /// The host check, `None` for `--no-host-check`, which exploratory mode alone allows.
     pub host: Option<Plan>,
+    /// The CPUs, which a run with no host check pins to only when they're named.
+    pub cpus: CpuChoice,
     /// How long to wait for the host lock.
     pub lock_wait: Duration,
 }
@@ -107,29 +109,33 @@ pub struct Report {
 /// The lock, and the host check unless it was skipped.
 enum Held {
     Session(Session),
-    Lock(HostLock),
+    /// The lock alone, with the CPUs pinned to, empty when none were named.
+    Lock(HostLock, Vec<usize>),
 }
 
 impl Held {
-    fn take(measure: &Measure, interrupt: &Interrupt) -> Result<Self, AbError> {
-        match &measure.host {
-            Some(plan) => Ok(Self::Session(Session::open(
-                &lock_path(),
-                measure.lock_wait,
-                plan,
-                interrupt,
-            )?)),
-            None => Ok(Self::Lock(
-                HostLock::acquire(&lock_path(), measure.lock_wait).map_err(HostError::from)?,
-            )),
+    fn take(measure: &Measure, interrupt: &Interrupt, say: &dyn Fn(&str)) -> Result<Self, AbError> {
+        let path = lock_path();
+        if let Some(plan) = &measure.host {
+            let session = Session::open(&path, measure.lock_wait, plan, interrupt, say)?;
+            return Ok(Self::Session(session));
         }
+        let lock = host::take_lock(&path, measure.lock_wait, interrupt, say)?;
+        let mut cpus = Vec::new();
+        if measure.cpus != CpuChoice::Auto {
+            (cpus, _) = host::select(&measure.cpus).map_err(AbError::Failed)?;
+            host::pin(&cpus).map_err(AbError::Failed)?;
+        }
+        Ok(Self::Lock(lock, cpus))
     }
 
     fn release(self) -> Value {
         match self {
             Self::Session(session) => session.close(),
-            Self::Lock(lock) => json!({
-                "host_check": { "skipped": "--no-host-check, allowed in exploratory mode only" },
+            Self::Lock(lock, cpus) => json!({
+                "host_check": {
+                    "skipped": "--no-host-check, allowed in exploratory mode only", "cpus": cpus,
+                },
                 "lock": lock.release(),
             }),
         }
@@ -162,13 +168,15 @@ fn measure(
     ) -> Result<Proof, RunError>,
     out: &Path,
     measure: &Measure,
+    progress: &dyn Fn(&str),
     interrupt: &Interrupt,
 ) -> Result<Report, AbError> {
     let started = jiff::Timestamp::now();
     let id = run_id(started);
     let dir = out.join("runs").join(&id);
     let mut log = Invocations::new(dir.join("invocations"));
-    let held = Held::take(measure, interrupt)?;
+    let held = Held::take(measure, interrupt, progress)?;
+    progress(&format!("measuring {} ABBA blocks", measure.blocks));
     let floors: Vec<String> = FLOOR_SIDES
         .iter()
         .filter(|side| sides.targets.contains_key(**side))
@@ -295,13 +303,19 @@ fn measure(
     })
 }
 
-/// Measures the bundle at `bundle` and writes the run under `bundle/runs/`.
+/// Measures the bundle at `bundle` and writes the run under `bundle/runs/`, telling `progress` of
+/// each wait.
 ///
 /// # Errors
 ///
 /// The bundle is missing or fails its checks, the host lock is held, a run fails, or a signal
 /// arrives.
-pub fn run_bundle(bundle: &Path, how: &Measure, interrupt: &Interrupt) -> Result<Report, AbError> {
+pub fn run_bundle(
+    bundle: &Path,
+    how: &Measure,
+    progress: &dyn Fn(&str),
+    interrupt: &Interrupt,
+) -> Result<Report, AbError> {
     if !bundle.join(SIDES[0]).join(MANIFEST).is_file() {
         return Err(AbError::NotFound(format!(
             "{} holds no bundle: build one with `ab build`",
@@ -343,6 +357,7 @@ pub fn run_bundle(bundle: &Path, how: &Measure, interrupt: &Interrupt) -> Result
         |_, log, interrupt| bundle_proof(&after, (log, interrupt)),
         bundle,
         how,
+        progress,
         interrupt,
     )
 }
@@ -409,7 +424,7 @@ pub(crate) fn prebuilt_fixtures(
     Ok((fixtures, control_arm))
 }
 
-/// Measures a prebuilt pair and writes the run under `out/runs/`.
+/// Measures a prebuilt pair and writes the run under `out/runs/`, telling `progress` of each wait.
 ///
 /// # Errors
 ///
@@ -418,6 +433,7 @@ pub fn run_prebuilt(
     pair: &Prebuilt,
     out: &Path,
     how: &Measure,
+    progress: &dyn Fn(&str),
     interrupt: &Interrupt,
 ) -> Result<Report, AbError> {
     let runner = prebuilt_runner(pair.runner.as_deref())?;
@@ -464,6 +480,7 @@ pub fn run_prebuilt(
         },
         out,
         how,
+        progress,
         interrupt,
     )
 }

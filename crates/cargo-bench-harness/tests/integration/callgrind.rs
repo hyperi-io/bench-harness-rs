@@ -14,21 +14,20 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use cargo_bench_harness::bundle::sums::hex;
 use cargo_bench_harness::bundle::{self, Request};
 use cargo_bench_harness::callgrind::{self, ArmRun, Input, Run, Runs, Shown};
 use cargo_bench_harness::host::CpuChoice;
-use cargo_bench_harness::lock::{HostLock, LOCK_ENV};
-use rustix::process::{Pid, Signal, kill_process};
+use cargo_bench_harness::lock::LOCK_ENV;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::common::{
-    MARK, Scratch, a_cpu, commit, fake_cargo, init_repo, leftovers, lock, marked, metadata, script,
-    tools, within,
+    MARK, Scratch, a_cpu, commit, fake_cargo, init_repo, interrupt, json_of, leftovers, lock,
+    marked, metadata, script, take, tools, until,
 };
 
 /// `w_ab.py`'s answers on its own inputs, made by running its `parse_callgrind` and
@@ -381,16 +380,6 @@ fn callgrind_binary(cwd: &Path, lock: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn json_of(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|why| {
-        panic!(
-            "{why}: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
-}
-
 /// A prebuilt pair, `--exe` the base and `--against` the head, runs each under Callgrind, the base
 /// saved as `base` and the head as `head` against it, and reports each arm both ran. A failed
 /// bench, a held lock and a missing runner each fail with their own exit.
@@ -500,7 +489,7 @@ fn a_prebuilt_pair_runs_under_callgrind_and_reports() {
     );
     assert!(calls(&head).contains("--save-baseline=head --baseline=base"));
     fs::write(scratch.join("head/spec/fail"), "").unwrap();
-    let holder = HostLock::acquire(&lock, Duration::ZERO).unwrap();
+    let holder = take(&lock, Duration::ZERO).unwrap();
     let wait = [&with_runner[..], &["--lock-wait", "0"]].concat();
     let refused = callgrind_binary(&scratch.join("."), &lock, &wait)
         .output()
@@ -560,28 +549,16 @@ fn an_interrupted_callgrind_kills_its_bench_and_exits_143() {
     .spawn()
     .unwrap();
     assert!(
-        within(|| marked(&mark).len() > 2),
+        until(10, || marked(&mark).len() > 2),
         "the bench never started"
     );
-    let pid = i32::try_from(child.id())
-        .ok()
-        .and_then(Pid::from_raw)
-        .unwrap();
-    kill_process(pid, Signal::TERM).unwrap();
-    let ended = child.wait_with_output().unwrap();
-    assert_eq!(
-        ended.status.code(),
-        Some(143),
-        "{}",
-        String::from_utf8_lossy(&ended.stderr)
-    );
-    assert_eq!(json_of(&ended)["error_type"], "interrupted");
+    interrupt(child);
     assert!(
-        within(|| marked(&mark).is_empty()),
+        until(10, || marked(&mark).is_empty()),
         "left running: {:?}",
         marked(&mark)
     );
-    HostLock::acquire(&lock, Duration::ZERO).unwrap();
+    take(&lock, Duration::ZERO).unwrap();
 }
 
 /// The harness's own proof bench, built with line tables against itself and run under Callgrind:

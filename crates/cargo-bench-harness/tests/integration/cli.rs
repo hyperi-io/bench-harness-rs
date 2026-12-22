@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 use serde_json::Value;
 
 use crate::common::{
-    MARKER_BUILD, Scratch, command_block, commit, fake_cargo, init_repo, lock, metadata,
+    MARKER_BUILD, Scratch, command_block, commit, fake_cargo, init_repo, json_of, lock, metadata,
     side_commit,
 };
 
@@ -28,16 +28,6 @@ fn ab_build(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .envs(env.iter().copied())
         .output()
         .expect("run the binary")
-}
-
-fn stdout_json(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|why| {
-        panic!(
-            "{why}: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
 }
 
 /// A build host's `GUNGRAUN_RUNNER` never reaches a bench's compile, because gungraun bakes it in
@@ -87,7 +77,7 @@ fn a_gungraun_build_never_bakes_in_the_build_hosts_runner() {
         .unwrap();
         assert_eq!(manifest["runner"], "0.20.1", "{side}");
     }
-    let done = stdout_json(&out);
+    let done = json_of(&out);
     assert_eq!(done["sides"].as_array().map(Vec::len), Some(2));
 }
 
@@ -104,7 +94,7 @@ fn another_bundle_in_out_is_a_conflict_until_forced() {
     let args = ["--before", "HEAD", "--after", "HEAD", "--out", "../bundle"];
     let refused = ab_build(&repo, &args, &[]);
     assert_eq!(refused.status.code(), Some(5));
-    let failure = stdout_json(&refused);
+    let failure = json_of(&refused);
     assert_eq!(failure["error_type"], "conflict");
     assert!(bundle.join("notes.txt").is_file());
     let forced = ab_build(&repo, &[&args[..], &["--force"]].concat(), &[]);
@@ -157,7 +147,7 @@ fn a_dry_run_builds_nothing_and_no_repository_fails() {
         "{}",
         String::from_utf8_lossy(&planned.stderr)
     );
-    let plan = stdout_json(&planned);
+    let plan = json_of(&planned);
     assert_eq!(plan["dry_run"], true);
     let names: Vec<&str> = plan["sides"]
         .as_array()
@@ -180,7 +170,7 @@ fn a_dry_run_builds_nothing_and_no_repository_fails() {
         )],
     );
     assert_eq!(failed.status.code(), Some(1));
-    let failure = stdout_json(&failed);
+    let failure = json_of(&failed);
     assert_eq!(failure["error_type"], "failed");
     let message = failure["message"].as_str().unwrap();
     assert!(

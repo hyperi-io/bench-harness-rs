@@ -7,23 +7,23 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! The host lock between clients, the saved load reading, and `host check` through the binary:
-//! a second client waiting out its wait, and an interrupted check killing its warm-up.
+//! a second client waiting out its wait, and a signal ending each of a check's waits.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use cargo_bench_harness::group::Interrupt;
 use cargo_bench_harness::host::{
     CpuChoice, HostError, LOAD_FILE, Plan, Session, saved_load, wait_load,
 };
-use cargo_bench_harness::lock::{HostLock, LOCK_ENV, LockError};
-use rustix::process::{Pid, Signal, kill_process};
+use cargo_bench_harness::lock::{LOCK_ENV, LockError};
 use serde_json::Value;
 
-use crate::common::{MARK, Scratch, a_cpu, marked, within, write};
+use crate::common::{MARK, Scratch, a_cpu, interrupt, json_of, marked, take, until, write};
 
 fn built(out: &Path) {
     write(
@@ -139,9 +139,9 @@ fn wait_load_saves_nothing_when_a_step_fails() {
 fn two_clients_meet_on_one_lock() {
     let scratch = Scratch::new("lock-clients");
     let path = scratch.join("bench-harness.lock");
-    let first = HostLock::acquire(&path, Duration::ZERO).unwrap();
+    let first = take(&path, Duration::ZERO).unwrap();
     let started = Instant::now();
-    let second = HostLock::acquire(&path, Duration::from_millis(500));
+    let second = take(&path, Duration::from_millis(500));
     assert!(started.elapsed() >= Duration::from_millis(500));
     assert!(matches!(second, Err(LockError::Held { .. })), "{second:?}");
     let record = first.release();
@@ -152,12 +152,12 @@ fn two_clients_meet_on_one_lock() {
             .is_some_and(|at| at.ends_with('Z')),
         "{record}"
     );
-    HostLock::acquire(&path, Duration::ZERO).unwrap();
+    take(&path, Duration::ZERO).unwrap();
     let open = scratch.join("open");
     fs::create_dir_all(&open).unwrap();
     for (mode, refused) in [(0o777, true), (0o1777, false), (0o755, false)] {
         fs::set_permissions(&open, fs::Permissions::from_mode(mode)).unwrap();
-        let got = HostLock::acquire(&open.join("lock"), Duration::ZERO);
+        let got = take(&open.join("lock"), Duration::ZERO);
         assert_eq!(
             matches!(&got, Err(LockError::Failed(why)) if why.contains("not sticky")),
             refused,
@@ -174,8 +174,8 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
     let scratch = Scratch::new("session");
     let path = scratch.join("bench-harness.lock");
     for step in 0..2 {
-        drop(HostLock::acquire(&path, Duration::ZERO).unwrap());
-        let between = HostLock::acquire(&path, Duration::ZERO);
+        drop(take(&path, Duration::ZERO).unwrap());
+        let between = take(&path, Duration::ZERO);
         assert!(between.is_ok(), "step {step}: {between:?}");
     }
     let cpu = a_cpu();
@@ -185,10 +185,12 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
         wait: Duration::from_secs(1),
         warm: Duration::ZERO,
     };
-    let session = Session::open(&path, Duration::ZERO, &plan, &Interrupt::default()).unwrap();
+    let quiet = |line: &str| panic!("a free, quiet host has no wait to tell of: {line}");
+    let session =
+        Session::open(&path, Duration::ZERO, &plan, &Interrupt::default(), &quiet).unwrap();
     let checked = session.check().clone();
     for step in 0..3 {
-        let other = HostLock::acquire(&path, Duration::ZERO);
+        let other = take(&path, Duration::ZERO);
         assert!(
             matches!(other, Err(LockError::Held { .. })),
             "step {step}: {other:?}"
@@ -201,7 +203,7 @@ fn a_session_holds_the_lock_across_its_steps_and_checks_the_host_once() {
     let record = session.close();
     assert_eq!(record["host_check"]["cpus"], serde_json::json!([cpu]));
     assert!(record["lock"]["released_at"].is_string(), "{record}");
-    HostLock::acquire(&path, Duration::ZERO).unwrap();
+    take(&path, Duration::ZERO).unwrap();
 }
 
 fn host_check(lock: &Path, mark: &str, args: &[&str]) -> Command {
@@ -209,7 +211,6 @@ fn host_check(lock: &Path, mark: &str, args: &[&str]) -> Command {
     command
         .args(["-o", "json", "host", "check", "--cpus"])
         .arg(a_cpu().to_string())
-        .args(["--load-ceiling", "1000"])
         .args(args)
         .env(LOCK_ENV, lock)
         .env(MARK, mark)
@@ -218,28 +219,25 @@ fn host_check(lock: &Path, mark: &str, args: &[&str]) -> Command {
     command
 }
 
-fn json(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout)
-        .unwrap_or_else(|why| panic!("{why}: {}", String::from_utf8_lossy(&out.stderr)))
-}
-
 /// A second run on a held host exits 5 once its wait is out, and runs once the first has ended.
 #[test]
 fn a_second_run_on_a_held_host_exits_5() {
     let scratch = Scratch::new("held-host");
     let lock = scratch.join("bench-harness.lock");
     let mark = format!("held-{}", std::process::id());
-    let first: Child = host_check(&lock, &mark, &["--warm", "3s"]).spawn().unwrap();
+    let any_load = ["--load-ceiling", "1000", "--warm"];
+    let check = |mark: &str, more: &[&str]| host_check(&lock, mark, &[&any_load, more].concat());
+    let first: Child = check(&mark, &["3s"]).spawn().unwrap();
     // The warm-up starts under the lock, so its processes mean the first run holds it.
     assert!(
-        within(|| marked(&mark).len() > 1),
+        until(10, || marked(&mark).len() > 1),
         "the first run never warmed"
     );
-    let second = host_check(&lock, "second", &["--warm", "0", "--lock-wait", "1s"])
+    let second = check("second", &["0", "--lock-wait", "1s"])
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(5));
-    let failure = json(&second);
+    let failure = json_of(&second);
     assert_eq!(
         (&failure["error_type"], &failure["retryable"]),
         (&Value::from("conflict"), &Value::from(true))
@@ -250,13 +248,11 @@ fn a_second_run_on_a_held_host_exits_5() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let record = json(&first);
+    let record = json_of(&first);
     assert_eq!(record["host_check"]["cpus"], serde_json::json!([a_cpu()]));
     assert_eq!(record["host_check"]["warm_seconds"], 3);
     assert_eq!(record["lock"]["path"], lock.display().to_string());
-    let third = host_check(&lock, "third", &["--warm", "0", "--lock-wait", "0"])
-        .output()
-        .unwrap();
+    let third = check("third", &["0", "--lock-wait", "0"]).output().unwrap();
     assert!(
         third.status.success(),
         "{}",
@@ -264,37 +260,47 @@ fn a_second_run_on_a_held_host_exits_5() {
     );
 }
 
-/// SIGTERM during the warm-up kills the warm-up's whole process group, frees the lock and exits
-/// 128 + 15.
+/// Each wait of a check says what it waits for, and SIGTERM ends it there with 128 + 15, the lock
+/// free and the warm-up's whole process group gone.
 #[test]
-fn an_interrupted_check_kills_its_warm_up_and_frees_the_lock() {
+fn a_check_tells_of_each_wait_and_a_signal_ends_it() {
     let scratch = Scratch::new("interrupted");
     let lock = scratch.join("bench-harness.lock");
     let mark = format!("interrupted-{}", std::process::id());
-    let child = host_check(&lock, &mark, &["--warm", "30s"])
-        .spawn()
-        .unwrap();
-    assert!(
-        within(|| marked(&mark).len() > 1),
-        "the warm-up never started"
-    );
-    let pid = i32::try_from(child.id())
-        .ok()
-        .and_then(Pid::from_raw)
-        .unwrap();
-    kill_process(pid, Signal::TERM).unwrap();
-    let ended = child.wait_with_output().unwrap();
-    assert_eq!(
-        ended.status.code(),
-        Some(143),
-        "{}",
-        String::from_utf8_lossy(&ended.stderr)
-    );
-    assert_eq!(json(&ended)["error_type"], "interrupted");
-    assert!(
-        within(|| marked(&mark).is_empty()),
-        "left running: {:?}",
-        marked(&mark)
-    );
-    HostLock::acquire(&lock, Duration::ZERO).unwrap();
+    // No load is under a ceiling of 0, so the second case waits for as long as it's let.
+    let cases: [(bool, &[&str], &str, usize); 3] = [
+        (true, &["--lock-wait", "1m"], "waiting up to 60s", 1),
+        (
+            false,
+            &["--load-ceiling", "0"],
+            "waiting up to 15 minutes for the 1-minute load",
+            1,
+        ),
+        (
+            false,
+            &["--load-ceiling", "1000", "--warm", "30s"],
+            "warming CPUs",
+            2,
+        ),
+    ];
+    for (held, args, says, processes) in cases {
+        let holder = held.then(|| take(&lock, Duration::ZERO).unwrap());
+        let mut child = host_check(&lock, &mark, args).spawn().unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        assert!(line.contains(says), "{args:?}: {line}");
+        assert!(
+            until(10, || marked(&mark).len() >= processes),
+            "{args:?}: the warm-up never started"
+        );
+        interrupt(child);
+        assert!(
+            until(10, || marked(&mark).is_empty()),
+            "{args:?} left running: {:?}",
+            marked(&mark)
+        );
+        drop(holder);
+        take(&lock, Duration::ZERO).unwrap();
+    }
 }

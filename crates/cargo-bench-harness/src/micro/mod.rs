@@ -96,7 +96,7 @@ pub const fn plan(cpus: CpuChoice, elapsed: bool) -> Plan {
     }
 }
 
-/// Opens the session a micro run measures in.
+/// Opens the session a micro run measures in, telling `say` of each wait.
 ///
 /// # Errors
 ///
@@ -106,12 +106,14 @@ pub fn session(
     elapsed: bool,
     lock_wait: Duration,
     interrupt: &Interrupt,
+    say: &dyn Fn(&str),
 ) -> Result<Session, AbError> {
     Ok(Session::open(
         &lock_path(),
         lock_wait,
         &plan(cpus, elapsed),
         interrupt,
+        say,
     )?)
 }
 

@@ -39,6 +39,8 @@ pub enum LockError {
     },
     /// The lock file can't be opened or locked, or sits where anyone could replace it.
     Failed(String),
+    /// A stopping signal arrived during the wait, its number.
+    Interrupted(i32),
 }
 
 impl std::fmt::Display for LockError {
@@ -51,6 +53,7 @@ impl std::fmt::Display for LockError {
                 waited.as_secs()
             ),
             Self::Failed(why) => f.write_str(why),
+            Self::Interrupted(signal) => write!(f, "stopped by signal {signal}"),
         }
     }
 }
@@ -130,13 +133,19 @@ pub struct HostLock {
 }
 
 impl HostLock {
-    /// Takes the lock at `path`, trying again every 200 ms for up to `wait`.
+    /// Takes the lock at `path`, trying again every 200 ms for up to `wait`. `sleep` waits between
+    /// tries and stops the wait with a signal.
     ///
     /// # Errors
     ///
-    /// [`LockError::Held`] when another process still holds it at the deadline, else
-    /// [`LockError::Failed`] when the file can't be opened or locked or its directory is unsafe.
-    pub fn acquire(path: &Path, wait: Duration) -> Result<Self, LockError> {
+    /// [`LockError::Held`] when another process still holds it at the deadline,
+    /// [`LockError::Interrupted`] when `sleep` stops, else [`LockError::Failed`] when the file can't
+    /// be opened or locked or its directory is unsafe.
+    pub fn acquire(
+        path: &Path,
+        wait: Duration,
+        mut sleep: impl FnMut(Duration) -> Result<(), i32>,
+    ) -> Result<Self, LockError> {
         check_dir(path)?;
         let file = open(path)?;
         let start = Instant::now();
@@ -157,7 +166,7 @@ impl HostLock {
                             waited,
                         });
                     }
-                    std::thread::sleep(POLL.min(wait.saturating_sub(waited)));
+                    sleep(POLL.min(wait.saturating_sub(waited))).map_err(LockError::Interrupted)?;
                 }
                 Err(TryLockError::Error(why)) => {
                     return Err(LockError::Failed(format!("{}: {why}", path.display())));

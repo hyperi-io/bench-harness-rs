@@ -71,8 +71,12 @@ impl Counted {
 /// # Errors
 ///
 /// The lock is held, the host check fails, a count fails, or a signal arrives.
-pub fn run(ask: &Ask<'_>, interrupt: &Interrupt) -> Result<(Vec<Counted>, Value), AbError> {
-    let session = session(ask.cpus.clone(), false, ask.lock_wait, interrupt)?;
+pub fn run(
+    ask: &Ask<'_>,
+    progress: &dyn Fn(&str),
+    interrupt: &Interrupt,
+) -> Result<(Vec<Counted>, Value), AbError> {
+    let session = session(ask.cpus.clone(), false, ask.lock_wait, interrupt, progress)?;
     let counter = Counter {
         tcache: ask.tcache,
         interrupt,

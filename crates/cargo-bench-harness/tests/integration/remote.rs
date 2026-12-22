@@ -14,15 +14,17 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
-use cargo_bench_harness::lock::{HostLock, LOCK_ENV};
+use cargo_bench_harness::lock::LOCK_ENV;
 use cargo_bench_harness::remote::ssh::SSH_ENV;
-use rustix::process::{Pid, Signal, kill_process};
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::common::{MARK, Scratch, a_cpu, command_block, commit, init_repo, marked, script};
+use crate::common::{
+    MARK, Scratch, a_cpu, command_block, commit, init_repo, interrupt, json_of, marked, script,
+    take, until,
+};
 
 /// An sshd of the test's own, which only this user can log in to with the test's key.
 struct Sshd {
@@ -113,18 +115,6 @@ fn sshd(dir: &Path, env: &[(&str, String)]) -> Sshd {
     }
 }
 
-/// Polls `done` every 50 ms for up to `seconds`.
-fn until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(seconds);
-    while Instant::now() < end {
-        if done() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
-}
-
 /// A hosts file with `build` as a build host, and `quiet`, `one` and `two` as bench hosts, each
 /// staging under a workdir of its own in `dir`.
 fn hosts(dir: &Path) -> PathBuf {
@@ -162,16 +152,6 @@ fn remote(cwd: &Path, ssh: &Sshd, hosts: &Path, host: &str, args: &[&str]) -> Co
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
-}
-
-fn json_of(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|why| {
-        panic!(
-            "{why}: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
 }
 
 /// Each job a host staged that's still there.
@@ -434,6 +414,8 @@ fn a_direct_client_a_remote_one_and_two_aliases_meet_on_one_lock() {
     let scratch = Scratch::new("remote-lock");
     let lock = scratch.join("bench-harness.lock");
     let mark = format!("remote-lock-{}", std::process::id());
+    // Before the sshd starts, so its remote runs may use the CPU too.
+    let cpu = a_cpu().to_string();
     let ssh = sshd(
         &scratch.join("sshd"),
         &[
@@ -443,7 +425,6 @@ fn a_direct_client_a_remote_one_and_two_aliases_meet_on_one_lock() {
         ],
     );
     let hosts = hosts(&scratch.join("."));
-    let cpu = a_cpu().to_string();
     let check = |warm: &str, wait: &str| {
         [
             "host",
@@ -459,7 +440,7 @@ fn a_direct_client_a_remote_one_and_two_aliases_meet_on_one_lock() {
         ]
         .map(str::to_owned)
     };
-    let held = || HostLock::acquire(&lock, Duration::ZERO).is_err();
+    let held = || take(&lock, Duration::ZERO).is_err();
     let direct = |warm: &str, wait: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-bench-harness"));
         command
@@ -476,21 +457,6 @@ fn a_direct_client_a_remote_one_and_two_aliases_meet_on_one_lock() {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         remote(&scratch.join("."), &ssh, &hosts, host, &args)
     };
-    let stopped = |holder: Child| {
-        let pid = i32::try_from(holder.id())
-            .ok()
-            .and_then(Pid::from_raw)
-            .unwrap();
-        kill_process(pid, Signal::TERM).unwrap();
-        let ended = holder.wait_with_output().unwrap();
-        assert_eq!(
-            ended.status.code(),
-            Some(143),
-            "{}",
-            String::from_utf8_lossy(&ended.stderr)
-        );
-        assert_eq!(json_of(&ended)["error_type"], "interrupted");
-    };
     let holder = direct("30s", "0").spawn().unwrap();
     assert!(until(10, held), "the direct client never took the lock");
     let turned = on("one", "0", "0").output().unwrap();
@@ -501,7 +467,7 @@ fn a_direct_client_a_remote_one_and_two_aliases_meet_on_one_lock() {
         String::from_utf8_lossy(&turned.stderr)
     );
     assert_eq!(json_of(&turned)["error_type"], "conflict");
-    stopped(holder);
+    interrupt(holder);
     let holder = on("one", "30s", "1m").spawn().unwrap();
     assert!(until(30, held), "the remote client never took the lock");
     for turned in [
@@ -515,7 +481,7 @@ fn a_direct_client_a_remote_one_and_two_aliases_meet_on_one_lock() {
             String::from_utf8_lossy(&turned.stderr)
         );
     }
-    stopped(holder);
+    interrupt(holder);
     assert!(
         until(10, || marked(&mark).is_empty()),
         "left running: {:?}",

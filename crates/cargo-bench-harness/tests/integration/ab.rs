@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-use crate::common::{Scratch, commit, init_repo, script};
+use crate::common::{Scratch, a_cpu, commit, init_repo, json_of, script};
 
 /// One stand-in arm: its id, key, workload, record values and extra inventory and observed fields.
 struct Arm {
@@ -137,16 +137,6 @@ fn ab(cwd: &Path, lock: &Path, args: &[&str]) -> Output {
         .expect("run the binary")
 }
 
-fn done(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|why| {
-        panic!(
-            "{why}: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
-}
-
 fn verdicts(done: &Value) -> Vec<(String, String, String)> {
     done["rows"]
         .as_array()
@@ -201,17 +191,11 @@ fn a_prebuilt_pair_reads_abba_and_writes_its_run() {
         "1",
         "--no-host-check",
     ];
-    let proved = ab(
-        &scratch.join("."),
-        &lock,
-        &[&common[..], &["--proof", proof.to_str().unwrap()]].concat(),
-    );
-    assert!(
-        proved.status.success(),
-        "{}",
-        String::from_utf8_lossy(&proved.stderr)
-    );
-    let report = done(&proved);
+    let cpu = a_cpu().to_string();
+    let pinned = ["--proof", proof.to_str().unwrap(), "--cpus", &cpu];
+    let proved = ab(&scratch.join("."), &lock, &[&common[..], &pinned].concat());
+    let report = json_of(&proved);
+    assert!(proved.status.success(), "{report}");
     assert_eq!(
         verdicts(&report),
         [
@@ -224,9 +208,10 @@ fn a_prebuilt_pair_reads_abba_and_writes_its_run() {
     let run = &report["run"];
     assert_eq!(run["mode"], "exploratory");
     assert_eq!(run["proof"], "confirmed");
+    let skipped = "--no-host-check, allowed in exploratory mode only";
     assert_eq!(
-        run["host_check"]["skipped"],
-        "--no-host-check, allowed in exploratory mode only"
+        run["host_check"],
+        json!({"skipped": skipped, "cpus": [a_cpu()]})
     );
     let dir = PathBuf::from(report["run_dir"].as_str().unwrap());
     for file in [
@@ -267,12 +252,17 @@ fn a_prebuilt_pair_reads_abba_and_writes_its_run() {
         "{}",
         String::from_utf8_lossy(&unproved.stderr)
     );
-    for (id, _, verdict) in verdicts(&done(&unproved)) {
+    let report = json_of(&unproved);
+    for (id, _, verdict) in verdicts(&report) {
         assert!(
             verdict.starts_with("inconclusive (unconfirmed: no setup proof reading"),
             "{id}: {verdict}"
         );
     }
+    assert_eq!(
+        report["run"]["host_check"],
+        json!({"skipped": skipped, "cpus": []})
+    );
 }
 
 /// A filter shows its arms and reads, in the same slot, each one's sink-only arm and workload
@@ -330,7 +320,7 @@ fn a_filter_reads_the_sink_and_control_its_arms_need() {
         "{}",
         String::from_utf8_lossy(&ran.stderr)
     );
-    let report = done(&ran);
+    let report = json_of(&ran);
     assert_eq!(
         verdicts(&report),
         [
@@ -395,7 +385,7 @@ fn a_filter_reads_the_sink_and_control_its_arms_need() {
     );
     assert_eq!(none.status.code(), Some(1));
     assert!(
-        done(&none)["message"]
+        json_of(&none)["message"]
             .as_str()
             .unwrap()
             .contains("matches no arm both sides list")
@@ -449,7 +439,7 @@ fn a_cold_arm_reaching_the_cap_is_below_the_floor_and_the_run_succeeds() {
     );
     let stderr = String::from_utf8_lossy(&ran.stderr);
     assert!(stderr.contains("W1/cold is below the floor"), "{stderr}");
-    let report = done(&ran);
+    let report = json_of(&ran);
     let rows: Vec<(String, String, String)> = verdicts(&report);
     assert_eq!(
         rows[0],
@@ -521,7 +511,7 @@ fn ab_measures_the_harness_proof_bench_from_a_bundle() {
         String::from_utf8_lossy(&ran.stdout),
         String::from_utf8_lossy(&ran.stderr)
     );
-    let report = done(&ran);
+    let report = json_of(&ran);
     assert_eq!(report["run"]["proof"], "confirmed", "{}", report["run"]);
     let rows = verdicts(&report);
     let verdict = |id_end: &str, kind: &str| {

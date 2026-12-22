@@ -602,11 +602,11 @@ fn report(ask: &Ask, exes: &[PathBuf], arms: &[ArmReads], host: &Value) -> Repor
     }
     if !compared.is_empty() {
         let heading = match &ask.builds {
-            Builds::Control => "the same tree built a second time".to_owned(),
-            Builds::Base(rev) => format!("working tree, built where {rev} was"),
-            _ => exes[1].display().to_string(),
+            Builds::Control => "the same tree built again, against A, the first build".to_owned(),
+            Builds::Base(rev) => format!("the working tree, against A, {rev}"),
+            _ => format!("{}, against A, {}", exes[1].display(), exes[0].display()),
         };
-        let _ = writeln!(text, "\nB, the {heading}, against A, the first:");
+        let _ = writeln!(text, "\nB, {heading}:");
         text.push_str("| Arm | A | B | Change | Noise floor | Verdict |\n");
         text.push_str("| --- | --- | --- | --- | --- | --- |\n");
         for row in compared {
@@ -648,6 +648,7 @@ pub fn run(
         ask.measure == Measure::Elapsed,
         ask.lock_wait,
         interrupt,
+        progress,
     )?;
     let counter = Counter {
         tcache: ask.tcache,

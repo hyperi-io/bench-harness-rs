@@ -1030,12 +1030,12 @@ mod tests {
     fn each_value_is_found_with_its_argument_as_clap_reads_it() {
         let cases: [(&str, &str, &[(usize, &str, &str)]); 7] = [
             (
-                "ab --exe a --against=b -p pkg --blocks 2",
+                "ab --exe a --against=b --bench t --blocks 2",
                 "ab",
                 &[
                     (2, "", "exe"),
                     (3, "--against=", "against"),
-                    (5, "", "package"),
+                    (5, "", "bench"),
                     (7, "", "blocks"),
                 ],
             ),
@@ -1066,9 +1066,13 @@ mod tests {
                 &[(2, "", "exe"), (4, "", "output")],
             ),
             (
-                "-q callgrind -pgrippo --exe=a",
-                "callgrind",
-                &[(2, "-p", "package"), (3, "--exe=", "exe")],
+                "-q micro ab -pgrippo x --exe=a",
+                "micro ab",
+                &[
+                    (3, "-p", "package"),
+                    (4, "", "example"),
+                    (5, "--exe=", "exe"),
+                ],
             ),
             ("host check -- x", "host check", &[]),
         ];

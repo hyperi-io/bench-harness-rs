@@ -1,6 +1,6 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/tests/integration/common.rs
-// Purpose:   Scratch dirs, git repos and stand-in programs for the bundle tests
+// Purpose:   Scratch dirs, git repos, stand-in programs and helpers for running the binary
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -11,10 +11,15 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
+use bench_harness::topology;
 use cargo_bench_harness::bundle::Tools;
+use cargo_bench_harness::host;
+use cargo_bench_harness::lock::{HostLock, LockError};
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::Value;
 
 /// Every commit's time, older than any build, so a kept archive time would look stale.
 pub const OLD: &str = "2001-01-01T00:00:00Z";
@@ -44,13 +49,23 @@ impl Drop for Scratch {
     }
 }
 
-/// The first CPU this process may run on, for a pinned run, since a lease or a container can
-/// leave CPU 0 out.
+/// The first CPU this process may run on that a run may be pinned to, since a lease or a container
+/// can leave CPU 0 out. Where it leaves a hybrid host's performance cores out, this thread moves to
+/// the first of them.
 pub fn a_cpu() -> usize {
     let allowed = rustix::thread::sched_getaffinity(None).expect("the affinity mask");
-    (0..rustix::thread::CpuSet::MAX_CPU)
-        .find(|cpu| allowed.is_set(*cpu))
-        .expect("a CPU this process may run on")
+    let performance = fs::read_to_string("/sys/devices/cpu_core/cpus")
+        .ok()
+        .map(|cpus| topology::cpu_list(&cpus).expect("the performance cores"));
+    let counted = |cpu: &usize| performance.as_ref().is_none_or(|cpus| cpus.contains(cpu));
+    let found = (0..rustix::thread::CpuSet::MAX_CPU)
+        .filter(|cpu| allowed.is_set(*cpu))
+        .find(counted);
+    found.unwrap_or_else(|| {
+        let cpu = performance.expect("a CPU this process may run on")[0];
+        host::pin(&[cpu]).expect("a performance core this thread may run on");
+        cpu
+    })
 }
 
 /// Runs git in `repo` with a test identity, old times and no hooks or signing, and returns stdout.
@@ -264,9 +279,9 @@ pub fn marked(mark: &str) -> Vec<u32> {
         .collect()
 }
 
-/// Polls `done` every 50 ms for up to 10 s.
-pub fn within(done: impl Fn() -> bool) -> bool {
-    let end = Instant::now() + Duration::from_secs(10);
+/// Polls `done` every 50 ms for up to `seconds`.
+pub fn until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < end {
         if done() {
             return true;
@@ -274,6 +289,42 @@ pub fn within(done: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Takes the host lock at `path`, trying for `wait`.
+pub fn take(path: &Path, wait: Duration) -> Result<HostLock, LockError> {
+    HostLock::acquire(path, wait, |nap| {
+        std::thread::sleep(nap);
+        Ok(())
+    })
+}
+
+/// The JSON a command wrote to stdout.
+pub fn json_of(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|why| {
+        panic!(
+            "{why}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+/// Sends `child` SIGTERM, which it reports as `interrupted` with exit code 128 + 15.
+pub fn interrupt(child: Child) {
+    let pid = i32::try_from(child.id())
+        .ok()
+        .and_then(Pid::from_raw)
+        .expect("the child's process id");
+    kill_process(pid, Signal::TERM).expect("signal the child");
+    let ended = child.wait_with_output().expect("wait for the child");
+    assert_eq!(
+        ended.status.code(),
+        Some(143),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    assert_eq!(json_of(&ended)["error_type"], "interrupted");
 }
 
 /// Every `.bench-src*` directory left in `repo`.

@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use cargo_bench_harness::lock::{HostLock, LOCK_ENV};
+use cargo_bench_harness::lock::LOCK_ENV;
 use cargo_bench_harness::micro::ab::{iterations, timing_spread};
 use cargo_bench_harness::micro::perf_stat::{Measure, parse_callgrind, parse_perf};
 use cargo_bench_harness::micro::pgo::{BASELINE, BOLT_FLAGS, RELOCS};
 use serde_json::{Value, json};
 
-use crate::common::{Scratch, a_cpu, commit, fake_cargo, init_repo, script, write};
+use crate::common::{Scratch, a_cpu, commit, fake_cargo, init_repo, json_of, script, take, write};
 
 /// `bench_optimised.py`'s answers on its own inputs, made by running its `counts`, `callgrind`,
 /// `iterations` and `spread` with their runs replaced (grippo `scripts/bench_optimised.py` at
@@ -213,16 +213,6 @@ fn micro(cwd: &Path, bin: &Path, log: &Path, args: &[&str], env: &[(&str, &str)]
         .unwrap()
 }
 
-fn json_of(out: &Output) -> Value {
-    serde_json::from_slice(&out.stdout).unwrap_or_else(|why| {
-        panic!(
-            "{why}: {}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    })
-}
-
 fn logged(log: &Path) -> Vec<String> {
     fs::read_to_string(log)
         .unwrap_or_default()
@@ -289,7 +279,7 @@ fn micro_count_counts_each_n_in_one_session() {
         json_of(&callgrind)["counts"],
         json!([{"n": 10, "counts": {"Ir": 2507}}])
     );
-    let holder = HostLock::acquire(&log.with_extension("lock"), Duration::ZERO).unwrap();
+    let holder = take(&log.with_extension("lock"), Duration::ZERO).unwrap();
     let held = micro(
         &scratch.join("."),
         &bin,

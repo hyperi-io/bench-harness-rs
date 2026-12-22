@@ -1021,6 +1021,7 @@ pub fn run(
         asked.lock_wait,
         &Plan::pin_only(asked.cpus.clone()),
         interrupt,
+        progress,
     )?;
     let home = asked.out.join("home");
     let logs = asked.out.join("invocations");
