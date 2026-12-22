@@ -1,17 +1,15 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/lock.rs
-// Purpose:   The host-wide lock a command measures under, and the checkout's it builds under
+// Purpose:   The host-wide lock a command warms and measures under
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The two locks a command holds: the host's while it warms or measures, and its checkout's from its
-//! first build until it ends.
+//! The host's lock, which a command holds while it warms or measures.
 //!
-//! Every run on a host takes an exclusive lock on one fixed file. The checkout's lock file sits in
-//! its git directory, because two commands building there would swap sources and benches under each
-//! other. The kernel drops a lock when the process ends, however it ends.
+//! Every run on a host takes an exclusive lock on one fixed file, and the kernel drops it when the
+//! process ends, however it ends.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -28,8 +26,6 @@ use crate::group::Interrupt;
 pub const LOCK_PATH: &str = "/run/lock/bench-harness.lock";
 /// Another lock file, for a host with no `/run/lock` and for tests.
 pub const LOCK_ENV: &str = "BENCH_HARNESS_LOCK";
-/// The checkout's lock file, in its git directory.
-pub const CHECKOUT_LOCK: &str = "bench-harness.lock";
 /// How often a waiting run tries the lock again.
 const POLL: Duration = Duration::from_millis(200);
 

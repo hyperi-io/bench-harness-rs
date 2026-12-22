@@ -34,6 +34,8 @@ cargo_metadata = { version = ">=0.23.1, <0.24" }
 thiserror = { version = ">=2.0.21, <3" }
 # Reads git archives only, so extended attributes stay off.
 tar = { version = ">=0.4.47, <0.5", default-features = false }
+# A directory is made only where none has its name, so the names' randomness stays the cheap one.
+tempfile = { version = ">=3.27.0, <4", default-features = false }
 md-5 = { version = ">=0.11.0, <0.12", default-features = false }
 # Reads Cargo.lock only, so writing stays off.
 toml = { version = ">=1.2.3, <2", default-features = false, features = ["std", "parse", "serde"] }

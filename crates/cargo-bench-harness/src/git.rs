@@ -8,7 +8,6 @@
 
 //! The git calls a build makes, through the system `git`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -76,13 +75,6 @@ impl<'a> Git<'a> {
             .map(PathBuf::from)
     }
 
-    /// Where git keeps `name` for this checkout, inside its git directory, `None` outside one.
-    #[must_use]
-    pub fn own_path(&self, name: &str) -> Option<PathBuf> {
-        self.text(&["rev-parse", "--git-path", name])
-            .map(|path| self.repo.join(path))
-    }
-
     fn id(&self, object: &str) -> Option<String> {
         self.text(&["rev-parse", "--verify", "--quiet", object])
     }
@@ -91,13 +83,6 @@ impl<'a> Git<'a> {
     #[must_use]
     pub fn commit(&self, rev: &str) -> Option<String> {
         self.id(&format!("{rev}^{{commit}}"))
-    }
-
-    /// Whether git ignores `path`, relative to the repo.
-    #[must_use]
-    pub fn ignored(&self, path: &str) -> bool {
-        self.stdout(&["check-ignore", "--quiet", "--", path])
-            .is_some()
     }
 
     /// The text of `path` at `commit`, `None` when the commit has no such file.
@@ -135,32 +120,28 @@ impl<'a> Git<'a> {
         unpacked.map_err(|why| failed(&why.to_string()))
     }
 
-    /// The working tree, untracked files included and ignored ones left out, as a commit on
-    /// `HEAD`. It's built in a private index, so the repo's own index is never read or written.
-    ///
-    /// `excludes` are pathspecs left out of it.
+    /// The pathspec that leaves `dir` out of a snapshot, `None` outside the repo or where git ignores
+    /// it already: `git add` refuses a pathspec that names an ignored path, an exclude included.
+    fn without(&self, dir: &Path) -> Option<String> {
+        let inside = dir.strip_prefix(self.repo).ok()?;
+        let path = inside.to_str().filter(|path| !path.is_empty())?;
+        let ignored = self.stdout(&["check-ignore", "--quiet", "--", path]);
+        ignored
+            .is_none()
+            .then(|| format!(":(exclude,literal){path}"))
+    }
+
+    /// The working tree, untracked files included and ignored ones and `out` left out, as a commit
+    /// on `HEAD`. It's built in a new index at `index`, so the repo's own is never read or written.
     ///
     /// # Errors
     ///
     /// The repo has no `HEAD` commit, or a git call fails.
-    pub fn snapshot(&self, excludes: &[String]) -> Result<Snapshot, String> {
+    pub fn snapshot(&self, index: &Path, out: Option<&Path>) -> Result<Snapshot, String> {
         let parent = self
             .commit("HEAD")
             .ok_or_else(|| "the working tree has no HEAD commit".to_owned())?;
-        let index = self
-            .own_path(&format!("bench-harness-{}.index", std::process::id()))
-            .ok_or_else(|| "git can't name a private index".to_owned())?;
-        let snapshot = self.snapshot_into(&index, excludes, parent);
-        fs::remove_file(&index).ok();
-        snapshot
-    }
-
-    fn snapshot_into(
-        &self,
-        index: &Path,
-        excludes: &[String],
-        parent: String,
-    ) -> Result<Snapshot, String> {
+        let exclude = out.and_then(|out| self.without(out));
         let indexed = |args: &[&str]| -> Result<String, String> {
             let failed = |why: &str| format!("git {}: {why}", args.join(" "));
             let out = self
@@ -178,7 +159,7 @@ impl<'a> Git<'a> {
         };
         indexed(&["read-tree", "HEAD"])?;
         let mut add = vec!["add", "-A", "--", "."];
-        add.extend(excludes.iter().map(String::as_str));
+        add.extend(exclude.as_deref());
         indexed(&add)?;
         let tree = indexed(&["write-tree"])?;
         let dirty = self.id(&format!("{parent}^{{tree}}")).as_ref() != Some(&tree);

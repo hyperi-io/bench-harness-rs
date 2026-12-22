@@ -26,12 +26,13 @@ use serde_json::{Map, Value, json};
 
 use super::perf_stat::{Counter, Measure, SIDE_EVENTS};
 use super::{arms, chosen_arms, plan};
-use crate::bundle::{self, SRC_DIR, Tools, WORKTREE};
+use crate::bundle::{SRC, Tools};
 use crate::cargo::Cargo;
-use crate::error::{Error, at};
+use crate::error::{Error, at as io_at};
 use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{CpuChoice, Session};
+use crate::work::{self, TARGET};
 
 /// Iterations the first probe of a sizing runs, and the least N it gives.
 pub const MIN_N: u64 = 100;
@@ -43,8 +44,6 @@ pub const MAX_N: u64 = 100_000_000;
 pub const PROBE_SECONDS: f64 = 0.25;
 /// The least N a slope reads, so N is past M.
 pub const MIN_SLOPE_N: u64 = 10;
-/// Where the built examples and cargo's kept output sit while a run reads them, under the repo.
-const HELD_DIR: &str = ".bench-src-held";
 
 /// N for an arm: `fixed` when given and not 0, else enough to run for `seconds`, from `timed`
 /// runs of the arm.
@@ -178,87 +177,97 @@ pub struct Ask {
     pub repo: PathBuf,
 }
 
-/// The directories a build used, removed when the run ends, because an example reads paths
-/// compiled into it from the tree it was built in.
-#[derive(Debug, Default)]
-struct Held(Vec<PathBuf>);
+/// What a run reads, A first.
+struct Built {
+    /// Each build's commit, or the executable it was given.
+    of: Vec<String>,
+    exes: Vec<PathBuf>,
+    /// The one path two revisions were built at.
+    src: Option<PathBuf>,
+    /// The build whose tree is at `src`.
+    now: usize,
+}
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        for dir in &self.0 {
-            fs::remove_dir_all(dir).ok();
+impl Built {
+    const fn of_exes(of: Vec<String>, exes: Vec<PathBuf>) -> Self {
+        Self {
+            of,
+            exes,
+            src: None,
+            now: 0,
         }
+    }
+
+    /// Build `at`'s executable, its own tree back at the path it was built in, because an example
+    /// reads the paths compiled into it.
+    fn show(&mut self, at: usize) -> Result<PathBuf, Error> {
+        if let Some(src) = self.src.as_ref().filter(|_| at != self.now) {
+            fs::rename(src, aside(src, self.now)).map_err(io_at(src))?;
+            fs::rename(aside(src, at), src).map_err(io_at(src))?;
+            self.now = at;
+        }
+        Ok(self.exes[at].clone())
     }
 }
 
-/// Builds `ask.example` with `cargo`.
-fn build_with(cargo: Cargo<'_>, ask: &Ask) -> Result<PathBuf, Error> {
-    let (package, features) = (ask.package.as_deref(), ask.features.as_deref());
-    cargo.example_build(package, &ask.example, features)
+/// Where build `at`'s tree waits while the other's is at `src`.
+fn aside(src: &Path, at: usize) -> PathBuf {
+    src.with_extension(at.to_string())
 }
 
-/// Builds what `ask.builds` names, A first. A revision and the working tree, or the tree twice,
-/// build in turn in one path, which stays until the run ends.
-fn build(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<(Vec<PathBuf>, Held), Error> {
-    let rev = match &ask.builds {
+/// Builds `ask.example` with `cargo` and copies it to `exe`.
+fn build_with(cargo: Cargo<'_>, ask: &Ask, exe: PathBuf) -> Result<PathBuf, Error> {
+    let (package, features) = (ask.package.as_deref(), ask.features.as_deref());
+    let built = cargo.example_build(package, &ask.example, features)?;
+    fs::copy(&built, &exe).map_err(io_at(&built))?;
+    Ok(exe)
+}
+
+/// Builds what `ask.builds` names into the run's own directory `work`, A first. A revision and the
+/// working tree, or the tree twice, build in turn at one path.
+fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Result<Built, Error> {
+    let repo = &ask.repo;
+    let git = Git::new(&tools.git, repo);
+    let head = || git.snapshot(&work.join("index"), None);
+    let commits = match &ask.builds {
         Builds::Prebuilt { exe, against } => {
-            let exes = std::iter::once(exe).chain(against).cloned().collect();
-            return Ok((exes, Held::default()));
+            let exes: Vec<PathBuf> = std::iter::once(exe).chain(against).cloned().collect();
+            let of = exes.iter().map(|exe| exe.display().to_string()).collect();
+            return Ok(Built::of_exes(of, exes));
         }
         Builds::Tree => {
             progress(&format!("building {}", ask.example));
-            let exe = build_with(tools.cargo_in(&ask.repo), ask)?;
-            return Ok((vec![exe], Held::default()));
+            let exe = build_with(tools.cargo_in(repo, None), ask, work.join("A"))?;
+            return Ok(Built::of_exes(vec![repo.display().to_string()], vec![exe]));
         }
-        Builds::Base(rev) => rev.as_str(),
-        Builds::Control => WORKTREE,
-    };
-    let repo = &ask.repo;
-    let git = Git::new(&tools.git, repo);
-    let head = git
-        .snapshot(&bundle::snapshot_excludes(&git, repo, repo))?
-        .commit;
-    let base = if rev == WORKTREE {
-        head.clone()
-    } else {
-        git.commit(rev).ok_or_else(|| {
-            Error::NotFound(format!("{rev} is not a commit in {}", repo.display()))
-        })?
-    };
-    let (tree, held_dir) = (repo.join(SRC_DIR), repo.join(HELD_DIR));
-    let guard = Held(vec![tree.clone(), held_dir.clone()]);
-    fs::create_dir_all(&held_dir).map_err(at(&held_dir))?;
-    let cargo = tools.cargo_in(&tree);
-    let build_into = |label: &str| -> Result<PathBuf, Error> {
-        let exe = build_with(cargo, ask)?;
-        let copy = held_dir.join(format!("{}.{label}", ask.example));
-        fs::copy(&exe, &copy).map_err(at(&exe))?;
-        Ok(copy)
-    };
-    progress(&format!("building {} at {rev}", ask.example));
-    bundle::extract(&git, &base, &tree)?;
-    let a = build_into("base")?;
-    if ask.builds == Builds::Control {
-        let package = match &ask.package {
-            Some(package) => package.clone(),
-            None => cargo.example_package(&ask.example)?,
-        };
-        progress(&format!("cleaning {package} for the second build"));
-        cargo.run(&["clean", "--release", "-p", &package])?;
-    } else {
-        progress(&format!("building {} at the working tree", ask.example));
-        // cargo's output stays across the swap, so the second build compiles only what changed.
-        let (target, kept) = (tree.join("target"), held_dir.join("target"));
-        if target.is_dir() {
-            fs::rename(&target, &kept).map_err(at(&target))?;
+        Builds::Base(rev) => {
+            let base = git.commit(rev).ok_or_else(|| {
+                Error::NotFound(format!("{rev} is not a commit in {}", repo.display()))
+            })?;
+            [base, head()?.commit]
         }
-        bundle::extract(&git, &head, &tree)?;
-        if kept.is_dir() && !target.exists() {
-            fs::rename(&kept, &target).map_err(at(&kept))?;
+        Builds::Control => {
+            let commit = head()?.commit;
+            [commit.clone(), commit]
         }
+    };
+    let (src, target) = (work.join(SRC), work.join(TARGET));
+    let cargo = tools.cargo_in(&src, Some(&target));
+    let mut exes = Vec::new();
+    for (name, commit) in ["A", "B"].into_iter().zip(&commits) {
+        if src.exists() {
+            fs::rename(&src, aside(&src, 0)).map_err(io_at(&src))?;
+        }
+        progress(&format!("building {} at {commit} as {name}", ask.example));
+        git.extract(commit, &src)?;
+        exes.push(build_with(cargo, ask, work.join(name))?);
     }
-    let b = build_into("tree")?;
-    Ok((vec![a, b], guard))
+    Ok(Built {
+        of: commits.to_vec(),
+        exes,
+        src: Some(src),
+        now: 1,
+    })
 }
 
 /// One slope reading: `(C(n) - C(m)) / (n - m)`.
@@ -313,33 +322,35 @@ struct ArmReads {
 /// Reads one arm of every build.
 fn read_arm(
     ask: &Ask,
-    exes: &[PathBuf],
+    built: &mut Built,
     arm: &str,
     counter: &Counter<'_>,
 ) -> Result<ArmReads, Error> {
-    let first = exes[0].as_path();
-    let timed = |n| counter.elapsed(first, arm, n);
+    let first = built.show(0)?;
+    let timed = |n| counter.elapsed(&first, arm, n);
     let n = iterations(timed, ask.n, ask.measure, ask.seconds)?;
     if n < MIN_SLOPE_N {
         return Err(Error::Usage(format!(
             "{arm}: N is {n}, and a slope needs at least {MIN_SLOPE_N}"
         )));
     }
-    let mut reads = vec![Vec::new(); exes.len()];
-    if exes.len() == 1 {
-        for _ in 0..ask.repeats {
-            reads[0].push(slope(ask.measure, counter, (first, arm), n)?);
-        }
+    let mut reads = vec![Vec::new(); built.exes.len()];
+    let order: Vec<usize> = if reads.len() == 1 {
+        vec![0; ask.repeats]
     } else {
-        for side in abba_order(ask.repeats) {
-            let at = usize::from(side == Side::After);
-            reads[at].push(slope(ask.measure, counter, (&exes[at], arm), n)?);
-        }
+        abba_order(ask.repeats)
+            .map(|side| usize::from(side == Side::After))
+            .collect()
+    };
+    for at in order {
+        let exe = built.show(at)?;
+        reads[at].push(slope(ask.measure, counter, (&exe, arm), n)?);
     }
+    built.show(0)?;
     let reread = if ask.raw || ask.measure == Measure::Elapsed {
         None
     } else {
-        let slope = slope(ask.measure, counter, (first, arm), 2 * n)?;
+        let slope = slope(ask.measure, counter, (&first, arm), 2 * n)?;
         let centre = verdict::median(&reads[0]).unwrap_or_default();
         let agrees = noise(ask.measure, &reads[0]).is_some_and(|floor| {
             (slope - centre).abs() <= centre.abs() * judged_noise(floor, true) / 100.0
@@ -348,7 +359,7 @@ fn read_arm(
         Some(Reread { n, slope, agrees })
     };
     let side = if ask.side && ask.measure == Measure::Instructions {
-        Some(side_events(ask, first, arm, counter)?)
+        Some(side_events(ask, &first, arm, counter)?)
     } else {
         None
     };
@@ -440,7 +451,7 @@ fn compare(arm: &ArmReads, measure: Measure) -> (Value, String, bool) {
 }
 
 /// The tables and JSON of every arm's reads.
-fn report(ask: &Ask, exes: &[PathBuf], arms: &[ArmReads], host: &Value) -> Report {
+fn report(ask: &Ask, of: &[String], arms: &[ArmReads], host: &Value) -> Report {
     let measure = ask.measure;
     let mut text = String::new();
     let ns: Vec<String> = arms
@@ -481,7 +492,7 @@ fn report(ask: &Ask, exes: &[PathBuf], arms: &[ArmReads], host: &Value) -> Repor
             let build = json!({ "reads": reads, "estimate": estimate, "spread": spread });
             builds.insert((*label).to_owned(), build);
         }
-        let comparison = if exes.len() == 2 && !ask.raw {
+        let comparison = if of.len() == 2 && !ask.raw {
             let (json, row, holds) = compare(arm, measure);
             let _ = writeln!(compared, "{row}");
             held &= holds;
@@ -503,7 +514,7 @@ fn report(ask: &Ask, exes: &[PathBuf], arms: &[ArmReads], host: &Value) -> Repor
         let heading = match &ask.builds {
             Builds::Control => "the same tree built again, against A, the first build".to_owned(),
             Builds::Base(rev) => format!("the working tree, against A, {rev}"),
-            _ => format!("{}, against A, {}", exes[1].display(), exes[0].display()),
+            _ => format!("{}, against A, {}", of[1], of[0]),
         };
         let _ = write!(
             text,
@@ -516,7 +527,7 @@ fn report(ask: &Ask, exes: &[PathBuf], arms: &[ArmReads], host: &Value) -> Repor
         .then(|| "the control moved past its noise floor: the run is void".to_owned());
     let json = json!({
         "example": ask.example, "measure": measure.unit(), "repeats": ask.repeats,
-        "builds": exes, "arms": rows, "control": control.then_some(held),
+        "builds": of, "arms": rows, "control": control.then_some(held),
     });
     Report { text, json, void }
 }
@@ -556,9 +567,10 @@ fn side_table(text: &mut String, arms: &[ArmReads]) {
 /// A build or a read fails, an arm asked for isn't listed, the lock is held, or a signal arrives.
 pub fn run(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<(Report, Value), Error> {
     let interrupt: &Interrupt = &tools.interrupt;
-    let (exes, _held) = build(tools, ask, progress)?;
-    let first = exes[0].as_path();
-    let names = chosen_arms(first, &arms(first, interrupt)?, ask.arms.as_deref())?;
+    let work = work::fresh()?;
+    let mut built = build(tools, ask, work.path(), progress)?;
+    let first = built.show(0)?;
+    let names = chosen_arms(&first, &arms(&first, interrupt)?, ask.arms.as_deref())?;
     let elapsed = ask.measure == Measure::Elapsed;
     let plan = plan(ask.cpus.clone(), elapsed);
     let session = Session::open(ask.lock_wait, &plan, interrupt, progress)?;
@@ -569,15 +581,15 @@ pub fn run(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<(Report,
     if elapsed && let Some(arm) = names.first() {
         let end = Instant::now() + Duration::from_secs_f64(ask.warmup);
         while Instant::now() < end {
-            counter.elapsed(first, arm, ask.n.filter(|n| *n > 0).unwrap_or(MIN_N))?;
+            counter.elapsed(&first, arm, ask.n.filter(|n| *n > 0).unwrap_or(MIN_N))?;
         }
     }
     let mut read = Vec::with_capacity(names.len());
     for arm in &names {
         progress(&format!("reading {arm}"));
-        read.push(read_arm(ask, &exes, arm, &counter)?);
+        read.push(read_arm(ask, &mut built, arm, &counter)?);
     }
-    let report = report(ask, &exes, &read, &session.check.host);
+    let report = report(ask, &built.of, &read, &session.check.host);
     Ok((report, session.close()))
 }
 

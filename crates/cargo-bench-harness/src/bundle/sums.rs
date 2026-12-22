@@ -8,6 +8,7 @@
 
 //! MD5SUMS over a bundle side, and the tree copy.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -60,23 +61,29 @@ pub fn write_sums(dir: &Path) -> io::Result<()> {
     fs::write(dir.join(SUMS), text)
 }
 
-/// Each file `dir`'s MD5SUMS lists that is missing or changed, or the sums themselves when there
-/// are none.
+/// Each file of `dir` that isn't as its MD5SUMS has it, one the sums don't list included, or the sums
+/// themselves when there are none.
 #[must_use]
 pub fn check_sums(dir: &Path) -> Vec<String> {
-    let Ok(text) = fs::read(dir.join(SUMS)) else {
+    let (Ok(text), Ok(found)) = (fs::read(dir.join(SUMS)), files(dir)) else {
         return vec![SUMS.to_owned()];
     };
-    text.split(|&byte| byte == b'\n')
+    let mut unlisted: BTreeSet<PathBuf> = found.into_iter().collect();
+    unlisted.remove(Path::new(SUMS));
+    let mut wrong: Vec<String> = text
+        .split(|&byte| byte == b'\n')
         .filter(|line| !line.is_empty())
         .filter_map(|line| {
             let at = line.windows(2).position(|pair| pair == b"  ");
             let (sum, name) = at.map_or((line, &[][..]), |at| (&line[..at], &line[at + 2..]));
-            let same = md5_of(&dir.join(OsStr::from_bytes(name)))
-                .is_ok_and(|found| found.as_bytes() == sum);
-            (!same).then(|| String::from_utf8_lossy(name).into_owned())
+            let name = Path::new(OsStr::from_bytes(name));
+            unlisted.remove(name);
+            let same = md5_of(&dir.join(name)).is_ok_and(|found| found.as_bytes() == sum);
+            (!same).then(|| name.display().to_string())
         })
-        .collect()
+        .collect();
+    wrong.extend(unlisted.iter().map(|name| name.display().to_string()));
+    wrong
 }
 
 /// Copies the tree at `from` into `to`, following symlinks so the copy holds none.

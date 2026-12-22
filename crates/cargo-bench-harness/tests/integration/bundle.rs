@@ -22,7 +22,7 @@ use cargo_bench_harness::bundle::{
 use cargo_bench_harness::error::Error;
 
 use crate::common::{
-    MARKER_BUILD, Scratch, command_block, commit, git, gungraun_block, init_repo, leftovers, lock,
+    MARKER_BUILD, Scratch, command_block, commit, git, gungraun_block, init_repo, lock, names,
     script, side_commit, tools, write,
 };
 
@@ -58,11 +58,9 @@ fn both_sides_build_into_one_bundle_and_a_changed_file_fails_its_sums() {
     let before = side_commit(&repo, "one", Some(&config));
     let after = side_commit(&repo, "two", Some(&config));
     let out = scratch.join("bundle");
-    // Rebuilds an earlier build left, which this one doesn't make, go.
-    write(&out, &[("floor-2/stale", ""), ("recheck-after/stale", "")]);
     let tools = tools(None, &scratch.join("cargo-home"));
     build(&tools, &request(&repo, &before, &after, &out)).expect("a bundle");
-    assert!(!out.join("floor-2").exists() && !out.join("recheck-after").exists());
+    assert_eq!(names(&out), ["after", "before"]);
     for (side, marker, commit) in [("before", "one", &before), ("after", "two", &after)] {
         let root = out.join(side);
         assert_eq!(
@@ -79,15 +77,17 @@ fn both_sides_build_into_one_bundle_and_a_changed_file_fails_its_sums() {
         assert!(found.rustc.starts_with("rustc "), "{}", found.rustc);
         assert_eq!(check_sums(&root), Vec::<String>::new());
     }
-    assert_eq!(leftovers(&repo), Vec::<String>::new());
-    fs::write(out.join("after/cmd/rows/rows"), "tampered").unwrap();
-    assert_eq!(check_sums(&out.join("after")), ["cmd/rows/rows"]);
+    write(
+        &out,
+        &[("after/cmd/rows/rows", "tampered"), ("after/new", "")],
+    );
+    assert_eq!(check_sums(&out.join("after")), ["cmd/rows/rows", "new"]);
     assert_eq!(check_sums(&out.join("before")), Vec::<String>::new());
     fs::remove_file(out.join("before/MD5SUMS")).unwrap();
     assert_eq!(check_sums(&out.join("before")), ["MD5SUMS"]);
 }
 
-/// Each bad side fails the whole build with its reason and leaves no extract directory.
+/// Each bad side fails the whole build with its reason and puts nothing in `--out`.
 #[test]
 fn a_bad_side_fails() {
     let block = command_block(MARKER_BUILD);
@@ -131,7 +131,7 @@ fn a_bad_side_fails() {
         let got = build(&tools, &request(&repo, rev, rev, &scratch.join("bundle")));
         let message = got.expect_err(name).to_string();
         assert!(message.contains(why), "{name}: {message}");
-        assert_eq!(leftovers(&repo), Vec::<String>::new(), "{name}");
+        assert_eq!(names(&scratch.join(".")), ["repo"], "{name}");
     }
 }
 
@@ -188,7 +188,7 @@ fn the_plan_puts_the_overlay_on_the_older_side_and_its_rebuilds() {
     let mut asked = request(&repo, &before, &after, &out);
     asked.build_floor = true;
     asked.recheck = true;
-    let sides = bundle::plan(&tools, &asked).unwrap();
+    let sides = bundle::plan(&tools, &asked, &scratch.join(".")).unwrap();
     let got: Vec<(&str, &str, &str, Option<String>)> = sides
         .iter()
         .map(|side| {
@@ -201,16 +201,17 @@ fn the_plan_puts_the_overlay_on_the_older_side_and_its_rebuilds() {
     assert_eq!(
         got,
         [
-            ("before", old, ".bench-src", moved()),
-            ("after", new, ".bench-src", None),
-            ("floor-2", old, ".bench-src-floor-2", moved()),
-            ("floor-3", old, ".bench-src-floor-3", moved()),
-            ("recheck-before", old, ".bench-src-recheck", moved()),
-            ("recheck-after", new, ".bench-src-recheck", None),
+            ("before", old, "src", moved()),
+            ("after", new, "src", None),
+            ("floor-2", old, "src-floor-2", moved()),
+            ("floor-3", old, "src-floor-3", moved()),
+            ("recheck-before", old, "src-recheck", moved()),
+            ("recheck-after", new, "src-recheck", None),
         ]
     );
     let unparsed = commit(&repo, &[("Cargo.lock", "[[package\n")]);
-    let message = bundle::plan(&tools, &request(&repo, &unparsed, &after, &out))
+    let bad = request(&repo, &unparsed, &after, &out);
+    let message = bundle::plan(&tools, &bad, &scratch.join("."))
         .expect_err("a lock that doesn't parse")
         .to_string();
     assert!(
@@ -306,7 +307,6 @@ fn each_side_saves_the_lockfile_it_built_from() {
                 assert!(lock.is_some_and(|text| text.contains("name = \"demo\"")));
             }
         }
-        assert_eq!(leftovers(&repo), Vec::<String>::new(), "{name}");
     }
 }
 
@@ -327,7 +327,6 @@ fn a_lockfile_cargo_cannot_generate_fails_the_build() {
     let message = got.expect_err("no lockfile").to_string();
     let want = format!("{rev} commits no Cargo.lock: cargo generate-lockfile failed");
     assert!(message.starts_with(&want), "{message}");
-    assert_eq!(leftovers(&repo), Vec::<String>::new());
 }
 
 /// A gungraun source in a tree whose lockfile resolves no gungraun can't be run.
@@ -391,7 +390,8 @@ fn the_working_tree_builds_as_a_commit_on_head() {
     let head = side_commit(&repo, "one", Some(&command_block(MARKER_BUILD)));
     let tools = tools(None, &scratch.join("h"));
     let planned = |out: &Path| {
-        let sides = bundle::plan(&tools, &request(&repo, "HEAD", "worktree", out)).unwrap();
+        let asked = request(&repo, "HEAD", "worktree", out);
+        let sides = bundle::plan(&tools, &asked, &scratch.join(".")).unwrap();
         sides[1].snapshot.clone().expect("a snapshot")
     };
     let clean = planned(&scratch.join("b"));
@@ -436,7 +436,7 @@ fn the_working_tree_builds_as_a_commit_on_head() {
 }
 
 /// The bundle is consumable whole: moved away with its repo gone, every side opens against its own
-/// sums, and each side's source runs from that side's files with that side's fixtures.
+/// sums, and each side's source runs from that side's files with a copy of that side's fixtures.
 #[test]
 fn a_moved_bundle_opens_and_runs_every_side() {
     let scratch = Scratch::new("moved-bundle");
@@ -452,7 +452,8 @@ fn a_moved_bundle_opens_and_runs_every_side() {
     fs::remove_dir_all(&repo).unwrap();
     let moved = scratch.join("elsewhere");
     fs::rename(&out, &moved).unwrap();
-    let sides = open::open(&moved).unwrap();
+    let work = scratch.join("work");
+    let sides = open::open(&moved, &work).unwrap();
     let names: Vec<&str> = sides.iter().map(|side| side.side.as_str()).collect();
     let want: Vec<&str> = SIDES
         .into_iter()
@@ -471,7 +472,8 @@ fn a_moved_bundle_opens_and_runs_every_side() {
             .get_envs()
             .find(|(name, _)| *name == FIXTURES_ENV)
             .and_then(|(_, value)| value.map(Path::new).map(Path::to_path_buf));
-        assert_eq!(fixtures, Some(moved.join(name).join("fixtures")));
+        assert_eq!(fixtures.as_ref(), Some(&side.fixtures), "{name}");
+        assert!(side.fixtures.starts_with(&work), "{name}");
         let ran = command.output().unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.stdout), marker, "{name}");
         let fixture = fs::read_to_string(side.fixtures.join("input.txt")).unwrap();
@@ -479,8 +481,8 @@ fn a_moved_bundle_opens_and_runs_every_side() {
         assert_eq!(side.proof, None, "{name}");
     }
     fs::write(moved.join("floor-3/cmd/rows/rows"), "tampered").unwrap();
-    let message = open::open(&moved).unwrap_err().to_string();
+    let message = open::open(&moved, &work).unwrap_err().to_string();
     assert_eq!(message, "floor-3: fails its MD5SUMS: cmd/rows/rows");
     fs::remove_dir_all(moved.join("after")).unwrap();
-    assert!(matches!(open::open(&moved), Err(Error::NotFound(_))));
+    assert!(matches!(open::open(&moved, &work), Err(Error::NotFound(_))));
 }

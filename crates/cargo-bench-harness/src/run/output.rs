@@ -13,27 +13,31 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 use bench_harness::verdict::is_win;
 use serde_json::{Value, json};
 
 use super::compare::Row;
+use crate::bundle::out::RUNS;
 use crate::error::{Error, at};
 
-/// A run id: the UTC start to the second and six hex digits, as hyperi-ci names runs.
-#[must_use]
-pub fn run_id(started: jiff::Timestamp) -> String {
-    let mut random = [0_u8; 3];
-    if let Ok(mut source) = fs::File::open("/dev/urandom") {
-        source.read_exact(&mut random).ok();
-    }
-    let [a, b, c] = random;
-    format!(
-        "{}-{a:02x}{b:02x}{c:02x}",
-        started.strftime("%Y%m%dT%H%M%SZ")
-    )
+/// A new directory `out/runs/<run_id>`, which stays. The run id is the UTC start to the second and
+/// six characters no other run there has.
+///
+/// # Errors
+///
+/// It can't be made.
+pub fn run_dir(out: &Path, started: jiff::Timestamp) -> Result<PathBuf, Error> {
+    let runs = out.join(RUNS);
+    fs::create_dir_all(&runs).map_err(at(&runs))?;
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("{}-", started.strftime("%Y%m%dT%H%M%SZ")))
+        .permissions(fs::Permissions::from_mode(0o777))
+        .tempdir_in(&runs)
+        .map_err(at(&runs))?;
+    Ok(dir.keep())
 }
 
 /// One row's verdict line.
@@ -86,8 +90,8 @@ pub fn table(rows: &[Row]) -> String {
     text
 }
 
-/// Writes the run's directory: the record, the reads, the invocations, the verdict lines and the
-/// table.
+/// Writes into the run's directory: the record, the reads, the invocations, the verdict lines and
+/// the table.
 ///
 /// # Errors
 ///
@@ -108,7 +112,6 @@ pub fn write_run(
     };
     let mut log = record.clone();
     log["reads"] = Value::Array(reads);
-    fs::create_dir_all(dir).map_err(at(dir))?;
     for (name, text) in [
         ("run.json", format!("{record:#}\n")),
         ("reads.json", format!("{log:#}\n")),

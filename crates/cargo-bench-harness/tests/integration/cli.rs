@@ -7,23 +7,21 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! `ab build` through the built binary: its output, its exit codes, and the environment it builds
-//! benches in. And what every command that builds shares: one at a time in a checkout, a failure
-//! that leaves the next one free to run, and a signal that ends the build.
+//! benches in. And what every command that builds shares: it removes only what it made, a failure
+//! leaves the next one free to run, and a signal ends the build.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
 
 use cargo_bench_harness::bundle::open;
-use cargo_bench_harness::lock::CHECKOUT_LOCK;
+use cargo_bench_harness::bundle::sums::check_sums;
 use serde_json::Value;
 
 use crate::common::{
     self, MARK, MARKER_BUILD, Scratch, command_block, commit, fake_cargo, gungraun_block,
-    harness_commit, init_repo, interrupt, json_of, leftovers, lock, marked, path_with, side_commit,
-    succeeded, take, until, write,
+    harness_commit, init_repo, interrupt, json_of, lock, marked, names, path_with, side_commit,
+    succeeded, temporary, until, write,
 };
 
 /// The binary in `repo` with `args`, the host lock beside the repo.
@@ -41,40 +39,56 @@ fn ab_build(cwd: &Path, args: &[&str]) -> Command {
 
 const SAME: [&str; 2] = ["--after", "HEAD"];
 
-/// A second command that builds in a held checkout waits, saying so, and past its wait exits 5 with
-/// nothing built, so none swaps the first one's sources or benches.
+/// Every command that builds removes what it made and nothing else: directories named as an earlier
+/// version named its own stay, whether it builds, names a revision that isn't there or fails.
 #[test]
-fn one_command_at_a_time_builds_in_a_checkout() {
-    let scratch = Scratch::new("cli-held-checkout");
+fn a_run_removes_only_what_it_made() {
+    let scratch = Scratch::new("cli-own-files");
+    let cargo = fake_cargo(&scratch.join("cargo"));
+    let example = "#!/bin/sh\nexit 1\n";
+    fs::write(scratch.join("cargo/example.sh"), example).unwrap();
     let repo = init_repo(&scratch.join("repo"));
     side_commit(&repo, "one", Some(&command_block(MARKER_BUILD)));
-    let holder = take(&repo.join(".git").join(CHECKOUT_LOCK), Duration::ZERO).unwrap();
-    let cases: [&[&str]; 3] = [
-        &["ab", "--base", "HEAD"],
-        &["micro", "ab", "example", "--base", "HEAD"],
-        &["micro", "ab", "example", "--control"],
+    let mine = [
+        ".bench-src",
+        ".bench-src-held",
+        ".bench-src-floor-2",
+        ".bench-src-floor-3",
+        ".bench-src-recheck",
     ];
-    for args in cases {
-        let refused = binary(&repo, &[args, &["--lock-wait", "0"]].concat())
+    for name in mine {
+        write(&repo.join(name), &[("mine", name)]);
+    }
+    let build = ["ab", "build", "--before", "HEAD", "--out", "../bundle"];
+    let floors = ["--build-floor", "--recheck"];
+    let missing = ["ab", "build", "--before", "gone", "--out", "../none"];
+    let cases: [(&[&str], i32); 5] = [
+        (&[&build[..], &floors].concat(), 0),
+        (&[&missing[..], &floors].concat(), 3),
+        (&["ab", "--base", "gone"], 3),
+        (&["micro", "ab", "example", "--base", "gone"], 3),
+        // The stand-in example fails once it's built.
+        (&["micro", "ab", "example", "--base", "HEAD"], 1),
+    ];
+    for (args, code) in cases {
+        let ended = binary(&repo, args)
+            .env("PATH", path_with(&[cargo.parent().unwrap()]))
             .output()
             .unwrap();
-        assert_eq!(refused.status.code(), Some(5), "{args:?}");
-        assert_eq!(json_of(&refused)["error_type"], "conflict", "{args:?}");
-        assert!(!repo.join("target").exists(), "{args:?} built");
+        assert_eq!(ended.status.code(), Some(code), "{args:?}: {ended:?}");
+        for name in mine {
+            let kept = fs::read_to_string(repo.join(name).join("mine"));
+            assert_eq!(kept.ok().as_deref(), Some(name), "{args:?}");
+        }
+        let tmp = temporary(&repo.with_extension("lock"));
+        assert_eq!(names(&tmp), Vec::<String>::new(), "{args:?}");
     }
-    let mut waiting = ab_build(&repo, &SAME).spawn().unwrap();
-    let mut said = String::new();
-    BufReader::new(waiting.stderr.as_mut().unwrap())
-        .read_line(&mut said)
-        .unwrap();
-    assert!(said.contains("another run holds"), "{said}");
-    assert!(!scratch.join("bundle").exists());
-    drop(holder);
-    succeeded(&waiting.wait_with_output().unwrap());
+    let beside = ["bundle", "cargo", "repo", "repo.tmp"];
+    assert_eq!(names(&scratch.join(".")), beside);
 }
 
 /// A build that fails on either side leaves its `--out` and the default directory free for the next
-/// one, with no `--force`.
+/// one, with no `--force`, and leaves a bundle built before as it was.
 #[test]
 fn a_failed_build_never_stops_the_next_one() {
     let scratch = Scratch::new("cli-failed-build");
@@ -107,13 +121,20 @@ fn a_failed_build_never_stops_the_next_one() {
     for out in ["../base", "../head"] {
         succeeded(&bundle(out));
     }
+    write(&repo, &[("broken", "")]);
+    failed(&bundle("../base"));
+    for side in ["before", "after"] {
+        let side = scratch.join("base").join(side);
+        assert_eq!(check_sums(&side), Vec::<String>::new(), "{side:?}");
+    }
+    fs::remove_file(repo.join("broken")).unwrap();
     // The stand-in source prints no arm, which only a run that got past the build says.
     let measured = json_of(&exploratory());
     assert_eq!(measured["message"], "the two sides list no arm in common");
 }
 
 /// SIGTERM during a build kills what the build started, a source's command and cargo alike, and
-/// exits 128 + 15 with the build directories gone and the checkout free.
+/// exits 128 + 15 with the build's directories gone.
 #[test]
 fn a_signal_ends_a_build_and_what_it_started() {
     let scratch = Scratch::new("cli-interrupted-build");
@@ -148,10 +169,10 @@ fn a_signal_ends_a_build_and_what_it_started() {
             "{command:?} left running: {:?}",
             marked(&mark)
         );
-        assert_eq!(leftovers(&repo), Vec::<String>::new(), "{command:?}");
-        take(&repo.join(".git").join(CHECKOUT_LOCK), Duration::ZERO).unwrap();
+        let tmp = temporary(&repo.with_extension("lock"));
+        assert_eq!(names(&tmp), Vec::<String>::new(), "{command:?}");
     }
-    assert!(!scratch.join("bundle/before").exists());
+    assert_eq!(names(&scratch.join(".")), ["cargo", "repo", "repo.tmp"]);
 }
 
 /// A build host's `GUNGRAUN_RUNNER` never reaches a bench's compile, because gungraun bakes it in
@@ -175,7 +196,7 @@ fn a_gungraun_build_never_bakes_in_the_build_hosts_runner() {
         .output()
         .unwrap();
     assert_eq!(succeeded(&out)["sides"].as_array().map(Vec::len), Some(2));
-    for side in open::open(&scratch.join("bundle")).unwrap() {
+    for side in open::open(&scratch.join("bundle"), &scratch.join("work")).unwrap() {
         let baked = fs::read_to_string(&side.bins["app"]).unwrap();
         assert_eq!(baked, "unset", "{}", side.side);
         assert!(side.runner.is_file(), "{}", side.side);
@@ -184,25 +205,73 @@ fn a_gungraun_build_never_bakes_in_the_build_hosts_runner() {
     }
 }
 
-/// `--out` holding anything but this bundle is a conflict, exit 5, until `--force`. Rebuilding the
-/// same revisions into it needs no `--force`.
+/// `--out` holding anything this command didn't make is a conflict, exit 5, `--force` or not, and
+/// stays as it was: a project's own directory, a file beside a bundle, and a side changed since it
+/// was built.
+#[test]
+fn an_out_this_command_did_not_make_is_never_touched() {
+    let scratch = Scratch::new("cli-foreign-out");
+    let repo = init_repo(&scratch.join("repo"));
+    side_commit(&repo, "one", Some(&command_block(MARKER_BUILD)));
+    // Named as a bundle names its own, and never one.
+    write(&repo, &[("before/mine", "1"), ("runs/mine", "2")]);
+    succeeded(&ab_build(&repo, &SAME).output().unwrap());
+    let bundle = scratch.join("bundle");
+    let same = ["--after", "HEAD", "--force"];
+    let holds = |out: &str, what: &str| {
+        let build = ["ab", "build", "--before", "HEAD", "--out", out];
+        let cases = [
+            [&build[..], &same].concat(),
+            [&build[..], &["--dry-run"]].concat(),
+            vec!["ab", "--base", "HEAD", "--out", out],
+        ];
+        for args in cases {
+            let refused = binary(&repo, &args).output().unwrap();
+            assert_eq!(refused.status.code(), Some(5), "{args:?}: {refused:?}");
+            let failure = json_of(&refused);
+            assert_eq!(failure["error_type"], "conflict", "{args:?}");
+            let message = failure["message"].as_str().unwrap();
+            assert!(message.contains(what), "{args:?}: {message}");
+        }
+    };
+    holds(".", "this command didn't make");
+    for (path, text) in [("before/mine", "1"), ("runs/mine", "2"), ("marker", "one")] {
+        assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), text, "{path}");
+    }
+    holds("marker", "isn't a directory");
+    write(&bundle, &[("notes.txt", "keep me")]);
+    holds("../bundle", "holds notes.txt");
+    fs::remove_file(bundle.join("notes.txt")).unwrap();
+    write(&bundle, &[("after/notes.txt", "keep me")]);
+    holds("../bundle", "holds after");
+    let kept = fs::read_to_string(bundle.join("after/notes.txt")).unwrap();
+    assert_eq!(kept, "keep me");
+}
+
+/// Another bundle in `--out` is a conflict until `--force`, which keeps the runs measured from it.
+/// Rebuilding the same revisions into it needs no `--force`.
 #[test]
 fn another_bundle_in_out_is_a_conflict_until_forced() {
     let scratch = Scratch::new("cli-conflict");
     let repo = init_repo(&scratch.join("repo"));
     side_commit(&repo, "one", Some(&command_block(MARKER_BUILD)));
     let bundle = scratch.join("bundle");
-    write(&bundle, &[("notes.txt", "keep me")]);
+    succeeded(&ab_build(&repo, &["--build-floor"]).output().unwrap());
+    write(&bundle, &[("runs/one/run.json", "{}")]);
+    succeeded(&ab_build(&repo, &[]).output().unwrap());
+    assert_eq!(names(&bundle), ["after", "before", "runs"]);
+    write(&repo, &[("marker", "two")]);
+    commit(&repo, &[]);
     let refused = ab_build(&repo, &SAME).output().unwrap();
     assert_eq!(refused.status.code(), Some(5));
-    assert_eq!(json_of(&refused)["error_type"], "conflict");
-    assert!(bundle.join("notes.txt").is_file());
-    let forced = ab_build(&repo, &[&SAME[..], &["--force"]].concat());
-    for mut command in [forced, ab_build(&repo, &SAME)] {
-        succeeded(&command.output().unwrap());
-    }
-    let other = ab_build(&repo, &["--after", "worktree"]).output().unwrap();
-    assert_eq!(other.status.code(), Some(5));
+    let message = json_of(&refused)["message"].to_string();
+    assert!(message.contains("pass --force to replace it"), "{message}");
+    let marker = |side: &str| fs::read_to_string(bundle.join(side).join("cmd/rows/rows")).unwrap();
+    assert_eq!(marker("after"), "one");
+    let forced = [&SAME[..], &["--force"]].concat();
+    succeeded(&ab_build(&repo, &forced).output().unwrap());
+    assert_eq!(marker("after"), "two");
+    assert!(bundle.join("runs/one/run.json").is_file());
 }
 
 /// `-n` plans the sides and builds nothing, and outside a repository the build is a usage failure.
@@ -263,7 +332,7 @@ fn a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere() {
     fs::remove_dir_all(&repo).unwrap();
     let moved = scratch.join("measuring-host");
     fs::rename(scratch.join("bundle"), &moved).unwrap();
-    let after = open::open(&moved).unwrap().remove(1);
+    let after = open::open(&moved, &scratch.join("work")).unwrap().remove(1);
     let manifest = after.manifest.as_ref().expect("a manifest");
     let harness = manifest.harness.as_ref().map(ToString::to_string);
     assert_eq!(harness.as_deref(), Some(env!("CARGO_PKG_VERSION")));

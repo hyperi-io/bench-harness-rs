@@ -8,10 +8,10 @@
 
 //! Two revisions' benches built the same way, into one portable, checksummed bundle.
 //!
-//! Each revision is extracted in turn into one directory, `.bench-src` under the repo, so both
-//! build at one path and differ only in their source, and every build runs `--locked`. A side holds
-//! what a run needs on a host with no checkout: executables, the gungraun-runner its lockfile
-//! resolves, the fixtures, a manifest and MD5SUMS, and [`open`] reads it back.
+//! Each revision is extracted in turn into one directory of the run's own, so both build at one path
+//! and differ only in their source, and every build runs `--locked`. A side holds what a run needs
+//! on a host with no checkout: executables, the gungraun-runner its lockfile resolves, the fixtures,
+//! a manifest and MD5SUMS, and [`open`] reads it back.
 //!
 //! Where the two lockfiles resolve different gungraun versions, the older side builds with an
 //! overlay that moves only the gungraun crates to the newer version. A build floor rebuilds the
@@ -19,6 +19,7 @@
 //! in turn in one fresh path.
 
 pub mod open;
+pub mod out;
 pub mod sums;
 
 use std::fs;
@@ -32,7 +33,8 @@ use crate::cargo::{self, Bench, Cargo, GUNGRAUN, HARNESSES, LOCK, Version, tail}
 use crate::error::{Error, at};
 use crate::git::{Git, Snapshot};
 use crate::group::{Interrupt, output_group};
-use crate::runner::{BAKED, Install};
+use crate::runner::{self, BAKED};
+use crate::work::{self, TARGET};
 use sums::{copy_tree, write_sums};
 
 /// The two revisions compared.
@@ -41,16 +43,8 @@ pub const SIDES: [&str; 2] = ["before", "after"];
 pub const FLOOR_SIDES: [&str; 2] = ["floor-2", "floor-3"];
 /// Both revisions rebuilt in one fresh path, to settle a row near its build floor.
 pub const RECHECK_SIDES: [&str; 2] = ["recheck-before", "recheck-after"];
-/// Where each revision is extracted and built, under the repo.
-pub const SRC_DIR: &str = ".bench-src";
-/// Every directory a build extracts into, removed when it ends.
-const SRC_DIRS: [&str; 5] = [
-    SRC_DIR,
-    ".bench-src-lock",
-    ".bench-src-floor-2",
-    ".bench-src-floor-3",
-    ".bench-src-recheck",
-];
+/// Where both revisions are extracted and built, in turn, inside the run's own directory.
+pub const SRC: &str = "src";
 /// The committed or generated lockfile before the overlay, kept for audit.
 pub const ORIGINAL_LOCK: &str = "Cargo.original.lock";
 /// Each side's record of what it built.
@@ -95,11 +89,21 @@ impl Tools {
         }
     }
 
-    /// `cargo` working in `dir`.
+    /// `cargo` working in `dir`, building in `target` when given.
     #[must_use]
-    pub fn cargo_in<'a>(&'a self, dir: &'a Path) -> Cargo<'a> {
-        Cargo::new(&self.cargo, dir, &self.interrupt)
+    pub fn cargo_in<'a>(&'a self, dir: &'a Path, target: Option<&'a Path>) -> Cargo<'a> {
+        Cargo {
+            program: &self.cargo,
+            dir,
+            target,
+            interrupt: &self.interrupt,
+        }
     }
+}
+
+/// Every side a bundle may hold, in build order.
+pub fn all_sides() -> impl Iterator<Item = &'static str> {
+    SIDES.into_iter().chain(FLOOR_SIDES).chain(RECHECK_SIDES)
 }
 
 /// What to build.
@@ -111,7 +115,7 @@ pub struct Request<'a> {
     pub before: &'a str,
     /// The AFTER revision, or [`WORKTREE`].
     pub after: &'a str,
-    /// The bundle directory, absolute.
+    /// The directory the command writes to, absolute, which a working-tree snapshot leaves out.
     pub out: &'a Path,
     /// Two more rebuilds of BEFORE, for the build floor.
     pub build_floor: bool,
@@ -140,7 +144,7 @@ pub struct Side {
     pub commit: String,
     /// The working tree it was made from, when `rev` is [`WORKTREE`].
     pub snapshot: Option<Snapshot>,
-    /// Where it's extracted and built, under the repo.
+    /// Where it's extracted and built, inside the run's own directory.
     pub src_dir: &'static str,
     /// The lockfile it builds from, before any overlay, `None` with no `Cargo.toml`.
     pub lock: Option<(String, Origin)>,
@@ -188,43 +192,19 @@ pub fn name_of(path: &Path) -> String {
         .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
-/// Replaces `dest` with the tree at `commit`.
-pub(crate) fn extract(git: &Git<'_>, commit: &str, dest: &Path) -> Result<(), Error> {
-    if dest.exists() {
-        fs::remove_dir_all(dest).map_err(at(dest))?;
-    }
-    Ok(git.extract(commit, dest)?)
+/// The lockfile cargo generates for the revision at `commit`, which commits none, from its tree in
+/// a new directory `tree`.
+fn generate_lock(tools: &Tools, git: &Git<'_>, commit: &str, tree: &Path) -> Result<String, Error> {
+    let generate = || -> Result<String, Error> {
+        git.extract(commit, tree)?;
+        tools.cargo_in(tree, None).run(&["generate-lockfile"])?;
+        fs::read_to_string(tree.join(LOCK)).map_err(at(tree))
+    };
+    generate().map_err(|why| why.context(&format!("{commit} commits no {LOCK}")))
 }
 
-/// The lockfile cargo generates for the revision at `commit`, which commits none.
-fn generate_lock(tools: &Tools, repo: &Path, commit: &str) -> Result<String, Error> {
-    let tree = repo.join(SRC_DIRS[1]);
-    let generated = extract(&Git::new(&tools.git, repo), commit, &tree).and_then(|()| {
-        tools.cargo_in(&tree).run(&["generate-lockfile"])?;
-        fs::read_to_string(tree.join(LOCK)).map_err(at(&tree))
-    });
-    fs::remove_dir_all(&tree).ok();
-    generated.map_err(|why| why.context(&format!("{commit} commits no {LOCK}")))
-}
-
-/// The pathspecs a working-tree snapshot leaves out: the build's own directories, and the bundle
-/// when it sits in the repo and git doesn't ignore it already. `git add` refuses a pathspec that
-/// names an ignored path, an exclude included.
-pub(crate) fn snapshot_excludes(git: &Git<'_>, repo: &Path, out: &Path) -> Vec<String> {
-    let mut excludes = vec![
-        ":(exclude,glob).bench-src*".to_owned(),
-        ":(exclude,glob).bench-src*/**".to_owned(),
-    ];
-    if let Ok(inside) = out.strip_prefix(repo)
-        && !inside.as_os_str().is_empty()
-        && !git.ignored(&inside.to_string_lossy())
-    {
-        excludes.push(format!(":(exclude,literal){}", inside.display()));
-    }
-    excludes
-}
-
-/// The sides to build, the overlay on the older gungraun side.
+/// The sides to build, the overlay on the older gungraun side, planned in the run's own directory
+/// `work`.
 ///
 /// Each revision resolves to a commit once, the working tree through a snapshot, and one that
 /// commits no lockfile gets one generated here, so every side built from it resolves the same
@@ -234,13 +214,13 @@ pub(crate) fn snapshot_excludes(git: &Git<'_>, repo: &Path, out: &Path) -> Vec<S
 ///
 /// A revision names no commit, the working tree can't be snapshotted, or a lockfile doesn't parse,
 /// is ambiguous or can't be generated.
-pub fn plan(tools: &Tools, request: &Request<'_>) -> Result<Vec<Side>, Error> {
+pub fn plan(tools: &Tools, request: &Request<'_>, work: &Path) -> Result<Vec<Side>, Error> {
     let repo = request.repo;
     let git = Git::new(&tools.git, repo);
     let mut sides: Vec<Side> = Vec::new();
     for (name, rev) in SIDES.into_iter().zip([request.before, request.after]) {
         let (commit, snapshot) = if rev == WORKTREE {
-            let snapshot = git.snapshot(&snapshot_excludes(&git, repo, request.out))?;
+            let snapshot = git.snapshot(&work.join("index"), Some(request.out))?;
             (snapshot.commit.clone(), Some(snapshot))
         } else {
             let commit = git.commit(rev).ok_or_else(|| {
@@ -253,7 +233,11 @@ pub fn plan(tools: &Tools, request: &Request<'_>) -> Result<Vec<Side>, Error> {
         } else if let Some(text) = git.show(&commit, LOCK) {
             Some((text, Origin::Committed))
         } else if git.show(&commit, "Cargo.toml").is_some() {
-            Some((generate_lock(tools, repo, &commit)?, Origin::Generated))
+            let tree = work.join(format!("lock-{name}"));
+            Some((
+                generate_lock(tools, &git, &commit, &tree)?,
+                Origin::Generated,
+            ))
         } else {
             None
         };
@@ -266,7 +250,7 @@ pub fn plan(tools: &Tools, request: &Request<'_>) -> Result<Vec<Side>, Error> {
             rev: rev.to_owned(),
             commit,
             snapshot,
-            src_dir: SRC_DIR,
+            src_dir: SRC,
             lock,
             gungraun,
             overlay_to: None,
@@ -285,19 +269,19 @@ pub fn plan(tools: &Tools, request: &Request<'_>) -> Result<Vec<Side>, Error> {
         ..of.clone()
     };
     if request.build_floor {
-        sides.push(rebuilt(&before, FLOOR_SIDES[0], SRC_DIRS[2]));
-        sides.push(rebuilt(&before, FLOOR_SIDES[1], SRC_DIRS[3]));
+        sides.push(rebuilt(&before, FLOOR_SIDES[0], "src-floor-2"));
+        sides.push(rebuilt(&before, FLOOR_SIDES[1], "src-floor-3"));
     }
     if request.recheck {
-        sides.push(rebuilt(&before, RECHECK_SIDES[0], SRC_DIRS[4]));
-        sides.push(rebuilt(&after, RECHECK_SIDES[1], SRC_DIRS[4]));
+        sides.push(rebuilt(&before, RECHECK_SIDES[0], "src-recheck"));
+        sides.push(rebuilt(&after, RECHECK_SIDES[1], "src-recheck"));
     }
     Ok(sides)
 }
 
-/// Builds a bench in `tree` and copies its executable to `exe`.
-fn build_bench(tools: &Tools, tree: &Path, bench: Bench<'_>, exe: &Path) -> Result<(), Error> {
-    let built = tools.cargo_in(tree).bench_build(bench)?;
+/// Builds a bench and copies its executable to `exe`.
+fn build_bench(cargo: Cargo<'_>, bench: Bench<'_>, exe: &Path) -> Result<(), Error> {
+    let built = cargo.bench_build(bench)?;
     if let Some(dir) = exe.parent() {
         fs::create_dir_all(dir).map_err(at(dir))?;
     }
@@ -330,23 +314,25 @@ fn build_command(tools: &Tools, tree: &Path, build: &[String], dest: &Path) -> R
     Ok(())
 }
 
-/// Builds every bench source of one side into `out/<side>`.
+/// Builds every bench source of one side into a new directory, `into/<side>`, from its tree in the
+/// run's own directory `work`.
 fn build_side(
     tools: &Tools,
     repo: &Path,
     side: &Side,
-    out: &Path,
+    (work, into): (&Path, &Path),
     progress: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    let tree = repo.join(side.src_dir);
-    extract(&Git::new(&tools.git, repo), &side.commit, &tree)?;
+    let (tree, target) = (work.join(side.src_dir), work.join(TARGET));
+    if tree.exists() {
+        fs::remove_dir_all(&tree).map_err(at(&tree))?;
+    }
+    Git::new(&tools.git, repo).extract(&side.commit, &tree)?;
+    let cargo = tools.cargo_in(&tree, Some(&target));
     let block = block::load(&tree)?
         .ok_or_else(|| "the revision has no bench: block".to_owned())
         .map_err(|why| Error::from(why).context(&side.rev))?;
-    let dest = out.join(side.name);
-    if dest.exists() {
-        fs::remove_dir_all(&dest).map_err(at(&dest))?;
-    }
+    let dest = into.join(side.name);
     fs::create_dir_all(&dest).map_err(at(&dest))?;
     for config in block::CONFIGS {
         let from = tree.join(config);
@@ -370,7 +356,7 @@ fn build_side(
         fs::write(&lock, text).map_err(at(&lock))?;
         fs::write(dest.join(ORIGINAL_LOCK), text).map_err(at(&dest))?;
         if let (Some(from), Some(to)) = (&side.gungraun, &side.overlay_to) {
-            apply_overlay(tools, &tree, text, to)?;
+            apply_overlay(cargo, text, to)?;
             let overlay = format!("gungraun {from} -> {to}");
             progress(&format!("{} builds with the overlay {overlay}", side.name));
             manifest.overlay = Some(overlay);
@@ -407,7 +393,7 @@ fn build_side(
                     profile: &block.profile,
                     features: &flags,
                 };
-                build_bench(tools, &tree, bench, &dest.join("bin").join(source.name()))
+                build_bench(cargo, bench, &dest.join("bin").join(source.name()))
             }
             Source::Command { name, build, .. } => {
                 build_command(tools, &tree, build, &dest.join("cmd").join(&**name))
@@ -418,7 +404,7 @@ fn build_side(
     if manifest.harness.is_some() {
         // A proof that doesn't build leaves the run unconfirmed, and never fails the bundle.
         let lock = side.lock.as_ref().map_or("", |(text, _)| text);
-        manifest.proof_error = build_proof(tools, &tree, lock, &block.profile, &dest)
+        manifest.proof_error = build_proof(cargo, lock, &block.profile, &dest)
             .err()
             .map(|why| format!("the proof didn't build: {why}"));
         gungraun |= manifest.proof_error.is_none();
@@ -429,13 +415,7 @@ fn build_side(
             .gungraun
             .as_ref()
             .ok_or_else(|| format!("{}: its {LOCK} resolves no {GUNGRAUN}", side.rev))?;
-        let install = Install {
-            cargo: &tools.cargo,
-            cargo_home: &tools.cargo_home,
-            home: &tools.home,
-            interrupt: &tools.interrupt,
-        };
-        install.runner(version, &dest.join("runner"))?;
+        runner::install(tools, version, &target, &dest.join("runner"))?;
     }
     let fixtures = tree.join(&block.fixtures);
     if !block.fixtures.is_empty() && fixtures.is_dir() {
@@ -453,13 +433,7 @@ fn build_side(
 }
 
 /// Builds the harness's proof bench into `dest/proof/`.
-fn build_proof(
-    tools: &Tools,
-    tree: &Path,
-    lock: &str,
-    profile: &str,
-    dest: &Path,
-) -> Result<(), Error> {
+fn build_proof(cargo: Cargo<'_>, lock: &str, profile: &str, dest: &Path) -> Result<(), Error> {
     let harness = cargo::resolved(lock, &HARNESSES)?.ok_or_else(|| "no harness".to_owned())?;
     let bench = Bench {
         package: &harness.name,
@@ -467,27 +441,21 @@ fn build_proof(
         profile,
         features: &[],
     };
-    build_bench(tools, tree, bench, &dest.join(PROOF).join(PROOF))
+    build_bench(cargo, bench, &dest.join(PROOF).join(PROOF))
 }
 
-/// Moves `tree`'s gungraun crates to `version`.
+/// Moves the gungraun crates of the tree `cargo` works in to `version`.
 ///
 /// # Errors
 ///
 /// Cargo can't move them, or moving them moves anything else, which makes the pair incomparable.
-fn apply_overlay(
-    tools: &Tools,
-    tree: &Path,
-    original: &str,
-    version: &Version,
-) -> Result<(), Error> {
-    let lock = tree.join(LOCK);
+fn apply_overlay(cargo: Cargo<'_>, original: &str, version: &Version) -> Result<(), Error> {
+    let lock = cargo.dir.join(LOCK);
     let to = version.to_string();
     for name in [GUNGRAUN, "gungraun-runner"] {
         let text = fs::read_to_string(&lock).map_err(at(&lock))?;
         if cargo::resolved(&text, &[name])?.is_some_and(|found| found.version != *version) {
-            tools
-                .cargo_in(tree)
+            cargo
                 .run(&["update", "-p", name, "--precise", &to])
                 .map_err(|why| why.context("incomparable"))?;
         }
@@ -504,25 +472,17 @@ fn apply_overlay(
     }
 }
 
-/// Removes every directory a build extracts into under `repo`.
-fn clean(repo: &Path) {
-    for dir in SRC_DIRS {
-        fs::remove_dir_all(repo.join(dir)).ok();
-    }
-}
-
-/// Builds both revisions, and the floor and recheck rebuilds asked for, into `request.out`.
-///
-/// Returns the sides built. The extract directories go once it ends, and rebuilds an earlier
-/// build left that this one didn't make are removed.
+/// Builds both revisions, and the floor and recheck rebuilds asked for, into a new directory
+/// `into`, their trees and cargo's output in the run's own directory `work`. Returns the sides.
 ///
 /// # Errors
 ///
 /// A recheck without a build floor, any [`plan`] failure, or a side whose tree has no `bench:`
 /// block or whose build fails.
-pub fn build(
+pub fn build_into(
     tools: &Tools,
     request: &Request<'_>,
+    (work, into): (&Path, &Path),
     progress: &dyn Fn(&str),
 ) -> Result<Vec<Side>, Error> {
     if request.recheck && !request.build_floor {
@@ -530,25 +490,27 @@ pub fn build(
             "--recheck needs --build-floor, its label reads that floor".to_owned(),
         ));
     }
-    let built = plan(tools, request).and_then(|sides| {
-        for side in &sides {
-            build_side(tools, request.repo, side, request.out, progress).inspect_err(|_| {
-                // The manifest is written last, so a side with one is an earlier build's.
-                let dest = request.out.join(side.name);
-                if !dest.join(MANIFEST).is_file() {
-                    fs::remove_dir_all(dest).ok();
-                }
-            })?;
-        }
-        Ok(sides)
-    });
-    clean(request.repo);
-    let sides = built?;
-    for name in FLOOR_SIDES.into_iter().chain(RECHECK_SIDES) {
-        if !sides.iter().any(|side| side.name == name) {
-            fs::remove_dir_all(request.out.join(name)).ok();
-        }
+    let sides = plan(tools, request, work)?;
+    for side in &sides {
+        build_side(tools, request.repo, side, (work, into), progress)?;
     }
+    Ok(sides)
+}
+
+/// [`build_into`] a directory staged beside `request.out`, then swapped into its place.
+///
+/// # Errors
+///
+/// As [`build_into`] or [`out::swap`], with `request.out` as it was.
+pub fn build(
+    tools: &Tools,
+    request: &Request<'_>,
+    progress: &dyn Fn(&str),
+) -> Result<Vec<Side>, Error> {
+    let (work, stage) = (work::fresh()?, work::beside(request.out)?);
+    let whole = stage.path().join("bundle");
+    let sides = build_into(tools, request, (work.path(), &whole), progress)?;
+    out::swap(&whole, request.out)?;
     progress(&format!(
         "{} side(s) built into {}",
         sides.len(),
@@ -562,32 +524,12 @@ fn manifest(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()
 }
 
-/// Whether `out` holds files and neither side of a bundle.
+/// Whether `out` holds a bundle of another repo or other revisions than `request`'s.
 #[must_use]
-pub fn foreign(out: &Path) -> bool {
-    fs::read_dir(out).is_ok_and(|mut entries| entries.next().is_some())
-        && SIDES.iter().all(|side| manifest(&out.join(side)).is_none())
-}
-
-/// Why `out` can't take this build without `--force`: it's a file, or holds something other than
-/// a bundle of the same repo and revisions.
-///
-/// `None` when it's absent, empty, that bundle, or the side of it a failed build left.
-#[must_use]
-pub fn holds_another(out: &Path, request: &Request<'_>) -> Option<String> {
-    let another = |(side, rev): (&&str, &str)| {
+pub fn holds_another(out: &Path, request: &Request<'_>) -> bool {
+    let revs = [request.before, request.after];
+    SIDES.iter().zip(revs).any(|(side, rev)| {
         manifest(&out.join(side))
             .is_some_and(|found| found.repo != name_of(request.repo) || found.rev != rev)
-    };
-    let revs = [request.before, request.after];
-    let held = out.is_file() || foreign(out) || SIDES.iter().zip(revs).any(another);
-    held.then(|| {
-        format!(
-            "{} holds something other than a bundle of {} {} against {}",
-            out.display(),
-            name_of(request.repo),
-            request.before,
-            request.after
-        )
     })
 }

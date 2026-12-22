@@ -23,14 +23,16 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::ab::{self, Measure, Prebuilt, Report};
-use crate::bundle::{self, Request, Tools};
+use crate::block::FileName;
+use crate::bundle::{self, Request, Tools, out};
 use crate::error::{Error, at};
 use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, Plan, Session};
-use crate::lock::{CHECKOUT_LOCK, FileLock, parse_duration};
+use crate::lock::parse_duration;
 use crate::micro::{self, perf_stat};
 use crate::run::output;
+use crate::work;
 
 const EXIT_CODES: &str = "\
 Exit codes:
@@ -39,8 +41,8 @@ Exit codes:
   2  usage
   3  not found: a bundle, a side or a revision
   4  permission: perf may not count here
-  5  conflict: another run held the host or the checkout past --lock-wait, or --out holds
-     another bundle
+  5  conflict: another run held the host past --lock-wait, or --out holds another bundle, or
+     anything but this command's own output
   128+n  stopped by signal n, after its children's process groups were killed
 
 Examples:
@@ -127,7 +129,7 @@ pub struct Reading {
     /// The CPUs to pin to, else two physical cores picked from /sys
     #[arg(long, value_name = "LIST", default_value = "auto", value_parser = host::parse_cpus)]
     pub cpus: CpuChoice,
-    /// How long to wait while another run holds the host or this checkout, such as 15m
+    /// How long to wait for the host lock, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
     /// Measure without the host check, which the run records
@@ -186,12 +188,12 @@ pub struct AbRun {
     /// A prebuilt pair's harness proof bench, without which its run is unconfirmed
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub proof: Option<PathBuf>,
-    /// Where the bundle and the run go, else target/bench-harness/ab under the repo
+    /// The directory the run is written in, under runs, else target/bench-harness/ab in the repo
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
-    /// A prebuilt pair's bench target, else instr
-    #[arg(long, value_name = "TARGET", requires = "exe")]
-    pub bench: Option<String>,
+    /// A prebuilt pair's bench target
+    #[arg(long, value_name = "TARGET", requires = "exe", default_value = "instr", value_parser = file_name)]
+    pub bench: FileName,
     /// Rebuild the base twice more for a build floor, without which no win is claimed
     #[arg(long, conflicts_with = "exe")]
     pub build_floor: bool,
@@ -206,6 +208,10 @@ pub struct AbRun {
 /// A duration flag: `90`, `90s`, `15m` or `1h`.
 fn duration(text: &str) -> Result<Duration, String> {
     parse_duration(text).ok_or_else(|| format!("{text:?} isn't a duration such as 90s, 15m or 1h"))
+}
+
+fn file_name(text: &str) -> Result<FileName, String> {
+    text.to_owned().try_into()
 }
 
 /// Seconds from 0 to a day, such as 0.5.
@@ -380,7 +386,7 @@ pub struct MicroAb {
     /// Each repeat's full-precision figures, and no verdict
     #[arg(long)]
     pub raw: bool,
-    /// How long to wait while another run holds the host or this checkout, such as 15m
+    /// How long to wait for the host lock, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
 }
@@ -447,15 +453,6 @@ impl Context {
                 self.here.display()
             ))
         })
-    }
-
-    /// Takes the lock on `repo`'s checkout, which a command that builds there holds until it ends,
-    /// waiting up to `wait` for another.
-    fn hold_checkout(&self, tools: &Tools, repo: &Path, wait: Duration) -> Result<FileLock, Error> {
-        let path = Git::new(&tools.git, repo)
-            .own_path(CHECKOUT_LOCK)
-            .ok_or_else(|| format!("git names no directory for {}", repo.display()))?;
-        FileLock::acquire(&path, wait, &self.interrupt, &|line| self.say(line))
     }
 }
 
@@ -536,19 +533,23 @@ fn report_done(cx: &Context, report: &Report) -> Done {
 
 /// `ab run DIR`: a bundle built before, measured and judged.
 fn ab_run(cx: &Context, args: &AbRunBundle) -> Result<Done, Error> {
-    let (dir, how) = (absolute(&args.dir)?, args.reading.measure());
-    let report = ab::run_bundle(&dir, &how, &|line| cx.say(line), &cx.interrupt)?;
+    let (dir, how, work) = (absolute(&args.dir)?, args.reading.measure(), work::fresh()?);
+    let places = (dir.as_path(), work.path(), dir.as_path());
+    let report = ab::run_bundle(places, &how, &|line| cx.say(line), &cx.interrupt)?;
     Ok(report_done(cx, &report))
 }
 
-/// `ab`: two revisions built into a bundle and measured, or a prebuilt pair measured.
+/// `ab`: two revisions built and measured, or a prebuilt pair measured, the run alone kept.
 fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
     let tools = cx.tools();
     let say = |line: &str| cx.say(line);
     let how = args.reading.measure();
-    let out_in = |root: &Path| {
+    let work = work::fresh()?;
+    let out_in = |root: &Path| -> Result<PathBuf, Error> {
         let unnamed = || Ok(root.join("target").join("bench-harness").join("ab"));
-        args.out.as_deref().map_or_else(unnamed, absolute)
+        let out = args.out.as_deref().map_or_else(unnamed, absolute)?;
+        out::check(&out)?;
+        Ok(out)
     };
     if let (Some(exe), Some(against)) = (&args.exe, &args.against) {
         let given = |path: &Option<PathBuf>| path.as_deref().map(absolute).transpose();
@@ -558,23 +559,16 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
             runner: given(&args.runner)?,
             fixtures: given(&args.fixtures)?,
             proof: given(&args.proof)?,
-            source: args.bench.clone().unwrap_or_else(|| "instr".to_owned()),
+            source: args.bench.clone(),
             repo: cx.repo(&tools).unwrap_or_else(|_| cx.here.clone()),
         };
         let out = out_in(&pair.repo)?;
-        let report = ab::measure(pair.targets(&out)?, &out, &how, &say, &cx.interrupt)?;
+        let targets = pair.targets(work.path())?;
+        let report = ab::measure(targets, &out, &how, &say, &cx.interrupt)?;
         return Ok(report_done(cx, &report));
     }
     let repo = cx.repo(&tools)?;
     let out = out_in(&repo)?;
-    // The default directory is this command's own, whatever an earlier run left in it.
-    if args.out.is_some() && bundle::foreign(&out) {
-        return Err(Error::Conflict(format!(
-            "{} holds something other than a bundle",
-            out.display()
-        )));
-    }
-    let _checkout = cx.hold_checkout(&tools, &repo, how.lock_wait)?;
     let request = Request {
         repo: &repo,
         before: args.base.as_deref().unwrap_or("HEAD"),
@@ -583,8 +577,10 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
         build_floor: args.build_floor,
         recheck: args.recheck,
     };
-    bundle::build(&tools, &request, &say)?;
-    let report = ab::run_bundle(&out, &how, &say, &cx.interrupt)?;
+    let built = work.path().join("bundle");
+    bundle::build_into(&tools, &request, (work.path(), &built), &say)?;
+    let places = (built.as_path(), work.path(), out.as_path());
+    let report = ab::run_bundle(places, &how, &say, &cx.interrupt)?;
     Ok(report_done(cx, &report))
 }
 
@@ -666,9 +662,6 @@ fn micro_ab(cx: &Context, args: &MicroAb) -> Result<Done, Error> {
         Err(_) if !two_builds => cx.here.clone(),
         found => found?,
     };
-    let _checkout = two_builds
-        .then(|| cx.hold_checkout(&tools, &repo, args.lock_wait))
-        .transpose()?;
     let ask = micro::ab::Ask {
         example: args.example.clone(),
         package: args.package.clone(),
@@ -734,17 +727,17 @@ fn ab_build(cx: &Context, args: &AbBuild) -> Result<Done, Error> {
         build_floor: args.build_floor,
         recheck: args.recheck,
     };
-    if !args.force
-        && let Some(why) = bundle::holds_another(&out, &request)
-    {
+    out::check(&out)?;
+    if !args.force && bundle::holds_another(&out, &request) {
         return Err(Error::Conflict(format!(
-            "{why}: pass --force to replace it"
+            "{} holds another bundle: pass --force to replace it",
+            out.display()
         )));
     }
     let (verb, sides) = if args.dry_run {
-        ("would build", bundle::plan(&tools, &request)?)
+        let work = work::fresh()?;
+        ("would build", bundle::plan(&tools, &request, work.path())?)
     } else {
-        let _checkout = cx.hold_checkout(&tools, &repo, host::WAIT)?;
         let sides = bundle::build(&tools, &request, &|line| cx.say(line))?;
         ("built", sides)
     };

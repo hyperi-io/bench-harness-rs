@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cargo_metadata::Message;
 pub use cargo_metadata::semver::Version;
-use cargo_metadata::{Message, MetadataCommand, TargetKind};
 use serde::Deserialize;
 
 use crate::bundle::SIDES;
@@ -126,23 +126,17 @@ pub struct Bench<'a> {
 /// `cargo` working in one directory.
 #[derive(Clone, Copy, Debug)]
 pub struct Cargo<'a> {
-    program: &'a Path,
-    dir: &'a Path,
-    interrupt: &'a Interrupt,
+    /// The program.
+    pub program: &'a Path,
+    /// Where it works.
+    pub dir: &'a Path,
+    /// Where it builds, else where cargo's own config says.
+    pub target: Option<&'a Path>,
+    /// The signal that kills a run and what it started.
+    pub interrupt: &'a Interrupt,
 }
 
-impl<'a> Cargo<'a> {
-    /// `program` working in `dir`, each run and what it started killed when `interrupt` records a
-    /// signal.
-    #[must_use]
-    pub const fn new(program: &'a Path, dir: &'a Path, interrupt: &'a Interrupt) -> Self {
-        Self {
-            program,
-            dir,
-            interrupt,
-        }
-    }
-
+impl Cargo<'_> {
     /// Runs cargo and returns its stdout.
     ///
     /// # Errors
@@ -151,6 +145,11 @@ impl<'a> Cargo<'a> {
     pub fn run(&self, args: &[&str]) -> Result<String, Error> {
         let mut command = Command::new(self.program);
         command.current_dir(self.dir).args(args);
+        if let Some(target) = self.target {
+            for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                command.env(name, target);
+            }
+        }
         // A bench bakes these into its binary, and a bundle runs its own runner from PATH.
         for name in BAKED {
             command.env_remove(name);
@@ -216,27 +215,6 @@ impl<'a> Cargo<'a> {
             args.extend(["--features", features]);
         }
         self.build(&args, name)
-    }
-
-    /// The package that has example `name`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Cargo::run`], or no package has it.
-    pub fn example_package(&self, name: &str) -> Result<String, Error> {
-        let text = self.run(&["metadata", "--format-version", "1", "--no-deps"])?;
-        MetadataCommand::parse(text)
-            .map_err(|why| Error::Failed(format!("cargo metadata: {why}")))?
-            .packages
-            .into_iter()
-            .find(|package| {
-                package
-                    .targets
-                    .iter()
-                    .any(|target| target.name == name && target.is_kind(TargetKind::Example))
-            })
-            .map(|package| package.name.to_string())
-            .ok_or_else(|| Error::Failed(format!("no package has example {name}")))
     }
 }
 

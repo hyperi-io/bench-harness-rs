@@ -13,8 +13,8 @@
 //! back, through [`git`], [`cargo`] and [`runner`], from the sources a repo's [`block`] names. [`ab`]
 //! measures a bundle or a prebuilt pair through [`run`], under [`host`]'s check and [`lock`]'s lock,
 //! and merges what each bench prints through [`record`]. [`micro`] counts and compares an example's
-//! arms. [`group`] runs a child in a process group a signal kills whole, and [`error`] is why any of
-//! them stopped.
+//! arms. [`work`] makes the directories a run removes again, [`group`] runs a child in a process
+//! group a signal kills whole, and [`error`] is why any of them stopped.
 
 pub mod ab;
 pub mod block;
@@ -30,3 +30,4 @@ pub mod micro;
 pub mod record;
 pub mod run;
 pub mod runner;
+pub mod work;

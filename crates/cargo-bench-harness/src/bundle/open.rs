@@ -8,22 +8,45 @@
 
 //! A bundle read back for a run, wherever it now sits, each side checked against its MD5SUMS.
 //!
-//! A side's benches start with its own runner first on PATH and its own fixtures as
-//! `BENCH_FIXTURES`, so nothing from the host that built it is needed.
+//! A side's benches start with its own runner first on PATH and a copy of its own fixtures as
+//! `BENCH_FIXTURES`, so nothing from the host that built it is needed and nothing is written into
+//! the bundle.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::sums::check_sums;
-use super::{FLOOR_SIDES, MANIFEST, Manifest, PROOF, RECHECK_SIDES, SIDES, manifest};
+use super::sums::{check_sums, copy_tree};
+use super::{MANIFEST, Manifest, PROOF, RECHECK_SIDES, SIDES, all_sides, manifest};
 use crate::block::{self, Block, Source};
 use crate::error::{Error, at};
 use crate::runner::{RUNNER, RUNNER_ENV};
 
 /// Where a bench reads its fixtures from.
 pub const FIXTURES_ENV: &str = "BENCH_FIXTURES";
+/// The longest side name, which every side's directory in a run is padded to.
+const SIDE_WIDTH: usize = RECHECK_SIDES[0].len();
+
+/// A side's gungraun homes and its copy of `fixtures`, empty for none, in the run's own directory
+/// `work`. Every side's paths are of one length.
+///
+/// The counted process puts the paths of its fixtures and its rows file on the heap, so a path one
+/// byte longer moves its later allocations. One build read up to 2.2% apart as `before` and as
+/// `after`, and the same under two names of one length.
+pub(crate) fn place(
+    work: &Path,
+    side: &str,
+    fixtures: Option<&Path>,
+) -> Result<(PathBuf, PathBuf), Error> {
+    let dir = work.join("sides").join(format!("{side:-<SIDE_WIDTH$}"));
+    let (home, copy) = (dir.join("home"), dir.join("fixtures"));
+    fs::create_dir_all(&copy).map_err(at(&copy))?;
+    if let Some(fixtures) = fixtures {
+        copy_tree(fixtures, &copy).map_err(at(fixtures))?;
+    }
+    Ok((home, copy))
+}
 
 /// One side a comparison reads: a bundle side, or a prebuilt bench.
 #[derive(Clone, Debug)]
@@ -40,7 +63,7 @@ pub struct Target {
     pub proof: Option<PathBuf>,
     /// The gungraun-runner its benches run under.
     pub runner: PathBuf,
-    /// Its fixtures.
+    /// Its copy of its fixtures.
     pub fixtures: PathBuf,
     /// The workspace root gungraun is told, a bundle side's own directory.
     pub root: PathBuf,
@@ -49,8 +72,8 @@ pub struct Target {
 }
 
 impl Target {
-    /// Opens the bundle side at `dir`.
-    fn open(side: &str, dir: &Path) -> Result<Self, Error> {
+    /// Opens the bundle side at `dir` for a run in `work`.
+    fn open(side: &str, dir: &Path, work: &Path) -> Result<Self, Error> {
         let bad = check_sums(dir);
         if !bad.is_empty() {
             return Err(Error::Failed(format!(
@@ -71,12 +94,8 @@ impl Target {
                 )
             })
             .collect();
-        // The harness stops when it finds no corpus, so a side without fixtures gets an empty one.
-        let mut fixtures = dir.join("fixtures");
-        if !fixtures.is_dir() {
-            fixtures = dir.join("corpus");
-            fs::create_dir_all(&fixtures).map_err(at(&fixtures))?;
-        }
+        let own = Some(dir.join("fixtures")).filter(|own| own.is_dir());
+        let (home, fixtures) = place(work, side, own.as_deref())?;
         Ok(Self {
             side: side.to_owned(),
             block,
@@ -86,7 +105,7 @@ impl Target {
             runner: dir.join("runner").join(RUNNER),
             fixtures,
             root: dir.to_path_buf(),
-            home: dir.join("gungraun-home"),
+            home,
         })
     }
 
@@ -158,25 +177,22 @@ impl Target {
     }
 }
 
-/// Every side of the bundle at `dir`, in build order: `before` and `after`, then whichever floor and
-/// recheck rebuilds it holds.
+/// Every side of the bundle at `dir`, in build order, for a run in its own directory `work`:
+/// `before` and `after`, then whichever floor and recheck rebuilds it holds.
 ///
 /// # Errors
 ///
 /// `before` or `after` is missing, or a side fails its MD5SUMS or has no manifest or `bench:` block.
-pub fn open(dir: &Path) -> Result<Vec<Target>, Error> {
+pub fn open(dir: &Path, work: &Path) -> Result<Vec<Target>, Error> {
     if let Some(missing) = SIDES.iter().find(|side| !dir.join(side).is_dir()) {
         return Err(Error::NotFound(format!(
             "{} has no {missing} side: build one with `ab build`",
             dir.display()
         )));
     }
-    SIDES
-        .into_iter()
-        .chain(FLOOR_SIDES)
-        .chain(RECHECK_SIDES)
+    all_sides()
         .map(|side| (side, dir.join(side)))
         .filter(|(_, path)| path.is_dir())
-        .map(|(side, path)| Target::open(side, &path).map_err(|why| why.context(side)))
+        .map(|(side, path)| Target::open(side, &path, work).map_err(|why| why.context(side)))
         .collect()
 }

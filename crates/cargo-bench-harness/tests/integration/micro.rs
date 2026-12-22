@@ -21,8 +21,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::common::{
-    Scratch, a_cpu, binary, commit, fake_cargo, init_repo, json_of, path_with, script, succeeded,
-    take, write,
+    Scratch, a_cpu, binary, commit, fake_cargo, init_repo, json_of, names, path_with, script,
+    succeeded, take, temporary, write,
 };
 
 /// `bench_optimised.py`'s answers on its own inputs, made by running its `counts`, `callgrind`,
@@ -139,12 +139,11 @@ fn n_is_sized_and_a_timing_spread_as_bench_optimised_does() {
     assert_eq!(fixed, Ok(37));
 }
 
-/// The stand-in example a stand-in cargo builds: `list` prints its arms, `--slope <arm>` the
-/// arm's cost an iteration and its setup cost, as built, and `<arm> <n>` fails when the tree it
-/// was built in has lost its `corpus`.
+/// The stand-in example a stand-in cargo builds, which reads `slopes` in the tree it was built in
+/// each time it runs, as a real one reads its corpus: `list` prints its arms, and `--slope <arm>`
+/// the arm's cost an iteration and its setup cost.
 const EXAMPLE: &str = r#"#!/bin/sh
-tree='@TREE@'
-slopes='@SLOPES@'
+slopes=$(cat '@TREE@/slopes') || exit 1
 drift=@DRIFT@
 case "$1" in
   list)
@@ -155,20 +154,17 @@ case "$1" in
       arm=${s%%:*}; rest=${s#*:}
       if [ "$arm" = "$2" ]; then echo "$(( ${rest%%:*} + drift )) ${rest#*:}"; fi
     done ;;
-  *)
-    [ -f "$tree/corpus" ] || { echo "no corpus in $tree" >&2; exit 1; } ;;
 esac
 "#;
 
-/// A built stand-in example in `dir` with `slopes`, its tree holding a `corpus`.
+/// A built stand-in example in `dir` with `slopes`.
 fn example(dir: &Path, slopes: &str) -> PathBuf {
-    write(dir, &[("corpus", ""), ("slopes", slopes)]);
+    write(dir, &[("slopes", slopes)]);
     script(
         &dir.join("example"),
         &EXAMPLE
             .trim_start_matches("#!/bin/sh\n")
             .replace("@TREE@", &dir.display().to_string())
-            .replace("@SLOPES@", slopes)
             .replace("@DRIFT@", "0"),
     )
 }
@@ -345,18 +341,18 @@ fn micro_ab_reads_two_builds_in_abba_blocks_and_one_build_raw() {
     assert_eq!(bench.logged().len(), 6);
 }
 
-/// `--base` builds the revision and then the working tree in one path under the repo, the second
-/// build reusing the first's `target`, and that path holds the tree the examples read until
-/// measuring ends and is gone after. `--control` builds the tree twice there, cleaning the package
-/// between, and a rebuild that moves voids the run.
+/// `--base` builds the revision and then the working tree at one path in the run's own directory,
+/// the second build in the first's target directory. Each build reads its own tree at that path
+/// while it's measured, and the directory is gone after. `--control` builds the tree twice there,
+/// and a rebuild that moves voids the run.
 #[test]
-fn micro_ab_builds_in_one_path_that_lives_through_measuring() {
+fn micro_ab_builds_at_one_path_and_each_build_reads_its_own_tree() {
     let bench = Bench::new("micro-ab-build");
     let control = bench.scratch.join("cargo");
     fake_cargo(&control);
     fs::write(control.join("example.sh"), EXAMPLE).unwrap();
     let repo = init_repo(&bench.scratch.join("repo"));
-    commit(&repo, &[("corpus", ""), ("slopes", "fast:10:1000")]);
+    let base = commit(&repo, &[("slopes", "fast:10:1000")]);
     write(&repo, &[("slopes", "fast:12:1000")]);
     let common = [
         "ab",
@@ -373,10 +369,11 @@ fn micro_ab_builds_in_one_path_that_lives_through_measuring() {
         bench.run(&repo, &args, &[])
     };
     let done = succeeded(&run(&["--base", "HEAD"]));
-    assert_eq!(done["arms"][0]["compare"]["median"], 20.0);
-    for left in [".bench-src", ".bench-src-held"] {
-        assert!(!repo.join(left).exists(), "{left} left behind");
-    }
+    let arm = &done["arms"][0];
+    assert_eq!(arm["builds"]["A"]["reads"], json!([10.0, 10.0]));
+    assert_eq!(arm["builds"]["B"]["reads"], json!([12.0, 12.0]));
+    assert_eq!(arm["compare"]["median"], 20.0);
+    assert_eq!(done["builds"][0], base);
     assert_eq!(succeeded(&run(&["--control"]))["control"], true);
     fs::write(control.join("drift"), "").unwrap();
     let moved = run(&["--control"]);
@@ -387,24 +384,17 @@ fn micro_ab_builds_in_one_path_that_lives_through_measuring() {
         "the control moved past its noise floor: the run is void"
     );
     assert_eq!(failure["run"]["control"], false);
-    let calls = fs::read_to_string(control.join("calls")).unwrap();
-    assert_eq!(
-        calls.matches("clean --release -p pkg").count(),
-        2,
-        "{calls}"
-    );
     let dirs = fs::read_to_string(control.join("build-dirs")).unwrap();
-    let (paths, found): (Vec<&str>, Vec<&str>) = dirs
+    let builds: Vec<(&str, &str)> = dirs
         .lines()
         .map(|line| line.rsplit_once(' ').unwrap())
-        .unzip();
-    assert!(
-        paths.iter().all(|path| path.ends_with("/.bench-src")),
-        "{dirs}"
-    );
-    assert_eq!(
-        found,
-        ["fresh", "kept", "fresh", "kept", "fresh", "kept"],
-        "{dirs}"
-    );
+        .collect();
+    let tmp = temporary(&bench.scratch.join("lock"));
+    assert_eq!(builds.len(), 6, "{dirs}");
+    for run in builds.chunks(2) {
+        assert_eq!((run[0].1, run[1].1), ("fresh", "kept"), "{dirs}");
+        assert_eq!(run[0].0, run[1].0, "{dirs}");
+        assert!(Path::new(run[0].0).starts_with(&tmp), "{dirs}");
+    }
+    assert_eq!(names(&tmp), Vec::<String>::new());
 }

@@ -22,33 +22,41 @@ use cargo_bench_harness::host;
 use cargo_bench_harness::lock::FileLock;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
+use tempfile::TempDir;
 
 /// Every commit's time, older than any build, so a kept archive time would look stale.
 pub const OLD: &str = "2001-01-01T00:00:00Z";
 
 /// A directory of one test's own, removed when it drops.
-pub struct Scratch(PathBuf);
+pub struct Scratch(TempDir);
 
 impl Scratch {
-    /// A fresh directory named for `test` and this process.
+    /// A new directory named for `test`.
     pub fn new(test: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("cargo-bench-harness-{test}-{}", std::process::id()));
-        fs::remove_dir_all(&dir).ok();
-        fs::create_dir_all(&dir).expect("make the scratch dir");
-        Self(dir.canonicalize().expect("the scratch dir's real path"))
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .expect("the temp dir's real path");
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("cargo-bench-harness-{test}-"))
+            .tempdir_in(parent);
+        Self(dir.expect("make the scratch dir"))
     }
 
     /// `name` inside it.
     pub fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
+        self.0.path().join(name)
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).ok();
-    }
+/// The names in `dir`, sorted.
+pub fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("read the directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 /// The first CPU this process may run on that a run may be pinned to, since a lease or a container
@@ -200,9 +208,9 @@ pub fn path_with(dirs: &[&Path]) -> String {
 /// `cargo install`, each call's arguments are appended to `calls`, and `install-pwd` holds where
 /// the last install ran. `bench` writes an "executable" holding the `GUNGRAUN_RUNNER` it saw, as
 /// gungraun's `option_env!` would bake it in. `build` makes an example from the `example.sh`
-/// template, the tree's `slopes` and the build number when `drift` exists, and appends to
-/// `build-dirs` where it ran and whether a `target` was there. `clean` only records its call. With
-/// `hangs` there, every call runs until it's killed.
+/// template and the build number when `drift` exists, in `CARGO_TARGET_DIR`, and appends to
+/// `build-dirs` where it ran and whether that directory was there. With `hangs` there, every call
+/// runs until it's killed.
 pub fn fake_cargo(dir: &Path) -> PathBuf {
     let control = dir.display();
     script(
@@ -240,15 +248,14 @@ case "$1" in
     echo "$builds" > "{control}/builds"
     drift=0
     if [ -f "{control}/drift" ]; then drift=$builds; fi
-    if [ -d target ]; then found=kept; else found=fresh; fi
+    target=${{CARGO_TARGET_DIR-$PWD/target}}
+    if [ -d "$target" ]; then found=kept; else found=fresh; fi
     echo "$PWD $found" >> "{control}/build-dirs"
-    exe="$PWD/target/release/examples/$example"
+    exe="$target/release/examples/$example"
     mkdir -p "$(dirname "$exe")"
-    sed -e "s|@TREE@|$PWD|" -e "s|@SLOPES@|$(cat "$PWD/slopes")|" -e "s|@DRIFT@|$drift|" \
-      "{control}/example.sh" > "$exe"
+    sed -e "s|@TREE@|$PWD|" -e "s|@DRIFT@|$drift|" "{control}/example.sh" > "$exe"
     chmod +x "$exe"
     artifact "$example" "$exe" ;;
-  clean) ;;
   *) exit 1 ;;
 esac
 "#
@@ -317,15 +324,23 @@ pub fn take(path: &Path, wait: Duration) -> Result<FileLock, Error> {
     FileLock::acquire(path, wait, &Interrupt::default(), &|_| {})
 }
 
-/// The binary in `cwd` with `args`, printing JSON, its host lock at `lock`.
+/// The binary in `cwd` with `args`, printing JSON, its host lock at `lock` and its temporary
+/// directory beside that.
 pub fn binary(cwd: &Path, lock: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-bench-harness"));
+    fs::create_dir_all(temporary(lock)).expect("make the temporary directory");
     command
         .current_dir(cwd)
         .args(["bench-harness", "-o", "json"])
         .args(args)
+        .env("TMPDIR", temporary(lock))
         .env(cargo_bench_harness::lock::LOCK_ENV, lock);
     command
+}
+
+/// The temporary directory of a [`binary`] whose lock is at `lock`.
+pub fn temporary(lock: &Path) -> PathBuf {
+    lock.with_extension("tmp")
 }
 
 /// The JSON a command wrote to stdout.
@@ -365,14 +380,4 @@ pub fn interrupt(child: Child) {
         String::from_utf8_lossy(&ended.stderr)
     );
     assert_eq!(json_of(&ended)["error_type"], "interrupted");
-}
-
-/// Every `.bench-src*` directory left in `repo`.
-pub fn leftovers(repo: &Path) -> Vec<String> {
-    fs::read_dir(repo)
-        .expect("read the repo")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(".bench-src"))
-        .collect()
 }

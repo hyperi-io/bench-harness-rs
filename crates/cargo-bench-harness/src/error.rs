@@ -28,8 +28,7 @@ pub enum Error {
     /// perf may not count here.
     #[error("{0}")]
     Permission(String),
-    /// Another run held the host or the checkout past `--lock-wait`, or `--out` holds something
-    /// else.
+    /// Another run held the host past `--lock-wait`, or `--out` holds something else.
     #[error("{0}")]
     Conflict(String),
     /// A signal stopped it after its children were killed: its number.

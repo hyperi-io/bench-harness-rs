@@ -11,8 +11,7 @@
 use std::fs;
 
 use cargo_bench_harness::cargo::Version;
-use cargo_bench_harness::group::Interrupt;
-use cargo_bench_harness::runner::{Install, RUNNER, runner_path};
+use cargo_bench_harness::runner::{RUNNER, install, runner_path};
 
 use crate::common::{Scratch, fake_cargo, script, tools, write};
 
@@ -40,14 +39,10 @@ fn a_runner_installs_once_a_version_and_is_copied() {
             let body = format!("echo \"gungraun-runner {installed}\"\n");
             script(&runner_path(&cargo_home, &version), &body);
         }
-        let install = Install {
-            cargo: &cargo,
-            cargo_home: &cargo_home,
-            home: &home,
-            interrupt: &Interrupt::default(),
-        };
+        let mut tools = tools(Some(cargo), &cargo_home);
+        tools.home.clone_from(&home);
         let beside = scratch.join("beside");
-        let got = install.runner(&version, &beside);
+        let got = install(&tools, &version, &scratch.join("target"), &beside);
         assert_eq!(got.is_ok(), ok, "{name}: {got:?}");
         assert_eq!(beside.join(RUNNER).is_file(), ok, "{name}");
         let calls = fs::read_to_string(control.join("calls")).unwrap_or_default();
@@ -68,9 +63,9 @@ fn a_runner_installs_once_a_version_and_is_copied() {
     }
 }
 
-/// The real `cargo` names an example's package and the executable it built.
+/// The real `cargo` builds an example where it's told and names the executable.
 #[test]
-fn an_example_is_found_and_built_by_the_real_cargo() {
+fn an_example_is_built_by_the_real_cargo() {
     let scratch = Scratch::new("real-example");
     let tree = scratch.join("tree");
     write(
@@ -84,13 +79,12 @@ fn an_example_is_found_and_built_by_the_real_cargo() {
             ("examples/instr_demo.rs", "fn main() {}\n"),
         ],
     );
-    let tools = tools(None, &scratch.join("h"));
-    let cargo = tools.cargo_in(&tree);
-    assert_eq!(cargo.example_package("instr_demo"), Ok("demo".to_owned()));
-    let why = cargo.example_package("demo").expect_err("a library");
-    assert_eq!(why.to_string(), "no package has example demo");
+    let (tools, target) = (tools(None, &scratch.join("h")), scratch.join("target"));
+    let cargo = tools.cargo_in(&tree, Some(&target));
     let exe = cargo
         .example_build(Some("demo"), "instr_demo", None)
         .expect("an example");
     assert!(exe.is_file(), "{}", exe.display());
+    assert!(exe.starts_with(&target), "{}", exe.display());
+    assert!(!tree.join("target").exists());
 }

@@ -15,9 +15,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cargo::{Cargo, Version};
+use crate::bundle::Tools;
+use crate::cargo::Version;
 use crate::error::{Error, at};
-use crate::group::Interrupt;
 
 /// The runner's binary and package name.
 pub const RUNNER: &str = "gungraun-runner";
@@ -55,47 +55,35 @@ fn is_version(binary: &Path, version: &Version) -> bool {
         })
 }
 
-/// Where cargo lives and works when it installs a runner.
-#[derive(Clone, Copy, Debug)]
-pub struct Install<'a> {
-    /// `cargo`.
-    pub cargo: &'a Path,
-    /// `$CARGO_HOME`.
-    pub cargo_home: &'a Path,
-    /// The directory `cargo install` runs from, so no project's toolchain file picks the toolchain.
-    pub home: &'a Path,
-    /// The signal that stops it.
-    pub interrupt: &'a Interrupt,
-}
-
-impl Install<'_> {
-    /// Copies runner `version` into `dir`, installing it first when it isn't there.
-    ///
-    /// # Errors
-    ///
-    /// The install fails, or the copy does.
-    pub fn runner(&self, version: &Version, dir: &Path) -> Result<(), Error> {
-        let binary = runner_path(self.cargo_home, version);
+/// Copies runner `version` into `dir`, installing it first when it isn't there.
+///
+/// `cargo install` runs from the home directory, so no project's toolchain file picks the
+/// toolchain, and it builds in `target`.
+///
+/// # Errors
+///
+/// The install fails, or the copy does.
+pub fn install(tools: &Tools, version: &Version, target: &Path, dir: &Path) -> Result<(), Error> {
+    let binary = runner_path(&tools.cargo_home, version);
+    if !is_version(&binary, version) {
+        let root = tools.cargo_home.join(RUNNER).join(version.to_string());
+        tools.cargo_in(&tools.home, Some(target)).run(&[
+            "install",
+            RUNNER,
+            "--version",
+            &version.to_string(),
+            "--locked",
+            "--root",
+            &root.to_string_lossy(),
+        ])?;
         if !is_version(&binary, version) {
-            let root = self.cargo_home.join(RUNNER).join(version.to_string());
-            Cargo::new(self.cargo, self.home, self.interrupt).run(&[
-                "install",
-                RUNNER,
-                "--version",
-                &version.to_string(),
-                "--locked",
-                "--root",
-                &root.to_string_lossy(),
-            ])?;
-            if !is_version(&binary, version) {
-                return Err(Error::Failed(format!(
-                    "{} isn't {RUNNER} {version} after its install",
-                    binary.display()
-                )));
-            }
+            return Err(Error::Failed(format!(
+                "{} isn't {RUNNER} {version} after its install",
+                binary.display()
+            )));
         }
-        fs::create_dir_all(dir).map_err(at(dir))?;
-        fs::copy(&binary, dir.join(RUNNER)).map_err(at(&binary))?;
-        Ok(())
     }
+    fs::create_dir_all(dir).map_err(at(dir))?;
+    fs::copy(&binary, dir.join(RUNNER)).map_err(at(&binary))?;
+    Ok(())
 }

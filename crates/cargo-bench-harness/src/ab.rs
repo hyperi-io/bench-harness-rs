@@ -10,65 +10,27 @@
 //! pair, measured in ABBA blocks under the host lock and judged arm by arm.
 //!
 //! Exploratory mode never writes `performance.tsv` and never reads a committed baseline. Each run
-//! writes its own directory, `runs/<run_id>/`, beside the bundle.
+//! writes a new directory of its own, `runs/<run_id>/`, in `--out` or the bundle.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bench_harness::verdict::{ABBA, NEAR_FLOOR};
 use serde_json::{Value, json};
 
-use crate::block::{self, Block, Source};
-use crate::bundle::open::{self, Target};
-use crate::bundle::sums::copy_tree;
-use crate::bundle::{FLOOR_SIDES, RECHECK_SIDES, SIDES};
-use crate::error::{Error, at};
+use crate::block::{self, Block, FileName, Source};
+use crate::bundle::open::{self, Target, place};
+use crate::bundle::{FLOOR_SIDES, RECHECK_SIDES, SIDES, name_of};
+use crate::error::Error;
 use crate::group::Interrupt;
 use crate::host::{Plan, Session};
 use crate::record::Name;
 use crate::run::compare::{self, Context, Outcome};
-use crate::run::output::{self, run_id};
+use crate::run::output::{self, run_dir};
 use crate::run::proof::{Proof, proof};
 use crate::run::{ColdPlan, Invocations, Reads, read_all, read_log, select};
 use crate::runner::RUNNER;
-
-/// The longest side name, which every side's directory in a run is padded to.
-const SIDE_WIDTH: usize = RECHECK_SIDES[0].len();
-
-/// One run's directory a side, their paths all of one length, removed when the run ends.
-///
-/// The counted process puts the paths of its fixtures and its rows file on the heap, so a path one
-/// byte longer moves its later allocations. One build read up to 2.2% apart as `before` and as
-/// `after`, and the same under two names of one length.
-#[derive(Debug)]
-struct SideDirs(PathBuf);
-
-impl SideDirs {
-    fn of(&self, side: &str) -> PathBuf {
-        self.0.join(format!("{side:-<SIDE_WIDTH$}"))
-    }
-
-    /// Homes `target` in its own directory, a bundle side's fixtures copied there. A prebuilt pair
-    /// reads one fixtures directory, so both its sides already see one path.
-    fn move_in(&self, target: &mut Target) -> Result<(), Error> {
-        let dir = self.of(&target.side);
-        target.home = dir.join("home");
-        if target.manifest.is_some() {
-            let copy = dir.join("fixtures");
-            copy_tree(&target.fixtures, &copy).map_err(at(&target.fixtures))?;
-            target.fixtures = copy;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SideDirs {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).ok();
-    }
-}
 
 /// How a run measures.
 #[derive(Clone, Debug, PartialEq)]
@@ -107,16 +69,13 @@ pub fn measure(
     progress: &dyn Fn(&str),
     interrupt: &Interrupt,
 ) -> Result<Report, Error> {
-    let started = jiff::Timestamp::now();
-    let id = run_id(started);
-    let dir = out.join("runs").join(&id);
     let session = Session::open(how.lock_wait, &how.plan, interrupt, progress)?;
-    let dirs = SideDirs(dir.join("sides"));
-    let mut sides: BTreeMap<String, Target> = BTreeMap::new();
-    for mut target in targets {
-        dirs.move_in(&mut target)?;
-        sides.insert(target.side.clone(), target);
-    }
+    let started = jiff::Timestamp::now();
+    let dir = run_dir(out, started)?;
+    let sides: BTreeMap<String, Target> = targets
+        .into_iter()
+        .map(|target| (target.side.clone(), target))
+        .collect();
     let after = sides
         .get(SIDES[1])
         .cloned()
@@ -181,7 +140,7 @@ pub fn measure(
             .collect()
     };
     let record = json!({
-        "run_id": id,
+        "run_id": name_of(&dir),
         "job_id": std::env::var("HYPERI_JOB_ID").ok(),
         "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "mode": "exploratory",
@@ -209,18 +168,19 @@ pub fn measure(
     })
 }
 
-/// Measures the bundle at `bundle` and writes the run under `bundle/runs/`.
+/// Measures the bundle at `bundle`, in the run's own directory `work`, and writes the run under
+/// `out/runs/`.
 ///
 /// # Errors
 ///
 /// The bundle is missing or fails its checks, or as [`measure`].
 pub fn run_bundle(
-    bundle: &Path,
+    (bundle, work, out): (&Path, &Path, &Path),
     how: &Measure,
     progress: &dyn Fn(&str),
     interrupt: &Interrupt,
 ) -> Result<Report, Error> {
-    measure(open::open(bundle)?, bundle, how, progress, interrupt)
+    measure(open::open(bundle, work)?, out, how, progress, interrupt)
 }
 
 /// A prebuilt pair.
@@ -237,19 +197,18 @@ pub struct Prebuilt {
     /// The harness's proof bench, else the run is unconfirmed.
     pub proof: Option<PathBuf>,
     /// The bench target's name, the source its rows come from.
-    pub source: String,
+    pub source: FileName,
     /// The repo the pair was built from, its workspace root.
     pub repo: PathBuf,
 }
 
 impl Prebuilt {
-    /// The pair's two sides, an empty corpus made under `out` for a repo with no fixtures.
+    /// The pair's two sides, for a run in its own directory `work`.
     ///
     /// # Errors
     ///
-    /// No runner, an empty source name, a `bench:` block that doesn't parse, or a fixtures directory
-    /// that can't be made.
-    pub fn targets(&self, out: &Path) -> Result<Vec<Target>, Error> {
+    /// No runner, a `bench:` block that doesn't parse, or fixtures that can't be copied.
+    pub fn targets(&self, work: &Path) -> Result<Vec<Target>, Error> {
         let on_path = || {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .map(|dir| dir.join(RUNNER))
@@ -261,14 +220,12 @@ impl Prebuilt {
             .or_else(on_path)
             .ok_or_else(|| format!("no {RUNNER}: pass --runner or put one on PATH"))?;
         let own = block::load(&self.repo)?;
-        let fixtures = match (&self.fixtures, &own) {
-            (Some(fixtures), _) => fixtures.clone(),
-            (None, Some(own)) if !own.fixtures.is_empty() => self.repo.join(&own.fixtures),
-            _ => out.join("corpus"),
-        };
-        fs::create_dir_all(&fixtures).map_err(at(&fixtures))?;
-        let target = Name::try_from(self.source.clone())
-            .map_err(|why| Error::Usage(format!("--bench {why}")))?;
+        let from_block = |own: &Block| self.repo.join(&own.fixtures);
+        let fixtures = self.fixtures.clone().or_else(|| {
+            own.as_ref()
+                .filter(|own| !own.fixtures.is_empty())
+                .map(from_block)
+        });
         let block = Block {
             version: 1,
             profile: String::new(),
@@ -276,24 +233,29 @@ impl Prebuilt {
             control_arm: own.map_or_default(|own| own.control_arm),
             sources: vec![Source::Gungraun {
                 name: None,
-                package: target.clone(),
-                target,
+                package: Name::try_from(self.source.to_string()).map_err(str::to_owned)?,
+                target: self.source.clone(),
                 features: Vec::new(),
                 default_features: true,
             }],
         };
-        let side = |(side, exe): (&str, &PathBuf)| Target {
-            side: side.to_owned(),
-            block: block.clone(),
-            manifest: None,
-            bins: BTreeMap::from([(self.source.clone(), exe.clone())]),
-            proof: self.proof.clone(),
-            runner: runner.clone(),
-            fixtures: fixtures.clone(),
-            root: self.repo.clone(),
-            home: out.to_path_buf(),
-        };
-        let exes = [&self.exe, &self.against];
-        Ok(SIDES.into_iter().zip(exes).map(side).collect())
+        SIDES
+            .into_iter()
+            .zip([&self.exe, &self.against])
+            .map(|(side, exe)| {
+                let (home, fixtures) = place(work, side, fixtures.as_deref())?;
+                Ok(Target {
+                    side: side.to_owned(),
+                    block: block.clone(),
+                    manifest: None,
+                    bins: BTreeMap::from([(self.source.to_string(), exe.clone())]),
+                    proof: self.proof.clone(),
+                    runner: runner.clone(),
+                    fixtures,
+                    root: self.repo.clone(),
+                    home,
+                })
+            })
+            .collect()
     }
 }

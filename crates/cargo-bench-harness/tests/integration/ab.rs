@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::common::{
-    MARKER_BUILD, Scratch, a_cpu, binary, command_block, harness_commit, init_repo, json_of,
-    script, side_commit, succeeded,
+    MARKER_BUILD, Scratch, a_cpu, binary, command_block, harness_commit, init_repo, json_of, names,
+    script, side_commit, succeeded, temporary,
 };
 
 /// One stand-in arm: its id, key, one operation's count, and extra inventory and observed fields.
@@ -226,9 +226,9 @@ fn every_side_reads_its_fixtures_at_a_path_of_one_length() {
     assert_eq!(fixtures, [one, two, two, one, one, one]);
     let lengths: BTreeSet<usize> = paths.iter().map(|path| path.len()).collect();
     assert_eq!((paths.len(), lengths.len()), (4, 1), "{paths:?}");
-    for path in paths {
-        assert!(!Path::new(path).exists(), "{path} outlived the run");
-    }
+    let tmp = temporary(&scratch.join("lock"));
+    assert!(paths.iter().all(|path| Path::new(path).starts_with(&tmp)));
+    assert_eq!(names(&tmp), Vec::<String>::new());
 }
 
 /// A prebuilt pair, `--exe` the base and `--against` the head as `w_ab.py` takes them, reads
