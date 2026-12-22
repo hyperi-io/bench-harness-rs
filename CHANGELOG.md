@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.2.0](https://github.com/hyperi-io/bench-harness-rs/compare/v0.1.0...v0.2.0) (2026-12-22)
+
+### Features
+
+* add the cargo bench-harness command ([f5615fb](https://github.com/hyperi-io/bench-harness-rs/commit/f5615fb805a00ff761af32388926f14d42093d1a))
+
 ## 0.1.0 (2026-12-19)
 
 ### Bug Fixes
