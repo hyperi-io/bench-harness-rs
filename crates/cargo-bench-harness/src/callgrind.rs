@@ -271,7 +271,8 @@ pub fn cut_hash(name: &str) -> &str {
 }
 
 /// Where the source root a build writes ends, when the path names from `at` open one: a bundle's
-/// or `w_ab.py`'s build directory, a registry crate or the standard library.
+/// or `w_ab.py`'s build directory, a registry crate, cargo's checkout of a git one, or the standard
+/// library, at `/rustc/<commit>/` or the toolchain's `lib/rustlib/src/rust/` where it's installed.
 fn source_root_end(parts: &[&str], at: usize) -> Option<usize> {
     let next = |ahead: usize| parts.get(at + ahead).copied();
     let end = match parts[at] {
@@ -285,6 +286,8 @@ fn source_root_end(parts: &[&str], at: usize) -> Option<usize> {
         "registry" if next(1) == Some("src") && next(2).is_some_and(|name| !name.is_empty()) => {
             at + 3
         }
+        "git" if next(1) == Some("checkouts") => at + 2,
+        "rustlib" if next(1) == Some("src") && next(2) == Some("rust") => at + 3,
         "rustc"
             if next(1).is_some_and(|hash| {
                 !hash.is_empty() && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -298,14 +301,12 @@ fn source_root_end(parts: &[&str], at: usize) -> Option<usize> {
 }
 
 /// Whether `path` is Rust the build compiled, so has line tables only when the build gives them:
-/// a `.rs` file outside the standard library, which ships with its own. The library's paths are
-/// `/rustc/<commit>/`, or the toolchain's `lib/rustlib/src/rust/` where its source is installed.
+/// a `.rs` file outside the standard library, which ships with its own.
 fn built_rust(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
-    let std = parts
-        .windows(3)
-        .any(|three| three == ["rustlib", "src", "rust"])
-        || (1..parts.len()).any(|at| parts[at] == "rustc" && source_root_end(&parts, at).is_some());
+    let std = (1..parts.len()).any(|at| {
+        matches!(parts[at], "rustc" | "rustlib") && source_root_end(&parts, at).is_some()
+    });
     Path::new(path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
@@ -313,7 +314,8 @@ fn built_rust(path: &str) -> bool {
 }
 
 /// A source path without the directory its build ran in: cut after the last source root in it,
-/// then without `root/`, as `w_ab.py` cuts it.
+/// then without `root/`. `w_ab.py` leaves an installed standard library's path and a git checkout's
+/// whole.
 #[must_use]
 pub fn shorten(path: &str, root: &str) -> String {
     let parts: Vec<&str> = path.split('/').collect();
@@ -1151,6 +1153,15 @@ mod tests {
                 "/rustc/0123abcd/library/core/src/slice/mod.rs",
                 "library/core/src/slice/mod.rs",
             ),
+            (
+                "/home/u/.rustup/toolchains/stable/lib/rustlib/src/rust/library/core/src/hint.rs",
+                "library/core/src/hint.rs",
+            ),
+            (
+                "/home/u/.cargo/git/checkouts/bench-harness-rs-b4ae/2ad1e7d/crates/a/src/lib.rs",
+                "bench-harness-rs-b4ae/2ad1e7d/crates/a/src/lib.rs",
+            ),
+            ("/x/git/a/lib.rs", "/x/git/a/lib.rs"),
             ("/work/grippo-rs/crates/a/src/lib.rs", "crates/a/src/lib.rs"),
             ("./elf/./elf/dl-catch.c", "./elf/./elf/dl-catch.c"),
             (
