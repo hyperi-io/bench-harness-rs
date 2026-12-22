@@ -404,6 +404,9 @@ pub fn compare_arm(
     };
     let mut whole = Line::new(id, kind, &status);
     whole.counts = instructions;
+    whole.insensitive = [&before_meta, &after_meta]
+        .iter()
+        .all(|meta| meta.get("interference_sensitive") == Some(&Value::Bool(false)));
     whole.n = text(after_meta.get("n"));
     whole.noise_floor = pct(floors.gate);
     whole.build_floor = pct(floors.build);
@@ -606,7 +609,6 @@ pub fn compare_arm(
                 replay: is_net.then_some(&replay[..]),
                 predating: &predating,
                 sink_only: sink_ids.contains(id),
-                instructions,
             });
         }
         let judged = !line.verdict.is_empty()

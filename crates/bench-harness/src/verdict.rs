@@ -790,6 +790,23 @@ pub struct TickCheck {
     pub light: Vec<Side>,
     /// A pinned CPU has no SMT sibling, so its check was skipped.
     pub no_sibling: bool,
+    /// A read too short for its CPU time on an arm [`TickCheck::insensitive`] exempts.
+    pub void: Vec<Side>,
+}
+
+impl TickCheck {
+    /// The check on an instruction count that interference can't move: a short read voids the CPU
+    /// time alone, and a busy sibling voids nothing.
+    #[must_use]
+    pub fn insensitive(self) -> Self {
+        Self {
+            unread: self.unread,
+            unsampled: self.unsampled,
+            no_sibling: self.no_sibling,
+            void: self.short,
+            ..Self::default()
+        }
+    }
 }
 
 /// What each side's reads show on their pinned CPUs.
@@ -923,6 +940,9 @@ pub fn tick_rules(own: &TickCheck, replay: Option<&TickCheck>, sink_only: bool) 
     if no_sibling {
         notes.push("sibling check skipped: no SMT sibling".to_owned());
     }
+    if !own.void.is_empty() {
+        notes.push("short read: CPU-time void".to_owned());
+    }
     TickRules {
         reason: (!reasons.is_empty())
             .then(|| format!("inconclusive ({}, rerun)", reasons.join("; "))),
@@ -993,8 +1013,6 @@ pub struct ArmTicks<'a> {
     pub predating: &'a [Side],
     /// The arm is another arm's sink-only arm.
     pub sink_only: bool,
-    /// The row's metric counts instructions.
-    pub instructions: bool,
 }
 
 /// What a comparison table holds of one row, each number as the text it prints.
@@ -1012,6 +1030,9 @@ pub struct Line {
     /// The row counts instructions, so a whole or sink row's noise floor reads as at least
     /// [`COUNT_FLOOR`] wherever a rule compares with it.
     pub counts: bool,
+    /// Both sides declare the arm `interference_sensitive: false`, so [`TickCheck::insensitive`]
+    /// holds for its instruction count.
+    pub insensitive: bool,
     /// The arm's iterations.
     pub n: String,
     /// The before reads' median, to one place.
@@ -1110,6 +1131,16 @@ impl Line {
         }
     }
 
+    /// What `reads` show on their pinned CPUs, as the row's arm and metric take it.
+    fn ticks_of(&self, reads: &[(Side, &[ReadCpus])]) -> TickCheck {
+        let found = check_ticks(reads);
+        if self.insensitive && self.counts {
+            found.insensitive()
+        } else {
+            found
+        }
+    }
+
     /// The tick and host rules on the row. A side whose harness predates `cpus` is left out of the
     /// tick checks, and a row read there that doesn't count instructions isn't judged. An unreadable
     /// or missing host makes the row inconclusive whatever the ticks show. Returns whether the
@@ -1134,9 +1165,9 @@ impl Line {
                 .filter(|(side, _)| !old.contains(side))
                 .copied()
                 .collect();
-            check_ticks(&kept)
+            self.ticks_of(&kept)
         });
-        let mut rules = tick_rules(&check_ticks(&own), replay.as_ref(), ticks.sink_only);
+        let mut rules = tick_rules(&self.ticks_of(&own), replay.as_ref(), ticks.sink_only);
         if !old.is_empty() {
             rules.notes.insert(
                 0,
@@ -1153,7 +1184,7 @@ impl Line {
             self.verdict.push_str(rules.provisional);
             left = true;
         }
-        if !old.is_empty() && !ticks.instructions {
+        if !old.is_empty() && !self.counts {
             "not judged (no tick data: harness predates cpus)".clone_into(&mut self.verdict);
             left = false;
         }
@@ -1226,10 +1257,10 @@ impl Line {
             }
         };
         self.recheck_delta_pct = pct(Some(deltas.median()));
-        let own = check_ticks(&[(Side::Before, reads.cpus[0]), (Side::After, reads.cpus[1])]);
+        let own = self.ticks_of(&[(Side::Before, reads.cpus[0]), (Side::After, reads.cpus[1])]);
         let sink = reads
             .sink_cpus
-            .map(|[before, after]| check_ticks(&[(Side::Before, before), (Side::After, after)]));
+            .map(|[before, after]| self.ticks_of(&[(Side::Before, before), (Side::After, after)]));
         let rules = tick_rules(&own, sink.as_ref(), self.kind == RowKind::Sink);
         if let Some(reason) = rules.reason {
             self.verdict = reason.replacen("inconclusive (", "inconclusive (recheck: ", 1);
@@ -2176,7 +2207,7 @@ mod tests {
                 (old_before, "pass", false),
             ),
         ];
-        for (before, after, predating, instructions, light, (status, verdict, left)) in cases {
+        for (before, after, predating, counts, light, (status, verdict, left)) in cases {
             let hosts = |reads: &[ReadCpus]| {
                 if reads[0].as_ref().is_some_and(|c| !c.is_empty()) {
                     &hosted[..]
@@ -2203,9 +2234,9 @@ mod tests {
                 replay: light.then_some(&replay[..]),
                 predating,
                 sink_only: false,
-                instructions,
             };
             let mut line = judged(&[100.0; 2], &[100.0; 2], Some(0.0), None);
+            line.counts = counts;
             let got_left = line.apply_ticks(&ticks);
             assert_eq!(
                 (line.status.as_str(), line.verdict.as_str(), got_left),
@@ -2225,13 +2256,50 @@ mod tests {
             replay: None,
             predating: &[],
             sink_only: false,
-            instructions: true,
         };
         assert!(!line.apply_ticks(&ticks));
         assert_eq!(
             line.verdict,
             "inconclusive (host unreadable (kernel) on after)"
         );
+    }
+
+    /// An arm interference can't move keeps its count's verdict through a short read and a busy
+    /// sibling, its sink-only arm's included. Its timing doesn't.
+    #[test]
+    fn a_short_or_busy_read_leaves_an_insensitive_arms_count_judged() {
+        let (disturbed, still) = ([cpu(150, Some(9), Some(1))], [quiet()]);
+        let hosts = [host(&[])];
+        let sides = [Side::Before, Side::After].map(|side| SideReads {
+            side,
+            cpus: &disturbed,
+            hosts: &hosts,
+        });
+        let replay: [(Side, &[ReadCpus]); 2] = [(Side::Before, &disturbed), (Side::After, &still)];
+        let ticks = ArmTicks {
+            sides: &sides,
+            replay: Some(&replay),
+            predating: &[],
+            sink_only: false,
+        };
+        let void = "inconclusive (a read under 200 ticks on before and after, raise N to span 400; \
+                    sibling busy on before and after; sink arm sibling busy on before, rerun)";
+        for (insensitive, counts, status, verdict) in [
+            (true, true, "ok (short read: CPU-time void)", "pass"),
+            (true, false, "ok", void),
+            (false, true, "ok", void),
+        ] {
+            let mut line = Line {
+                counts,
+                insensitive,
+                ..judged(&[100.0; 2], &[100.0; 2], Some(0.0), None)
+            };
+            assert!(!line.apply_ticks(&ticks));
+            assert_eq!(
+                (line.status.as_str(), line.verdict.as_str()),
+                (status, verdict)
+            );
+        }
     }
 
     #[test]
@@ -2350,6 +2418,13 @@ mod tests {
             cpus: [&unread, &busy],
             sink_cpus: None,
         };
+        let mut exempt = Line {
+            counts: true,
+            insensitive: true,
+            ..near()
+        };
+        exempt.recheck(&reads, 2.0);
+        assert_eq!(exempt.verdict, "owner's call");
         noisy.recheck(&reads, 2.0);
         assert_eq!(
             noisy.verdict,

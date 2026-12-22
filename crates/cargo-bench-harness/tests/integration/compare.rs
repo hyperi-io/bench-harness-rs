@@ -143,6 +143,29 @@ fn a_whole_row_is_judged_and_an_arm_pending_its_digest_on_both_sides_is_provisio
     assert_eq!(outcome.failed, 0);
 }
 
+/// Only an arm both sides declare insensitive to interference keeps its verdict through a short read.
+#[test]
+fn a_short_read_is_judged_only_when_both_sides_declare_the_arm_insensitive() {
+    let insensitive = json!({"interference_sensitive": false});
+    let cases = [
+        (&insensitive, &insensitive, true),
+        (&json!({}), &insensitive, false),
+        (&insensitive, &json!({}), false),
+    ];
+    for (before, after, stands_up) in cases {
+        let [before, after] = [before, after].map(|meta| {
+            let mut taken = side(&[("W1/a", &[1000.0, 1000.0], meta.clone())]);
+            for cpus in taken.ticks.values_mut().flatten().flatten() {
+                cpus[0]["interval_ticks"] = json!(3);
+            }
+            taken
+        });
+        let outcome = judged(before, after, &ColdPlan::default(), &stands());
+        let got = &rows(&outcome)[0];
+        assert_eq!(got.2 == "pass", stands_up, "{got:?}");
+    }
+}
+
 /// A net row needs the call schedule on both sides, alike, and an arm whose own work the replay
 /// matches gets no net verdict, its whole row still judged.
 #[test]
