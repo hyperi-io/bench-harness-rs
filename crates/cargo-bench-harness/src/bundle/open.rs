@@ -21,7 +21,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::sums::check_sums;
+use super::sums::{check_sums, copy_tree};
 use super::{
     BundleError, FLOOR_SIDES, MANIFEST, PROOF, RECHECK_SIDES, SIDES, missing_lock, name_of,
 };
@@ -30,6 +30,49 @@ use crate::runner::{RUNNER, RUNNER_ENV};
 
 /// Where a bench reads its fixtures from.
 pub const FIXTURES_ENV: &str = "BENCH_FIXTURES";
+
+/// The longest side name, which every side's directory in a run is padded to.
+const SIDE_WIDTH: usize = RECHECK_SIDES[0].len();
+
+/// One run's directory a side, their paths all of one length, removed when the run ends.
+///
+/// The counted process puts the paths of its fixtures and its rows file on the heap, so a path one
+/// byte longer moves its later allocations. One build read up to 2.2% apart as `before` and as
+/// `after`, and the same under two names of one length.
+#[derive(Debug)]
+pub struct SideDirs(PathBuf);
+
+impl SideDirs {
+    /// Directories under `root`, emptied of what a killed run left.
+    #[must_use]
+    pub fn new(root: PathBuf) -> Self {
+        fs::remove_dir_all(&root).ok();
+        Self(root)
+    }
+
+    /// `side`'s directory.
+    #[must_use]
+    pub fn of(&self, side: &str) -> PathBuf {
+        self.0.join(format!("{side:-<SIDE_WIDTH$}"))
+    }
+
+    /// Copies `side`'s fixtures at `from` into its directory, and returns where.
+    ///
+    /// # Errors
+    ///
+    /// A file can't be copied.
+    pub fn fixtures(&self, side: &str, from: &Path) -> io::Result<PathBuf> {
+        let to = self.of(side).join("fixtures");
+        copy_tree(from, &to)?;
+        Ok(to)
+    }
+}
+
+impl Drop for SideDirs {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
 
 /// The tool gungraun runs a bench under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

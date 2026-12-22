@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use simplematch::{DoWild, Options};
 
-use crate::bundle::open::{OpenSide, Tool, gungraun_command};
+use crate::bundle::open::{FIXTURES_ENV, OpenSide, Tool, gungraun_command};
 use crate::bundle::{PROOF, name_of};
 use crate::cargo::{self, LOCK, tail};
 use crate::group::{Ended, Interrupt, run_group};
@@ -695,6 +695,7 @@ pub fn run_side(
             let mut command = open
                 .command(name)
                 .map_err(|why| format!("{}/{name}: {why}", target.side))?;
+            command.env(FIXTURES_ENV, &target.fixtures);
             let stdout = log.run(&target.side, name, None, &mut command, interrupt)?;
             run.collect(name, stdout.lines())
                 .map_err(|why| format!("{}/{name}: {why}", target.side))?;

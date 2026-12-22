@@ -26,7 +26,7 @@ use bench_harness::row::ROW_PREFIX;
 use serde_json::{Map, Value, json};
 
 use crate::ab::{AbError, prebuilt_fixtures, prebuilt_runner};
-use crate::bundle::open::{OpenSide, Tool, gungraun_command};
+use crate::bundle::open::{OpenSide, SideDirs, Tool, gungraun_command};
 use crate::bundle::{self, Request, SIDES, Tools, WORKTREE};
 use crate::group::Interrupt;
 use crate::host::{CpuChoice, Plan, Session};
@@ -986,7 +986,7 @@ pub fn run(
     progress: &dyn Fn(&str),
     interrupt: &Interrupt,
 ) -> Result<(Report, Value), AbError> {
-    let (sides, source) = match &asked.input {
+    let (mut sides, source) = match &asked.input {
         Input::Prebuilt {
             base,
             head,
@@ -1025,6 +1025,14 @@ pub fn run(
         interrupt,
         progress,
     )?;
+    let dirs = SideDirs::new(asked.out.join("sides"));
+    if !matches!(asked.input, Input::Prebuilt { .. }) {
+        for side in &mut sides {
+            side.fixtures = dirs.fixtures(side.tag, &side.fixtures).map_err(|why| {
+                AbError::Failed(format!("{}: copying its fixtures: {why}", side.tag))
+            })?;
+        }
+    }
     let home = asked.out.join("home");
     let logs = asked.out.join("invocations");
     for dir in [&home, &logs] {

@@ -20,7 +20,7 @@ use std::time::Duration;
 use bench_harness::verdict::{ABBA, NEAR_FLOOR};
 use serde_json::{Map, Value, json};
 
-use crate::bundle::open::{self, OpenSide};
+use crate::bundle::open::{self, OpenSide, SideDirs};
 use crate::bundle::{FLOOR_SIDES, MANIFEST, RECHECK_SIDES, SIDES};
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
@@ -176,14 +176,24 @@ fn measure(
     let dir = out.join("runs").join(&id);
     let mut log = Invocations::new(dir.join("invocations"));
     let held = Held::take(measure, interrupt, progress)?;
+    let dirs = SideDirs::new(dir.join("sides"));
+    let mut targets = sides.targets.clone();
+    for (side, target) in &mut targets {
+        target.dir = dirs.of(side);
+        // A prebuilt pair reads one fixtures directory, so both its sides see one path.
+        if target.open.is_some() {
+            target.fixtures = dirs
+                .fixtures(side, &target.fixtures)
+                .map_err(|why| AbError::Failed(format!("{side}: copying its fixtures: {why}")))?;
+        }
+    }
     progress(&format!("measuring {} ABBA blocks", measure.blocks));
     let floors: Vec<String> = FLOOR_SIDES
         .iter()
-        .filter(|side| sides.targets.contains_key(**side))
+        .filter(|side| targets.contains_key(**side))
         .map(|side| (*side).to_owned())
         .collect();
-    let main: BTreeMap<String, Target> = sides
-        .targets
+    let main: BTreeMap<String, Target> = targets
         .iter()
         .filter(|(side, _)| !side.starts_with("recheck-"))
         .map(|(side, target)| (side.clone(), target.clone()))
@@ -200,8 +210,8 @@ fn measure(
         pattern,
         (&mut log, interrupt),
     )?;
-    let proof = proof(&sides.targets, &mut log, interrupt)?;
-    let control_arm = sides.targets["after"].block.control_arm.clone();
+    let proof = proof(&targets, &mut log, interrupt)?;
+    let control_arm = targets["after"].block.control_arm.clone();
     let arms = inventory_arms(&reads);
     let selection = select(&arms, pattern, &control_arm);
     let (common, _, meta) = compare::inventories(&reads);
@@ -216,7 +226,7 @@ fn measure(
         blocks: measure.blocks,
         controls: compare::controls(&meta, &control_arm),
         steady: compare::steady_sources(&sides.manifests[0], &sides.manifests[1]),
-        gungraun: sides.targets["after"]
+        gungraun: targets["after"]
             .block
             .sources
             .iter()
@@ -229,8 +239,7 @@ fn measure(
         .lines
         .iter()
         .any(|line| line.verdict.starts_with(NEAR_FLOOR));
-    let rechecks: BTreeMap<String, Target> = sides
-        .targets
+    let rechecks: BTreeMap<String, Target> = targets
         .iter()
         .filter(|(side, _)| side.starts_with("recheck-"))
         .map(|(side, target)| (side.clone(), target.clone()))
@@ -457,7 +466,7 @@ pub fn run_prebuilt(
             side: side.to_owned(),
             block: block.clone(),
             manifest: Value::Null,
-            dir: out.join("sides").join(side),
+            dir: out.to_path_buf(),
             bins: BTreeMap::from([(pair.source.clone(), exe.clone())]),
             runner: runner.clone(),
             fixtures: fixtures.clone(),

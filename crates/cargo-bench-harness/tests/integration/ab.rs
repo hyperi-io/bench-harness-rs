@@ -6,17 +6,20 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The exploratory A/B through the binary: a prebuilt pair of stand-in benches read in ABBA
-//! order, a filter reading what its arms need, a cold arm reaching the cap, and a bundle of the
-//! harness's own proof bench measured on this host.
+//! The exploratory A/B through the binary: the fixtures each side reads, a prebuilt pair of
+//! stand-in benches read in ABBA order, a filter reading what its arms need, a cold arm reaching
+//! the cap, and a bundle of the harness's own proof bench measured on this host.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-use crate::common::{Scratch, a_cpu, commit, init_repo, json_of, script};
+use crate::common::{
+    MARKER_BUILD, Scratch, a_cpu, command_block, commit, init_repo, json_of, script, side_commit,
+};
 
 /// One stand-in arm: its id, key, workload, record values and extra inventory and observed fields.
 struct Arm {
@@ -152,6 +155,56 @@ fn verdicts(done: &Value) -> Vec<(String, String, String)> {
 fn calls(bench: &Path) -> usize {
     let spec = bench.parent().unwrap().join("spec").join("calls");
     fs::read_to_string(spec).map_or(0, |text| text.lines().count())
+}
+
+/// Every side reads its own fixtures at a path as long as every other side's, because the path sits
+/// on the counted process's heap, and no copy outlives the run.
+#[test]
+fn every_side_reads_its_fixtures_at_a_path_of_one_length() {
+    let scratch = Scratch::new("ab-fixtures");
+    let repo = init_repo(&scratch.join("repo"));
+    let seen = scratch.join("seen");
+    let note = format!(
+        "run: [sh, -c, 'echo \"$BENCH_FIXTURES=$(cat \"$BENCH_FIXTURES/input.txt\")\" >> {}']",
+        seen.display()
+    );
+    let block = command_block(MARKER_BUILD).replace("run: [cat, rows]", &note);
+    side_commit(&repo, "one", Some(&block));
+    side_commit(&repo, "two", Some(&block));
+    let ran = ab(
+        &repo,
+        &scratch.join("lock"),
+        &[
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--build-floor",
+            "--recheck",
+            "--blocks",
+            "1",
+            "--no-host-check",
+        ],
+    );
+    assert_eq!(
+        json_of(&ran)["message"],
+        "the two sides list no arm in common"
+    );
+    let text = fs::read_to_string(&seen).unwrap();
+    let reads: Vec<(&str, &str)> = text
+        .lines()
+        .map(|line| line.split_once('=').unwrap())
+        .collect();
+    let fixtures: Vec<&str> = reads.iter().map(|(_, fixture)| *fixture).collect();
+    let (one, two) = ("fixture one", "fixture two");
+    // ABBA, then the base's two floor rebuilds.
+    assert_eq!(fixtures, [one, two, two, one, one, one]);
+    let paths: BTreeSet<&str> = reads.iter().map(|(path, _)| *path).collect();
+    let lengths: BTreeSet<usize> = paths.iter().map(|path| path.len()).collect();
+    assert_eq!((paths.len(), lengths.len()), (4, 1), "{paths:?}");
+    for path in paths {
+        assert!(!Path::new(path).exists(), "{path} outlived the run");
+    }
 }
 
 /// A prebuilt pair, `--exe` the base and `--against` the head as `w_ab.py` takes them, reads
