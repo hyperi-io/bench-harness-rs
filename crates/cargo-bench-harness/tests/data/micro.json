@@ -1,0 +1,28 @@
+{
+ "source": "grippo scripts/bench_optimised.py at a97ad6ce6: counts, iterations and spread",
+ "perf": [
+  {"name": "one event", "events": ["instructions:u"], "returncode": 0, "stderr": "1234,,instructions:u,1000,100.00,,\n", "counts": {"instructions:u": 1234}},
+  {"name": "a hybrid host's two core types, one not counted", "events": ["instructions:u"], "returncode": 0, "stderr": "5000,,cpu_core/instructions/u,1000,100.00,,\n<not counted>,,cpu_atom/instructions/u,0,0.00,,\n", "counts": {"instructions:u": 5000}},
+  {"name": "both core types counted in full add", "events": ["instructions:u"], "returncode": 0, "stderr": "3000,,cpu_core/instructions/u,1000,100.00,,\n2000,,cpu_atom/instructions/u,1000,100.00,,\n", "counts": {"instructions:u": 5000}},
+  {"name": "an empty run-time share reads as full", "events": ["instructions:u"], "returncode": 0, "stderr": "77,,instructions:u,,,,\n", "counts": {"instructions:u": 77}},
+  {"name": "two events", "events": ["cycles:u", "branch-misses:u"], "returncode": 0, "stderr": "900,,cycles:u,1000,100.00,,\n12,,branch-misses:u,1000,100.00,,\n", "counts": {"cycles:u": 900, "branch-misses:u": 12}},
+  {"name": "a perf comment line and blank lines are skipped", "events": ["instructions:u"], "returncode": 0, "stderr": "# started on Mon\n\n42,,instructions:u,1000,100.00,,\n", "counts": {"instructions:u": 42}},
+  {"name": "a scaled count fails", "events": ["instructions:u"], "returncode": 0, "stderr": "8000,,instructions:u,600,60.00,,\n", "error": "perf scaled a count, so pin the run with --pin:"},
+  {"name": "a zero count fails", "events": ["instructions:u"], "returncode": 0, "stderr": "0,,instructions:u,1000,100.00,,\n", "error": "perf gave no instructions:u count:"},
+  {"name": "no line for the event fails", "events": ["instructions:u"], "returncode": 0, "stderr": "12,,cycles:u,1000,100.00,,\n", "error": "perf gave no instructions:u count:"}
+ ],
+ "sizing": [
+  {"name": "an instruction count fills its time", "elapsed": false, "seconds": 2.0, "times": [0.01, 0.01, 0.01, 0.4, 0.4, 0.4], "asked": [0, 0, 0, 100, 100, 100], "n": 512},
+  {"name": "a slow arm stops at the floor", "elapsed": false, "seconds": 2.0, "times": [0.0, 0.0, 0.0, 10.0, 10.0, 10.0], "asked": [0, 0, 0, 100, 100, 100], "n": 100},
+  {"name": "the probe grows by 8 until it dwarfs the setup", "elapsed": false, "seconds": 2.0, "times": [0.1, 0.1, 0.1, 0.11, 0.11, 0.11, 0.15, 0.15, 0.15, 0.36, 0.36, 0.36], "asked": [0, 0, 0, 100, 100, 100, 800, 800, 800, 6400, 6400, 6400], "n": 49230},
+  {"name": "a fast arm's count stops at 100,000", "elapsed": false, "seconds": 2.0, "times": [0.01, 0.01, 0.01, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011], "asked": [0, 0, 0, 100, 100, 100, 800, 800, 800, 6400, 6400, 6400, 51200, 51200, 51200, 100000, 100000, 100000], "n": 100000},
+  {"name": "a fast arm's elapsed run stops at 1e8", "elapsed": true, "seconds": 2.0, "times": [0.01, 0.01, 0.01, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011, 0.011], "asked": [0, 0, 0, 100, 100, 100, 800, 800, 800, 6400, 6400, 6400, 51200, 51200, 51200, 409600, 409600, 409600, 3276800, 3276800, 3276800, 26214400, 26214400, 26214400, 100000000, 100000000, 100000000], "n": 100000000},
+  {"name": "elapsed sized from the probe", "elapsed": true, "seconds": 1.0, "times": [0.05, 0.05, 0.05, 0.06, 0.06, 0.06, 0.12, 0.12, 0.12, 0.55, 0.55, 0.55], "asked": [0, 0, 0, 100, 100, 100, 800, 800, 800, 6400, 6400, 6400], "n": 12800},
+  {"name": "the median of three of each", "elapsed": false, "seconds": 2.0, "times": [0.0, 0.5, 0.01, 0.3, 0.9, 0.31], "asked": [0, 0, 0, 100, 100, 100], "n": 666}
+ ],
+ "spread": [
+  {"name": "median under 4 repeats, range", "runs": [10.0, 12.0, 11.0], "centre": "median", "spread": 18.181818181818183},
+  {"name": "median at 4 repeats, middle half", "runs": [10.0, 12.0, 11.0, 30.0], "centre": "median", "spread": 50.0},
+  {"name": "median at 5 repeats, middle half", "runs": [1.0, 2.0, 3.0, 4.0, 100.0], "centre": "median", "spread": 66.66666666666667}
+ ]
+}

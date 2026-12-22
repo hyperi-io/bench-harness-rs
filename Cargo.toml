@@ -7,7 +7,7 @@
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
 [workspace]
-members = ["crates/bench-harness"]
+members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
@@ -19,11 +19,33 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 gungraun = { version = ">=0.20.1, <0.21" }
+# Default features alone: cargo turns the library's on in every bench that uses it, serde_json's own included.
 serde_json = { version = ">=1.0.157, <2" }
 xxhash-rust = { version = ">=0.8.21, <0.9" }
 # Pinned: its releases come years apart, so a new one gets read before it lands.
 perf-event = { version = "=0.4.9" }
 rustix = { version = ">=1.1.6, <2", default-features = false }
+clap = { version = ">=4.6.10, <5", features = ["derive"] }
+# Reads the bench: block only, so serializing and comment handling stay off.
+serde-saphyr = { version = ">=3.1.0, <4", default-features = false, features = ["deserialize"] }
+serde = { version = ">=1.0.230, <2", features = ["derive"] }
+# Past a year since its last release, kept: the types for cargo's own JSON, maintained in its repository.
+cargo_metadata = { version = ">=0.23.1, <0.24" }
+thiserror = { version = ">=2.0.21, <3" }
+# Reads git archives only, so extended attributes stay off.
+tar = { version = ">=0.4.47, <0.5", default-features = false }
+# A directory is made only where none has its name, so the names' randomness stays the cheap one.
+tempfile = { version = ">=3.27.0, <4", default-features = false }
+md-5 = { version = ">=0.11.0, <0.12", default-features = false }
+# Reads Cargo.lock only, so writing stays off.
+toml = { version = ">=1.2.3, <2", default-features = false, features = ["std", "parse", "serde"] }
+# A flag the run loop reads, so the channel and iterator stay off.
+signal-hook = { version = ">=0.4.6, <0.5", default-features = false }
+# The matcher gungraun-runner filters arms with, past a year since its last release and kept:
+# "would this arm run" must be gungraun's own answer.
+simplematch = { version = ">=0.3.1, <0.4" }
+# UTC times only, so the time zone database stays off.
+jiff = { version = ">=1.1.1, <2", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

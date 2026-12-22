@@ -30,10 +30,6 @@ perf-event = { workspace = true }
 # use-libc-auxv: rustix's own /proc/self/auxv read finds a vDSO Valgrind hides, and Callgrind then crashes in sched_getcpu.
 rustix = { workspace = true, features = ["std", "thread", "use-libc-auxv"] }
 
-[[bin]]
-name = "bench-report"
-path = "src/bin/bench_report.rs"
-
 # The harness's own bench, run for the teardown, thread and inventory proofs.
 [[bench]]
 name = "proof"

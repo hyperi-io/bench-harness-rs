@@ -65,19 +65,26 @@ main!(
 );
 ```
 
-Run it with `cargo bench --bench instr -- --default-tool=perf`, inside `taskset -c <cpus>` to pick the CPUs. It runs on Linux only.
+[Install `gungraun-runner`](docs/running.md) first. Then run it with `cargo bench --bench instr -- --default-tool=perf`, inside `taskset -c <cpus>` to pick the CPUs. It runs on Linux only.
 
 More on [running it](docs/running.md), its environment variables included.
 
-## Reports
+## Comparing two versions
 
-The `bench-report` command turns `result` rows, a metric's value for one operation, into Markdown or HTML tables. It prints each arm's values, an A/B against a base, or each job against what you'd otherwise use. More on [reports](docs/reports.md).
+`cargo bench-harness` builds a commit and your working tree, runs both on the same CPUs and gives each arm a verdict.
+
+```sh
+cargo install --locked --git https://github.com/hyperi-io/bench-harness-rs cargo-bench-harness
+cargo bench-harness ab --base main
+```
+
+New to it? [Getting started](docs/getting-started.md) goes from an empty project to a first verdict.
 
 ## Docs and help
 
+- [Getting started](docs/getting-started.md)
 - [What a run checks](docs/checks.md)
 - [Running it](docs/running.md)
-- [Reports](docs/reports.md)
 - Every field a row has is in the crate docs (`cargo doc -p bench-harness --open`).
 
 Questions and bugs go to [the issues](https://github.com/hyperi-io/bench-harness-rs/issues). [CONTRIBUTING.md](CONTRIBUTING.md) covers pull requests.

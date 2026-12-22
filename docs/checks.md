@@ -16,4 +16,4 @@ The proof bench (`benches/proof.rs`) shows setup and teardown stay outside the c
 
 An inventory row for each arm is written before anything runs, and an observed row after. The crate docs list the fields.
 
-See [running it](running.md) and [reports](reports.md).
+See [running it](running.md).

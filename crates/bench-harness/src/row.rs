@@ -25,11 +25,13 @@ pub const ROWS_VAR: &str = "BENCH_ROWS_FILE";
 pub static ROWS_UNSET: Once = Once::new();
 
 /// Whether this run records rows: `BENCH_ROWS_FILE` is set and not empty.
+#[must_use]
 pub fn rows_recorded() -> bool {
     std::env::var_os(ROWS_VAR).is_some_and(|rows| !rows.is_empty())
 }
 
 /// The name Gungraun gives an arm's bench id: the arm's name as a Rust identifier.
+#[must_use]
 pub fn bench_id(arm: &str) -> String {
     arm.replace('-', "_")
 }
@@ -41,6 +43,7 @@ pub fn row_id(workload: &str, arm: &str) -> String {
 }
 
 /// The key of an arm's Gungraun result: its module path, then its bench id.
+#[must_use]
 pub fn bench_key(module: &str, function: &str, arm: &str) -> String {
     format!("{module}::{function}::{}", bench_id(arm))
 }

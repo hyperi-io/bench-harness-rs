@@ -16,6 +16,8 @@ quality:
   rust:
     # Every tracked Cargo.lock must resolve under `cargo metadata --locked`.
     cargo_lock: blocking
+    # A doc warning, a broken intra-doc link included, fails the gate.
+    rustdoc: blocking
 test:
   enabled: true
   coverage: false
@@ -28,6 +30,9 @@ test:
       skip:
       - a_pinned_run_pins_warms_and_reads_each_masked_cpu
       - a_warm_read_counts_parked_threads_too
+      # Builds from the local registry cache with no network and counts under perf.
+      - a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere
+      - ab_measures_the_harness_proof_bench_from_a_bundle
 build:
   enabled: true
   strategies:
@@ -35,9 +40,11 @@ build:
   rust:
     features: all
     targets: []
-    # bench-report only renders reports, so it builds for any x86-64 CPU and needs no floor guard.
+    # The binary builds for any x86-64 CPU, so it needs no floor guard.
     cpu_floor:
       enabled: false
 release:
   enabled: true
   channel: alpha
+  destinations:
+    binaries: github-releases

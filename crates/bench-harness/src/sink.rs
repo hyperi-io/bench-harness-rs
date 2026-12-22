@@ -40,7 +40,8 @@ impl Sink {
         self.digest = xxh3_64_with_seed(bytes, self.digest);
     }
 
-    /// Fold bytes of a byte-stream output, which has no record boundaries.
+    /// Fold bytes of a byte-stream output, which has no record boundaries. Each call folds as one
+    /// piece, so the same bytes in other pieces give another digest.
     #[inline(never)]
     pub fn stream(&mut self, bytes: &[u8]) {
         self.digest = xxh3_64_with_seed(bytes, self.digest);
@@ -74,5 +75,20 @@ impl Sink {
             );
         }
         self.digest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The digest the C xxHash 0.8.2 gave for the same folds.
+    #[test]
+    fn the_sink_folds_as_the_reference_xxh3_does() {
+        let mut sink = Sink::new("out", Some(0x2c86_b837_0f13_1bb1));
+        sink.begin();
+        sink.record(b"proof");
+        sink.stream(b"out");
+        assert_eq!(sink.finish(), 0x2c86_b837_0f13_1bb1);
     }
 }

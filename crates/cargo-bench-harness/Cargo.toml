@@ -1,0 +1,46 @@
+# Project:   bench-harness
+# File:      crates/cargo-bench-harness/Cargo.toml
+# Purpose:   Crate manifest for the cargo bench-harness command
+# Language:  TOML
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "cargo-bench-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "../../README.md"
+keywords = ["benchmark", "instructions", "gungraun", "perf", "cargo"]
+categories = ["development-tools::profiling", "development-tools::cargo-plugins"]
+publish = false
+
+# A package of its own, so the command's dependencies stay out of every bench's dev graph.
+[dependencies]
+bench-harness = { path = "../bench-harness" }
+cargo_metadata = { workspace = true }
+clap = { workspace = true }
+jiff = { workspace = true }
+md-5 = { workspace = true }
+# Pinning to the picked CPUs and killing a child's process group, both safe calls.
+rustix = { workspace = true, features = ["std", "thread", "process"] }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+# float_roundtrip: the default parser can land a count one bit off, and a verdict reads counts back from JSON.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+signal-hook = { workspace = true }
+simplematch = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[[bin]]
+name = "cargo-bench-harness"
+path = "src/main.rs"
+
+[lints]
+workspace = true
