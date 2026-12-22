@@ -16,4 +16,22 @@ With no `BENCH_FIXTURES`, the corpus is a `corpus` directory beside the executab
 
 Under glibc malloc the counted process runs with `glibc.malloc.tcache_count=4096` and checks it did. `Allocator::Glibc { tcache }` sets another count.
 
+## Measure on another host
+
+A desktop is rarely quiet enough to time on. Build here, then measure the bundle on a host doing nothing else. Name the host in `~/.config/bench-harness/hosts.toml`.
+
+```toml
+[host.quiet]
+ssh = "bench@quiet.example.com"
+```
+
+```sh
+cargo bench-harness ab build --before main --out target/bundle
+cargo bench-harness remote --host quiet -- ab run target/bundle
+```
+
+`remote` copies the bundle and its own binary over ssh, runs there and copies the result back into `target/bundle/runs`. The host needs `perf` and `rsync`, and no Rust.
+
+A host's table takes three more keys. `role = "build"` lets it build too, where the default `bench` refuses to. `workdir` sets where jobs go, and `cpus` the CPUs a run there pins to.
+
 See [what a run checks](checks.md) and [reports](reports.md).

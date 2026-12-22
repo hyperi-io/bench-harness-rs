@@ -42,9 +42,12 @@ build:
   rust:
     features: all
     targets: []
-    # bench-report only renders reports, so it builds for any x86-64 CPU and needs no floor guard.
+    # Both binaries build for any x86-64 CPU, so neither needs a floor guard.
     cpu_floor:
       enabled: false
 release:
   enabled: true
   channel: alpha
+  destinations:
+    # docs/getting-started.md sends people to the GitHub Release for a binary.
+    binaries: github-releases
