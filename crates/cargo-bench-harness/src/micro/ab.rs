@@ -12,16 +12,13 @@
 //! and the arm's setup drop out. N is `--n`, else sized from timed runs to fill `--seconds`. One
 //! build reads `--repeats` estimates an arm. Two builds read `--repeats` ABBA blocks, two estimates
 //! a side a block, judged by the shared verdict. The base's slope is read again at 2N, and a row
-//! whose 2N read leaves its noise floor is unstable and ungated.
+//! whose 2N read leaves its noise floor isn't settled. No build floor is read, so no win is proven.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bench_harness::verdict::{
-    self, Side, abba_deltas, abba_order, gate, judge, judged_noise, larger, spread_pct,
-};
 use serde_json::{Map, Value, json};
 
 use super::perf_stat::{Counter, Measure, SIDE_EVENTS};
@@ -32,6 +29,8 @@ use crate::error::{Error, at as io_at};
 use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{CpuChoice, Session};
+use crate::run::output::EXPLORATORY;
+use crate::verdict::{ABBA, COUNT_FLOOR, Deltas, Floors, Hold, Verdict, judge, median, spread_pct};
 use crate::work::{self, TARGET};
 
 /// Iterations the first probe of a sizing runs, and the least N it gives.
@@ -66,7 +65,7 @@ pub fn iterations(
     }
     let mut median_of_three = |n: u64| -> Result<f64, Error> {
         let runs = [timed(n)?, timed(n)?, timed(n)?];
-        Ok(verdict::median(&runs).unwrap_or_default())
+        Ok(median(&runs).unwrap_or_default())
     };
     let setup = median_of_three(0)?;
     let cap = if measure == Measure::Elapsed {
@@ -97,20 +96,16 @@ pub const fn slope_base(n: u64) -> u64 {
 }
 
 /// A timing's spread over its repeats in percent of their median: the middle half at four or more
-/// repeats, else the whole range, since one stall would otherwise set it. 0 for a zero median.
+/// repeats, since one stall would otherwise set it, else the whole range as [`spread_pct`] has it.
 #[must_use]
-pub fn timing_spread(runs: &[f64]) -> f64 {
-    let Some(middle) = verdict::median(runs).filter(|middle| *middle != 0.0) else {
-        return 0.0;
-    };
+pub fn timing_spread(runs: &[f64]) -> Option<f64> {
+    if runs.len() < 4 {
+        return spread_pct(runs);
+    }
+    let middle = median(runs).filter(|middle| *middle > 0.0)?;
     let mut sorted = runs.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let (low, high) = if sorted.len() >= 4 {
-        (quartile(&sorted, 1), quartile(&sorted, 3))
-    } else {
-        (sorted[0], sorted[sorted.len() - 1])
-    };
-    100.0 * (high - low) / middle
+    Some(100.0 * (quartile(&sorted, 3) - quartile(&sorted, 1)) / middle)
 }
 
 /// The `at`th quartile of `sorted`, interpolated between the values either side of it.
@@ -271,6 +266,10 @@ fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Resu
 }
 
 /// One slope reading: `(C(n) - C(m)) / (n - m)`.
+///
+/// # Errors
+///
+/// A read fails, or the slope isn't over 0, so the arm does nothing more for more iterations.
 #[allow(clippy::cast_precision_loss, reason = "N is under 2^53")]
 fn slope(
     measure: Measure,
@@ -281,16 +280,34 @@ fn slope(
     let m = slope_base(n);
     let at_m = measure.read(counter, exe, arm, m)?;
     let at_n = measure.read(counter, exe, arm, n)?;
+    if at_n <= at_m {
+        let line = exe.display();
+        return Err(Error::Failed(format!(
+            "{line} {arm} reads {at_m} at {m} iterations and {at_n} at {n}: it has no cost an iteration"
+        )));
+    }
     Ok((at_n - at_m) / (n - m) as f64)
 }
 
-/// A side's noise floor: a count's range over its median, a timing's spread.
-fn noise(measure: Measure, reads: &[f64]) -> Option<f64> {
+/// How far one build's estimates spread: a count's range over its median, or a timing's spread.
+fn spread(measure: Measure, reads: &[f64]) -> Option<f64> {
     if measure == Measure::Elapsed {
-        Some(timing_spread(reads))
+        timing_spread(reads)
     } else {
         spread_pct(reads)
     }
+}
+
+/// The noise floor of builds with `reads`: the widest spread, and for a count at least
+/// [`COUNT_FLOOR`]. `None` when one has too few reads for a spread.
+fn noise(measure: Measure, reads: &[Vec<f64>]) -> Option<f64> {
+    let least = if measure == Measure::Elapsed {
+        0.0
+    } else {
+        COUNT_FLOOR
+    };
+    let mut spreads = reads.iter().map(|reads| spread(measure, reads));
+    spreads.try_fold(least, |floor, spread| Some(floor.max(spread?)))
 }
 
 /// An estimate as a table shows it: ns for a timing, else a count.
@@ -302,11 +319,17 @@ fn figure(value: f64, measure: Measure) -> String {
     }
 }
 
+/// A spread as a table shows it.
+fn spread_text(spread: Option<f64>) -> String {
+    spread.map_or_else(|| "none".to_owned(), |spread| format!("{spread:.2}%"))
+}
+
 /// The base's slope read again at 2N.
 struct Reread {
     n: u64,
     slope: f64,
-    agrees: bool,
+    /// Whether it stays in the noise floor, `None` after one estimate, which has none.
+    agrees: Option<bool>,
 }
 
 /// One arm's reads and what they come to.
@@ -317,6 +340,14 @@ struct ArmReads {
     reads: Vec<Vec<f64>>,
     reread: Option<Reread>,
     side: Option<Map<String, Value>>,
+}
+
+impl ArmReads {
+    /// Whether the slope at 2N left the noise floor, so an estimate depends on N.
+    fn is_unstable(&self) -> bool {
+        let reread = self.reread.as_ref();
+        reread.is_some_and(|reread| reread.agrees == Some(false))
+    }
 }
 
 /// Reads one arm of every build.
@@ -335,12 +366,10 @@ fn read_arm(
         )));
     }
     let mut reads = vec![Vec::new(); built.exes.len()];
-    let order: Vec<usize> = if reads.len() == 1 {
+    let order = if reads.len() == 1 {
         vec![0; ask.repeats]
     } else {
-        abba_order(ask.repeats)
-            .map(|side| usize::from(side == Side::After))
-            .collect()
+        ABBA.repeat(ask.repeats)
     };
     for at in order {
         let exe = built.show(at)?;
@@ -350,12 +379,10 @@ fn read_arm(
     let reread = if ask.raw || ask.measure == Measure::Elapsed {
         None
     } else {
-        let slope = slope(ask.measure, counter, (&first, arm), 2 * n)?;
-        let centre = verdict::median(&reads[0]).unwrap_or_default();
-        let agrees = noise(ask.measure, &reads[0]).is_some_and(|floor| {
-            (slope - centre).abs() <= centre.abs() * judged_noise(floor, true) / 100.0
-        });
         let n = 2 * n;
+        let slope = slope(ask.measure, counter, (&first, arm), n)?;
+        let floor = noise(ask.measure, &reads[..1]).zip(median(&reads[0]));
+        let agrees = floor.map(|(floor, at)| (slope - at).abs() <= at * floor / 100.0);
         Some(Reread { n, slope, agrees })
     };
     let side = if ask.side && ask.measure == Measure::Instructions {
@@ -395,7 +422,7 @@ fn side_events(
     }
     let mut side = Map::from_iter([("n".to_owned(), Value::from(n))]);
     for (event, reads) in events.into_iter().zip(found) {
-        let (median, spread) = (verdict::median(&reads), timing_spread(&reads));
+        let (median, spread) = (median(&reads), timing_spread(&reads));
         let read = json!({ "median": median, "spread": spread, "reads": reads });
         side.insert(event, read);
     }
@@ -413,46 +440,65 @@ pub struct Report {
     pub void: Option<String>,
 }
 
-/// One arm's comparison of B against A: the JSON, the table row, and whether a control holds.
-fn compare(arm: &ArmReads, measure: Measure) -> (Value, String, bool) {
-    let (a, b) = (&arm.reads[0], &arm.reads[1]);
-    let floor = larger(noise(measure, a), noise(measure, b))
-        .map(|floor| judged_noise(floor, measure != Measure::Elapsed));
-    let Ok(deltas) = abba_deltas(a, b, floor.unwrap_or_default()) else {
-        let verdict = "inconclusive (a zero read)";
-        let row = format!("| {} | | | | | {verdict} |", arm.arm);
-        return (json!({ "verdict": verdict }), row, false);
-    };
-    let unstable = arm.reread.as_ref().is_some_and(|reread| !reread.agrees);
-    let judged = judge(deltas.pairs(), floor, None).to_string();
-    let gated = gate(floor, None).is_gated() && !unstable;
-    let note = match (unstable, gated) {
-        (true, _) => ", unstable at 2N: ungated",
-        (false, false) => ", ungated",
-        (false, true) => "",
-    };
-    let holds = floor.is_some_and(|floor| deltas.median().abs() <= floor);
-    let centre = |reads: &[f64]| figure(verdict::median(reads).unwrap_or_default(), measure);
-    let row = format!(
-        "| {} | {} | {} | {:+.3}% | {} | {judged}{note} |",
-        arm.arm,
-        centre(a),
-        centre(b),
-        deltas.median(),
-        floor.map_or_else(|| "none".to_owned(), |floor| format!("{floor:.3}%")),
-    );
-    let json = json!({
-        "against": "A", "build": "B", "pairs": deltas.pairs(),
-        "median": deltas.median(), "low": deltas.low(), "high": deltas.high(),
-        "noise_floor": floor, "verdict": judged, "gated": gated, "unstable": unstable,
-        "within_noise": holds,
-    });
-    (json, row, holds)
+/// One arm's comparison of B against A.
+struct Compared {
+    deltas: Deltas,
+    noise: f64,
+    verdict: Verdict,
 }
 
-/// The tables and JSON of every arm's reads.
+impl Compared {
+    /// The judged comparison, `None` for one build or for too few reads to judge.
+    fn of(arm: &ArmReads, measure: Measure) -> Option<Self> {
+        let [a, b] = arm.reads.as_slice() else {
+            return None;
+        };
+        let deltas = Deltas::new(a, b)?;
+        let noise = noise(measure, &arm.reads)?;
+        let mut verdict = judge(&deltas, Floors { noise, build: None });
+        if arm.is_unstable() {
+            verdict.hold(Hold::Unstable);
+        }
+        Some(Self {
+            deltas,
+            noise,
+            verdict,
+        })
+    }
+
+    /// Whether B moved past the noise floor, which a control must not.
+    fn moved(&self) -> bool {
+        self.deltas.median.abs() > self.noise
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "against": "A", "build": "B", "pairs": self.deltas.pairs,
+            "median": self.deltas.median, "low": self.deltas.low, "high": self.deltas.high,
+            "noise_floor": self.noise, "within_noise": !self.moved(), "exploratory": true,
+            "verdict": self.verdict.to_string(), "win": self.verdict.is_win(),
+        })
+    }
+}
+
+/// The tables and JSON of every arm's reads. A control that moved leaves every arm inconclusive.
 fn report(ask: &Ask, of: &[String], arms: &[ArmReads], host: &Value) -> Report {
     let measure = ask.measure;
+    let mut compared: Vec<Option<Compared>> = if ask.raw {
+        arms.iter().map(|_| None).collect()
+    } else {
+        arms.iter().map(|arm| Compared::of(arm, measure)).collect()
+    };
+    let control = ask.builds == Builds::Control && !ask.raw;
+    let holds = |one: &Option<Compared>| one.as_ref().is_some_and(|one| !one.moved());
+    let held = compared.iter().all(holds);
+    let void = (control && !held)
+        .then(|| "the control moved past its noise floor: the run is void".to_owned());
+    if let Some(why) = &void {
+        for one in compared.iter_mut().flatten() {
+            one.verdict = Verdict::Inconclusive(why.clone());
+        }
+    }
     let mut text = String::new();
     let ns: Vec<String> = arms
         .iter()
@@ -470,47 +516,50 @@ fn report(ask: &Ask, of: &[String], arms: &[ArmReads], host: &Value) -> Report {
         measure.unit()
     );
     let mut rows = Vec::new();
-    let mut compared = String::new();
-    let mut held = true;
-    for arm in arms {
+    let mut table = String::new();
+    let centre = |reads: &[f64]| figure(median(reads).unwrap_or_default(), measure);
+    for (arm, one) in arms.iter().zip(&compared) {
         let mut builds = Map::new();
         for (label, reads) in ["A", "B"].iter().zip(&arm.reads) {
-            let spread = noise(measure, reads);
-            let estimate = verdict::median(reads);
+            let spread = spread(measure, reads);
             if *label == "A" {
-                let _ = writeln!(
-                    text,
-                    "| {} | {} | {:.2}% |",
-                    arm.arm,
-                    figure(estimate.unwrap_or_default(), measure),
-                    spread.unwrap_or_default()
-                );
+                let (name, spread) = (&arm.arm, spread_text(spread));
+                let note = if arm.is_unstable() {
+                    ", unstable at 2N"
+                } else {
+                    ""
+                };
+                let _ = writeln!(text, "| {name} | {} | {spread}{note} |", centre(reads));
             }
             if ask.raw {
                 let _ = writeln!(text, "# {} {label}: {reads:?}", arm.arm);
             }
-            let build = json!({ "reads": reads, "estimate": estimate, "spread": spread });
+            let build = json!({ "reads": reads, "estimate": median(reads), "spread": spread });
             builds.insert((*label).to_owned(), build);
         }
-        let comparison = if of.len() == 2 && !ask.raw {
-            let (json, row, holds) = compare(arm, measure);
-            let _ = writeln!(compared, "{row}");
-            held &= holds;
-            json
-        } else {
-            Value::Null
-        };
+        if let Some(one) = one {
+            let _ = writeln!(
+                table,
+                "| {} | {} | {} | {:+.3}% | {:.3}% | {} |",
+                arm.arm,
+                centre(&arm.reads[0]),
+                centre(&arm.reads[1]),
+                one.deltas.median,
+                one.noise,
+                one.verdict
+            );
+        }
         let reread = arm
             .reread
             .as_ref()
             .map(|again| json!({ "n": again.n, "slope": again.slope, "agrees": again.agrees }));
         rows.push(json!({
             "arm": arm.arm, "n": arm.n, "m": slope_base(arm.n), "builds": builds,
-            "reread": reread, "side": arm.side, "compare": comparison,
+            "reread": reread, "side": arm.side, "compare": one.as_ref().map(Compared::json),
         }));
     }
     side_table(&mut text, arms);
-    if !compared.is_empty() {
+    if !table.is_empty() {
         let heading = match &ask.builds {
             Builds::Control => "the same tree built again, against A, the first build".to_owned(),
             Builds::Base(rev) => format!("the working tree, against A, {rev}"),
@@ -519,12 +568,9 @@ fn report(ask: &Ask, of: &[String], arms: &[ArmReads], host: &Value) -> Report {
         let _ = write!(
             text,
             "\nB, {heading}:\n| Arm | A | B | Change | Noise floor | Verdict |\n\
-             | --- | --- | --- | --- | --- | --- |\n{compared}"
+             | --- | --- | --- | --- | --- | --- |\n{table}\n{EXPLORATORY}"
         );
     }
-    let control = ask.builds == Builds::Control && !ask.raw;
-    let void = (control && !held)
-        .then(|| "the control moved past its noise floor: the run is void".to_owned());
     let json = json!({
         "example": ask.example, "measure": measure.unit(), "repeats": ask.repeats,
         "builds": of, "arms": rows, "control": control.then_some(held),
@@ -543,18 +589,19 @@ fn side_table(text: &mut String, arms: &[ArmReads]) {
     );
     for arm in arms {
         let Some(side) = &arm.side else { continue };
-        let read = |event: &str, key: &str| side[event][key].as_f64().unwrap_or_default();
-        let instructions = verdict::median(&arm.reads[0]).unwrap_or_default();
+        let centre = |event: &str| side[event]["median"].as_f64().unwrap_or_default();
+        let spread = |event: &str| spread_text(side[event]["spread"].as_f64());
+        let instructions = median(&arm.reads[0]).unwrap_or_default();
         let [cycles, misses] = SIDE_EVENTS;
         let _ = writeln!(
             text,
-            "| {} | {instructions:.1} | {:.1} | {:.2}% | {:.2} | {:.2}% | {:.3} |",
+            "| {} | {instructions:.1} | {:.1} | {} | {:.2} | {} | {:.3} |",
             arm.arm,
-            read(cycles, "median"),
-            read(cycles, "spread"),
-            read(misses, "median"),
-            read(misses, "spread"),
-            read(cycles, "median") / instructions
+            centre(cycles),
+            spread(cycles),
+            centre(misses),
+            spread(misses),
+            centre(cycles) / instructions
         );
     }
 }
@@ -564,18 +611,24 @@ fn side_table(text: &mut String, arms: &[ArmReads]) {
 ///
 /// # Errors
 ///
-/// A build or a read fails, an arm asked for isn't listed, the lock is held, or a signal arrives.
+/// A build or a read fails, a build lacks an arm asked for, the lock is held, or a signal arrives.
 pub fn run(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<(Report, Value), Error> {
     let interrupt: &Interrupt = &tools.interrupt;
     let work = work::fresh()?;
     let mut built = build(tools, ask, work.path(), progress)?;
     let first = built.show(0)?;
     let names = chosen_arms(&first, &arms(&first, interrupt)?, ask.arms.as_deref())?;
+    for at in 1..built.exes.len() {
+        let other = built.show(at)?;
+        chosen_arms(&other, &arms(&other, interrupt)?, Some(&names.join(",")))?;
+    }
+    built.show(0)?;
     let elapsed = ask.measure == Measure::Elapsed;
     let plan = plan(ask.cpus.clone(), elapsed);
     let session = Session::open(ask.lock_wait, &plan, interrupt, progress)?;
     let counter = Counter {
         tcache: ask.tcache,
+        dir: work.path(),
         interrupt,
     };
     if elapsed && let Some(arm) = names.first() {

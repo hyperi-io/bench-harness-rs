@@ -1,25 +1,26 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/record.rs
-// Purpose:   The BENCH_ROW records a bench prints, and one run of one side's arms merged from them
+// Purpose:   The BENCH_ROW records a bench prints, and one run of one side's arms read from them
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The `BENCH_ROW` records a bench prints, and one run of one side's arms merged from them.
+//! The `BENCH_ROW` records a bench prints, and one run of one side's arms read from them.
 //!
 //! The harness's crate docs list every field. A field this command doesn't read is ignored, so a
-//! newer harness's rows still parse.
+//! newer harness's rows still parse. A record that repeats another is an error, because either of the
+//! two could be the wrong one.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 
-use bench_harness::row::ROW_PREFIX;
-use bench_harness::verdict::{Cpu, Host};
-use serde::de::{DeserializeOwned, Error as _};
-use serde::{Deserialize, Deserializer};
+use bench_harness::internal::ROW_PREFIX;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// Text with something in it.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -47,7 +48,7 @@ impl Deref for Name {
 }
 
 /// A fingerprint or a digest: a number from the harness, either from a command source.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum Print {
     /// A number.
@@ -65,6 +66,38 @@ impl fmt::Display for Print {
     }
 }
 
+/// What one run of an arm does, which every record says.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Work {
+    /// Iterations a run.
+    pub n: NonZeroU64,
+    /// Records an iteration.
+    pub b: NonZeroU64,
+    /// What one operation is.
+    pub unit: Name,
+    /// What ran it.
+    pub tool: Name,
+    /// The build's label, its cargo profile.
+    pub build_class: Name,
+}
+
+impl Work {
+    /// The operations a run counts: N times B records, or N batches or prepares. `None` for a unit the
+    /// harness doesn't have, or a product past 2^64.
+    #[must_use]
+    pub fn operations(&self) -> Option<u64> {
+        match &*self.unit {
+            "record" => self.n.get().checked_mul(self.b.get()),
+            "batch" | "prepare" => Some(self.n.get()),
+            _ => None,
+        }
+    }
+}
+
+const fn yes() -> bool {
+    true
+}
+
 /// An `inventory` record: an arm as its bench declares it, before any arm runs.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[allow(
@@ -74,16 +107,16 @@ impl fmt::Display for Print {
 pub struct Declared {
     /// `<workload>/<arm>`.
     pub id: Name,
-    /// Iterations a run.
-    pub n: NonZeroU64,
-    /// Operations an iteration.
-    pub b: NonZeroU64,
-    /// What one operation is.
-    pub unit: Name,
+    /// What it does.
+    #[serde(flatten)]
+    pub work: Work,
     /// The workload.
     pub workload: Name,
     /// The key of the arm's gungraun result.
     pub bench_key: Option<Name>,
+    /// Whether a run without it fails.
+    #[serde(default = "yes")]
+    pub required: bool,
     /// The workload's drift check.
     #[serde(default)]
     pub control: bool,
@@ -101,11 +134,49 @@ pub struct Declared {
     diagnosis_n: bool,
 }
 
+/// A CPU a run was pinned to, with its ticks over the counted interval.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Cpu {
+    /// The CPU.
+    pub cpu: usize,
+    /// Its ticks over the interval.
+    pub interval_ticks: u64,
+    /// Its SMT sibling, `null` without SMT.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub sibling_cpu: Option<usize>,
+    /// The sibling's busy ticks over the interval, `null` without one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub sibling_busy_ticks: Option<u64>,
+}
+
+/// The host a run measured on. A part that can't be read is empty.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Host {
+    /// Its name.
+    pub hostname: String,
+    /// The pinned CPU's model.
+    pub cpu_model: String,
+    /// The kernel's release.
+    pub kernel: String,
+}
+
+impl Host {
+    /// Whether every part was read.
+    #[must_use]
+    pub fn is_readable(&self) -> bool {
+        let parts = [&self.hostname, &self.cpu_model, &self.kernel];
+        parts.into_iter().all(|part| !part.is_empty())
+    }
+}
+
 /// An `observed` record: what an arm's teardown saw.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Observed {
     /// The arm.
     pub id: Name,
+    /// What it did.
+    #[serde(flatten)]
+    pub work: Work,
     /// The selected records.
     pub fingerprint: Print,
     /// One iteration's committed digest, `None` on a pending arm.
@@ -119,10 +190,9 @@ pub struct Observed {
     /// The warm iteration's instructions.
     pub warm_count: Option<u64>,
     /// The pinned CPUs, empty from a harness that records none.
-    #[serde(default, deserialize_with = "cpus")]
+    #[serde(default)]
     pub cpus: Vec<Cpu>,
     /// The host.
-    #[serde(default, deserialize_with = "host")]
     pub host: Option<Host>,
     #[serde(default)]
     diagnosis_n: bool,
@@ -133,12 +203,9 @@ pub struct Observed {
 pub struct Measured {
     /// The arm.
     pub id: Name,
-    /// Iterations a run.
-    pub n: NonZeroU64,
-    /// Operations an iteration.
-    pub b: NonZeroU64,
-    /// What one operation is.
-    pub unit: Name,
+    /// What it did.
+    #[serde(flatten)]
+    pub work: Work,
     /// What it counts.
     pub metric: Name,
     /// The metric for one operation.
@@ -165,47 +232,7 @@ struct Tag {
     record: Kind,
 }
 
-/// A pinned CPU as a row writes it. Both sibling fields are written, null together without SMT.
-#[derive(Deserialize)]
-struct RowCpu {
-    cpu: usize,
-    interval_ticks: u64,
-    #[serde(deserialize_with = "Option::deserialize")]
-    sibling_cpu: Option<usize>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    sibling_busy_ticks: Option<u64>,
-}
-
-fn cpus<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Cpu>, D::Error> {
-    Vec::<RowCpu>::deserialize(from)?
-        .into_iter()
-        .map(|row| {
-            if row.sibling_cpu.is_some() != row.sibling_busy_ticks.is_some() {
-                return Err(D::Error::custom(
-                    "sibling_cpu and sibling_busy_ticks are neither both null nor both set",
-                ));
-            }
-            Ok(Cpu::new(
-                row.cpu,
-                row.sibling_cpu,
-                row.interval_ticks,
-                row.sibling_busy_ticks,
-            ))
-        })
-        .collect()
-}
-
-fn host<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Host>, D::Error> {
-    let host = Option::<Host>::deserialize(from)?;
-    let missing = host.as_ref().and_then(|host| {
-        ["hostname", "cpu_model", "kernel"]
-            .into_iter()
-            .find(|part| !host.contains_key(*part))
-    });
-    missing.map_or(Ok(host), |part| Err(D::Error::missing_field(part)))
-}
-
-/// One arm of one run: the last record of each kind, and its value.
+/// One arm of one run: a record of each kind it has, and its value.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Arm {
     /// The source that ran it.
@@ -221,19 +248,23 @@ pub struct Arm {
 }
 
 impl Arm {
-    /// Iterations a run.
+    /// What a run of it does, as its result has it before its inventory.
     #[must_use]
-    pub fn n(&self) -> Option<NonZeroU64> {
-        self.declared
-            .as_ref()
-            .map(|row| row.n)
-            .or_else(|| self.measured.as_ref().map(|row| row.n))
+    pub fn work(&self) -> Option<&Work> {
+        let measured = self.measured.as_ref().map(|row| &row.work);
+        measured.or_else(|| self.declared.as_ref().map(|row| &row.work))
     }
 
     /// Whether the inventory marks it cold.
     #[must_use]
     pub fn is_cold(&self) -> bool {
         self.declared.as_ref().is_some_and(|row| row.cold)
+    }
+
+    /// Whether a run without it fails.
+    #[must_use]
+    pub fn is_required(&self) -> bool {
+        self.declared.as_ref().is_none_or(|row| row.required)
     }
 
     /// What its value counts.
@@ -252,21 +283,9 @@ impl Arm {
 
     /// The records it selected.
     #[must_use]
-    pub const fn fingerprint(&self) -> Option<&Print> {
-        match (&self.observed, &self.measured) {
-            (Some(row), _) => Some(&row.fingerprint),
-            (None, Some(row)) => row.fingerprint.as_ref(),
-            (None, None) => None,
-        }
-    }
-
-    /// `newer`'s records over these.
-    pub fn merge(&mut self, newer: Self) {
-        self.source = newer.source;
-        self.declared = newer.declared.or_else(|| self.declared.take());
-        self.observed = newer.observed.or_else(|| self.observed.take());
-        self.measured = newer.measured.or_else(|| self.measured.take());
-        self.value = newer.value.or(self.value);
+    pub fn fingerprint(&self) -> Option<&Print> {
+        let seen = self.observed.as_ref().map(|row| &row.fingerprint);
+        seen.or_else(|| self.measured.as_ref()?.fingerprint.as_ref())
     }
 }
 
@@ -277,83 +296,141 @@ fn read<T: DeserializeOwned>(row: &str) -> Result<T, String> {
     serde_json::from_str(row).map_err(|why| format!("{why} in the BENCH_ROW {row}"))
 }
 
-/// Refuses a row from a run whose `BENCH_N` replaced the declared N.
-fn gate_reading(id: &str, diagnosis_n: bool) -> Result<(), String> {
+/// Why an inventory record can't be counted.
+fn miscounted(row: &Declared) -> Option<String> {
+    let (work, threads) = (&row.work, &row.threads);
+    if row.interference_sensitive == Some(false) && !threads.is_empty() {
+        Some(format!(
+            "declares worker threads {threads:?} and interference_sensitive false"
+        ))
+    } else if row.cold && work.n.get() != 1 {
+        Some(format!("is cold with n {}: a cold arm runs n 1", work.n))
+    } else if work.operations().is_none() {
+        let unit = &*work.unit;
+        Some(format!(
+            "has the unit {unit:?}, not record, batch or prepare"
+        ))
+    } else {
+        None
+    }
+}
+
+/// `run`'s arm `id`, of a record that a `BENCH_N` run didn't write.
+fn arm<'a>(
+    run: &'a mut SideRun,
+    source: &str,
+    id: &str,
+    diagnosis_n: bool,
+) -> Result<&'a mut Arm, String> {
     if diagnosis_n {
         return Err(format!(
             "{id} is from a diagnosis run (BENCH_N), not a gate reading"
         ));
     }
-    Ok(())
-}
-
-fn arm<'a>(run: &'a mut SideRun, source: &str, id: &str) -> &'a mut Arm {
     let arm = run.entry(id.to_owned()).or_default();
     source.clone_into(&mut arm.source);
-    arm
+    Ok(arm)
 }
 
-/// Merges an arm's inventory record into `run`.
-fn declare(run: &mut SideRun, source: &str, row: Declared) -> Result<(), String> {
-    let id: &str = &row.id;
-    gate_reading(id, row.diagnosis_n)?;
-    if row.interference_sensitive == Some(false) && !row.threads.is_empty() {
-        return Err(format!(
-            "{id} declares worker threads {:?} and interference_sensitive false",
-            row.threads
-        ));
+/// Puts `row` in its arm's `slot`, which one record alone may fill.
+fn fill<T>(slot: &mut Option<T>, row: T, id: &str, kind: &str) -> Result<(), String> {
+    match slot.replace(row) {
+        None => Ok(()),
+        Some(_) => Err(format!("{id} has two {kind} rows in one run")),
     }
-    if row.cold && row.n.get() != 1 {
-        return Err(format!(
-            "{id} is cold with n {}: a cold arm runs n 1",
-            row.n
-        ));
-    }
-    let arm = arm(run, source, id);
-    arm.declared = Some(row);
-    Ok(())
 }
 
-/// Merges `source`'s inventory file into `run`, one record a line, the prefix optional.
+/// The arms `source`'s `BENCH_ROW` lines in `text` name. Every other line is skipped.
 ///
 /// # Errors
 ///
-/// A line isn't an inventory record, is from a diagnosis run, declares an insensitive arm with
-/// threads, or a cold arm whose N isn't 1.
-pub fn inventory(run: &mut SideRun, source: &str, text: &str) -> Result<(), String> {
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .try_for_each(|line| {
-            let row = read(line.strip_prefix(ROW_PREFIX).unwrap_or(line))?;
-            declare(run, source, row)
-        })
-}
-
-/// Merges the `BENCH_ROW` lines `source` printed into `run`, skipping every other line.
-///
-/// # Errors
-///
-/// A record doesn't parse, is from a diagnosis run, or fails [`inventory`]'s checks.
-pub fn collect(run: &mut SideRun, source: &str, text: &str) -> Result<(), String> {
-    for row in text
+/// A record doesn't parse, repeats another of its kind, is from a run whose `BENCH_N` replaced the
+/// declared N, or is an inventory row whose arm can't be counted.
+pub fn collect(source: &str, text: &str) -> Result<SideRun, String> {
+    let mut run = SideRun::new();
+    for text in text
         .lines()
         .filter_map(|line| line.strip_prefix(ROW_PREFIX))
     {
-        match read::<Tag>(row)?.record {
-            Kind::Inventory => declare(run, source, read(row)?)?,
+        match read::<Tag>(text)?.record {
+            Kind::Inventory => {
+                let row: Declared = read(text)?;
+                let id = row.id.to_string();
+                if let Some(why) = miscounted(&row) {
+                    return Err(format!("{id} {why}"));
+                }
+                let arm = arm(&mut run, source, &id, row.diagnosis_n)?;
+                fill(&mut arm.declared, row, &id, "inventory")?;
+            }
             Kind::Observed => {
-                let row: Observed = read(row)?;
-                gate_reading(&row.id, row.diagnosis_n)?;
-                let arm = arm(run, source, &row.id);
-                arm.observed = Some(row);
+                let row: Observed = read(text)?;
+                let id = row.id.to_string();
+                let halved =
+                    |cpu: &Cpu| cpu.sibling_cpu.is_some() != cpu.sibling_busy_ticks.is_some();
+                if row.cpus.iter().any(halved) {
+                    return Err(format!("{id} has a sibling CPU or its ticks, not both"));
+                }
+                let arm = arm(&mut run, source, &id, row.diagnosis_n)?;
+                fill(&mut arm.observed, row, &id, "observed")?;
             }
             Kind::Result => {
-                let row: Measured = read(row)?;
-                gate_reading(&row.id, row.diagnosis_n)?;
-                let arm = arm(run, source, &row.id);
+                let row: Measured = read(text)?;
+                let id = row.id.to_string();
+                let arm = arm(&mut run, source, &id, row.diagnosis_n)?;
                 arm.value = Some(row.value);
-                arm.measured = Some(row);
+                fill(&mut arm.measured, row, &id, "result")?;
             }
+        }
+    }
+    Ok(run)
+}
+
+/// The arms a command source printed in `text`, each with a value.
+///
+/// # Errors
+///
+/// As [`collect`], or an arm has no result, or one that isn't a number over 0.
+pub fn measured(source: &str, text: &str) -> Result<SideRun, String> {
+    let run = collect(source, text)?;
+    for (id, arm) in &run {
+        match arm.value {
+            None => return Err(format!("{id} is in the inventory and has no result")),
+            Some(value) if !(value.is_finite() && value > 0.0) => {
+                return Err(format!("{id} measured {value}, which is no reading"));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(run)
+}
+
+/// Adds the arms another invocation read to a side's `run`.
+///
+/// # Errors
+///
+/// An arm is in two sources, was counted already, or its inventory row changed.
+pub fn absorb(run: &mut SideRun, more: SideRun) -> Result<(), String> {
+    for (id, arm) in more {
+        let mut known = match run.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(arm);
+                continue;
+            }
+            Entry::Occupied(known) => known,
+        };
+        let (id, old) = (known.key(), known.get());
+        if old.source != arm.source {
+            let (one, other) = (&old.source, &arm.source);
+            return Err(format!("{id} is in two sources, {one} and {other}"));
+        }
+        if old.declared != arm.declared {
+            return Err(format!("{id}'s inventory row changes between invocations"));
+        }
+        if arm.value.is_some() {
+            if old.value.is_some() {
+                return Err(format!("{id} was counted twice in one read"));
+            }
+            known.insert(arm);
         }
     }
     Ok(())
@@ -390,7 +467,8 @@ mod tests {
 
     fn observed_row(extra: &Value) -> Value {
         merged(
-            json!({"record": "observed", "id": "W1/a", "fingerprint": 7, "expect": 9,
+            json!({"record": "observed", "id": "W1/a", "tool": "gungraun", "build_class": "bench",
+                   "n": 1000, "b": 2, "unit": "record", "fingerprint": 7, "expect": 9,
                    "warm_count": 10, "state_digest": 0,
                    "cpus": [{"cpu": 0, "sibling_cpu": 1, "interval_ticks": 400, "sibling_busy_ticks": 2}],
                    "host": {"hostname": "h", "cpu_model": "m", "kernel": ""}}),
@@ -406,117 +484,193 @@ mod tests {
         )
     }
 
-    fn collected(rows: &[Value]) -> Result<SideRun, String> {
+    fn printed(rows: &[Value]) -> String {
         let mut text = "gungraun prints this\n".to_owned();
         for row in rows {
             writeln!(text, "{ROW_PREFIX}{row}").unwrap();
         }
-        let mut run = SideRun::new();
-        collect(&mut run, "app", &text).map(|()| run)
+        text
     }
 
     #[test]
-    fn an_arms_records_merge_and_a_newer_one_replaces_its_kind() {
-        let run = collected(&[
-            inventory_row(&json!({"cold": true, "n": 1, "note": "a newer harness's field"})),
-            observed_row(&json!({"fingerprint": "text"})),
-            observed_row(&json!({"warm_count": null})),
-            result_row(&json!({"id": "vs/crate", "metric": "cycles", "fingerprint": 3})),
-        ])
+    fn an_arm_is_its_records_and_a_command_sources_arm_its_result() {
+        let run = collect(
+            "app",
+            &printed(&[
+                inventory_row(&json!({"cold": true, "n": 1, "note": "a newer harness's field"})),
+                observed_row(&json!({"fingerprint": "text"})),
+                inventory_row(&json!({"id": "vs/crate"})),
+                result_row(&json!({"id": "vs/crate", "metric": "cycles", "fingerprint": 3})),
+            ]),
+        )
         .expect("good rows");
         let arm = &run["W1/a"];
         assert_eq!(
             (arm.source.as_str(), arm.is_cold(), arm.metric()),
             ("app", true, "instructions")
         );
-        assert_eq!(arm.n().map(NonZeroU64::get), Some(1));
-        assert_eq!(arm.fingerprint(), Some(&Print::Number(7)));
+        assert_eq!(arm.fingerprint(), Some(&Print::Text("text".to_owned())));
         let observed = arm.observed.as_ref().expect("an observed row");
-        assert_eq!(observed.warm_count, None);
-        assert_eq!(observed.cpus, [Cpu::new(0, Some(1), 400, Some(2))]);
+        assert_eq!(observed.cpus[0].sibling_busy_ticks, Some(2));
+        let host = observed.host.as_ref().expect("a host");
+        assert!(!host.is_readable(), "{host:?}");
         let command = &run["vs/crate"];
         assert_eq!(
             (command.metric(), command.value, command.fingerprint()),
             ("cycles", Some(123.5), Some(&Print::Number(3)))
         );
+        let ran = command.work().expect("its work");
+        assert_eq!((&*ran.tool, ran.b.get()), ("perf", 64));
+        assert!(arm.is_required() && command.is_required());
     }
 
-    /// An inventory file's lines are records whether or not they name themselves.
+    /// One operation is one record of N times B, one batch or one prepare.
     #[test]
-    fn an_inventory_file_may_leave_out_the_prefix_and_the_record_name() {
-        let text = format!(
-            "{}\n\n{ROW_PREFIX}{}\n",
-            inventory_row(&json!({"record": "gone"})),
-            inventory_row(&json!({"id": "W1/b"}))
-        );
-        let mut run = SideRun::new();
-        inventory(&mut run, "app", &text).expect("two arms");
-        assert_eq!(run.keys().collect::<Vec<_>>(), ["W1/a", "W1/b"]);
-        assert!(inventory(&mut run, "app", "[1]").is_err());
+    fn the_divisor_is_what_the_unit_counts() {
+        for (unit, operations) in [("record", 2000), ("batch", 1000), ("prepare", 1000)] {
+            let text = printed(&[inventory_row(&json!({ "unit": unit }))]);
+            let run = collect("app", &text).expect("a row");
+            let work = run["W1/a"].work().expect("its work");
+            assert_eq!(work.operations(), Some(operations), "{unit}");
+        }
     }
 
     #[test]
     fn a_bad_row_is_refused_and_named() {
         let half = json!({"cpus": [{"cpu": 0, "interval_ticks": 1, "sibling_cpu": null,
                                     "sibling_busy_ticks": 3}]});
+        let none = json!({});
         let cases = [
             (
-                inventory_row(&json!({"n": 0})),
+                vec![inventory_row(&json!({"n": 0}))],
                 "invalid value: integer `0`, expected a nonzero u64",
             ),
             (
-                inventory_row(&json!({"b": 1.5})),
+                vec![inventory_row(&json!({"b": 1.5}))],
                 "invalid type: floating point `1.5`",
             ),
-            (inventory_row(&json!({"id": ""})), "is empty"),
+            (vec![inventory_row(&json!({"id": ""}))], "is empty"),
             (
-                inventory_row(&json!({"unit": "gone"})),
+                vec![inventory_row(&json!({"unit": "gone"}))],
                 "missing field `unit`",
             ),
             (
-                inventory_row(&json!({"cold": 1})),
+                vec![inventory_row(&json!({"unit": "byte"}))],
+                "W1/a has the unit \"byte\"",
+            ),
+            (
+                vec![inventory_row(&json!({"cold": 1}))],
                 "invalid type: integer `1`, expected a boolean",
             ),
             (
-                inventory_row(&json!({"cold": true})),
+                vec![inventory_row(&json!({"cold": true}))],
                 "W1/a is cold with n 1000: a cold arm runs n 1",
             ),
             (
-                inventory_row(&json!({"threads": ["w"], "interference_sensitive": false})),
+                vec![inventory_row(
+                    &json!({"threads": ["w"], "interference_sensitive": false}),
+                )],
                 "W1/a declares worker threads [\"w\"]",
             ),
             (
-                inventory_row(&json!({"diagnosis_n": true})),
+                vec![inventory_row(&json!({"diagnosis_n": true}))],
                 "W1/a is from a diagnosis run",
             ),
             (
-                observed_row(&json!({"fingerprint": "gone"})),
+                vec![inventory_row(&none), inventory_row(&none)],
+                "W1/a has two inventory rows in one run",
+            ),
+            (
+                vec![observed_row(&none), observed_row(&none)],
+                "W1/a has two observed rows in one run",
+            ),
+            (
+                vec![result_row(&none), result_row(&json!({"value": 99.0}))],
+                "W1/a has two result rows in one run",
+            ),
+            (
+                vec![observed_row(&json!({"fingerprint": "gone"}))],
                 "missing field `fingerprint`",
             ),
             (
-                observed_row(&json!({"cpus": [{"cpu": 0, "interval_ticks": 1}]})),
+                vec![observed_row(
+                    &json!({"cpus": [{"cpu": 0, "interval_ticks": 1}]}),
+                )],
                 "missing field `sibling_cpu`",
             ),
-            (observed_row(&half), "neither both null nor both set"),
+            (vec![observed_row(&half)], "a sibling CPU or its ticks, not"),
             (
-                observed_row(&json!({"host": {"hostname": "h", "cpu_model": "m"}})),
+                vec![observed_row(
+                    &json!({"host": {"hostname": "h", "cpu_model": "m"}}),
+                )],
                 "missing field `kernel`",
             ),
             (
-                result_row(&json!({"value": true})),
+                vec![result_row(&json!({"value": true}))],
                 "invalid type: boolean `true`, expected f64",
             ),
             (
-                result_row(&json!({"record": "teardown"})),
+                vec![result_row(&json!({"record": "teardown"}))],
                 "unknown variant `teardown`",
             ),
         ];
-        for (row, want) in cases {
-            let why = collected(std::slice::from_ref(&row)).expect_err("a bad row");
-            assert!(why.contains(want), "{row}: {why}");
+        for (rows, want) in cases {
+            let why = collect("app", &printed(&rows)).expect_err("a bad row");
+            assert!(why.contains(want), "{rows:?}: {why}");
         }
-        let mut run = SideRun::new();
-        let why = collect(&mut run, "app", "BENCH_ROW {not json").expect_err("not JSON");
+        let why = collect("app", "BENCH_ROW {not json").expect_err("not JSON");
         assert!(why.ends_with("in the BENCH_ROW {not json"), "{why}");
+    }
+
+    #[test]
+    fn a_command_source_gives_every_arm_a_value_over_0() {
+        let result = |value: &str| {
+            let row = result_row(&json!({ "value": "VALUE" })).to_string();
+            format!("{ROW_PREFIX}{}\n", row.replace("\"VALUE\"", value))
+        };
+        let run = measured("rows", &result("0.5")).expect("a value");
+        assert_eq!(run["W1/a"].value, Some(0.5));
+        for (text, want) in [
+            (result("0"), "W1/a measured 0, which is no reading"),
+            (result("-3.5"), "W1/a measured -3.5, which is no reading"),
+            (result("1e999"), "number out of range"),
+            (
+                printed(&[inventory_row(&json!({}))]),
+                "W1/a is in the inventory and has no result",
+            ),
+        ] {
+            let why = measured("rows", &text).expect_err("no reading");
+            assert!(why.contains(want), "{text}: {why}");
+        }
+    }
+
+    #[test]
+    fn an_arm_is_counted_once_a_read_by_one_source() {
+        let arm = |source: &str, extra: &Value, value: Option<f64>| {
+            let mut run = collect(source, &printed(&[inventory_row(extra)])).expect("a row");
+            run.get_mut("W1/a").expect("the arm").value = value;
+            run
+        };
+        let none = json!({});
+        let listed = || arm("app", &none, None);
+        let counted = || arm("app", &none, Some(5.0));
+        for (first, second) in [(listed(), counted()), (counted(), listed())] {
+            let mut run = first;
+            absorb(&mut run, second).expect("one count");
+            assert_eq!(run["W1/a"].value, Some(5.0));
+        }
+        for (more, want) in [
+            (counted(), "W1/a was counted twice in one read"),
+            (
+                arm("app", &json!({"n": 5}), None),
+                "W1/a's inventory row changes between invocations",
+            ),
+            (
+                arm("other", &none, None),
+                "W1/a is in two sources, app and other",
+            ),
+        ] {
+            assert_eq!(absorb(&mut counted(), more), Err(want.to_owned()));
+        }
     }
 }

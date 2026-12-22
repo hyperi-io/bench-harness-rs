@@ -16,12 +16,16 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use bench_harness::verdict::is_win;
 use serde_json::{Value, json};
 
 use super::compare::Row;
 use crate::bundle::out::RUNS;
 use crate::error::{Error, at};
+use crate::verdict::Verdict;
+
+/// What a run says under its table, since a reader of the table alone would take it for a gate.
+pub const EXPLORATORY: &str =
+    "Exploratory: the floors come from this run alone, so no verdict here gates a change.";
 
 /// A new directory `out/runs/<run_id>`, which stays. The run id is the UTC start to the second and
 /// six characters no other run there has.
@@ -40,20 +44,24 @@ pub fn run_dir(out: &Path, started: jiff::Timestamp) -> Result<PathBuf, Error> {
     Ok(dir.keep())
 }
 
-/// One row's verdict line.
+/// One row's verdict line, its numbers in full.
 #[must_use]
 pub fn verdict_line(row: &Row) -> Value {
-    let line = &row.line;
+    let (deltas, control) = (row.deltas.as_ref(), row.control.as_ref());
     json!({
-        "id": line.id, "metric": row.metric, "cold": row.cold, "status": line.status,
-        "verdict": line.verdict, "win": is_win(&line.verdict), "gate": row.gate,
-        "control_id": row.control_id, "control_delta_pct": row.control_delta_pct,
-        "unit": row.unit, "n": line.n, "b": row.b, "before": line.before, "after": line.after,
-        "delta_pct": line.delta_pct, "delta_min": line.delta_min, "delta_max": line.delta_max,
-        "pairs": line.pairs, "recheck_delta_pct": line.recheck_delta_pct,
-        "noise_floor": line.noise_floor, "build_floor": line.build_floor,
-        "fingerprint": row.fingerprint, "expect_before": row.expect[0],
-        "expect_after": row.expect[1], "failed": row.failed,
+        "id": row.id, "workload": row.workload, "metric": row.metric, "unit": row.unit,
+        "n": row.n, "b": row.b, "cold": row.cold, "before": row.before, "after": row.after,
+        "delta_pct": deltas.map(|deltas| deltas.median),
+        "delta_min": deltas.map(|deltas| deltas.low),
+        "delta_max": deltas.map(|deltas| deltas.high),
+        "pairs": deltas.map(|deltas| &deltas.pairs), "recheck_delta_pct": row.recheck,
+        "noise_floor": row.floors.map(|floors| floors.noise),
+        "build_floor": row.floors.and_then(|floors| floors.build),
+        "control_id": control.map(|control| &control.id),
+        "control_delta_pct": control.and_then(|control| control.change),
+        "exploratory": true, "verdict": row.verdict.as_ref().map(Verdict::to_string),
+        "win": row.failed.is_none() && row.verdict.as_ref().is_some_and(Verdict::is_win),
+        "notes": row.notes, "failed": row.failed,
     })
 }
 
@@ -61,32 +69,32 @@ pub fn verdict_line(row: &Row) -> Value {
 #[must_use]
 pub fn table(rows: &[Row]) -> String {
     let cell = |text: &str| text.replace('|', "\\|");
+    let percent = |value: Option<f64>| value.map_or_default(|value| format!("{value:+.3}"));
+    let count = |value: Option<f64>| value.map_or_default(|value| format!("{value:.1}"));
     let mut text = "\
-| Arm | Verdict | Change % | Range % | Before | After | Floor % | Control | Control % | Status |
+| Arm | Verdict | Change % | Range % | Before | After | Floor % | Control | Control % | Notes |
 |---|---|---|---|---|---|---|---|---|---|
 "
     .to_owned();
     for row in rows {
-        let line = &row.line;
-        let range = if line.delta_min.is_empty() {
-            String::new()
-        } else {
-            format!("{} to {}", line.delta_min, line.delta_max)
-        };
+        let (deltas, control) = (row.deltas.as_ref(), row.control.as_ref());
         let _ = writeln!(
             text,
-            "| {} | {} | {} | {range} | {} | {} | {} | {} | {} | {} |",
-            cell(&line.id),
-            cell(&line.verdict),
-            line.delta_pct,
-            line.before,
-            line.after,
-            line.noise_floor,
-            cell(&row.control_id),
-            row.control_delta_pct,
-            cell(&line.status)
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            cell(&row.id),
+            cell(&row.outcome()),
+            percent(deltas.map(|deltas| deltas.median)),
+            deltas.map_or_default(|deltas| format!("{:+.3} to {:+.3}", deltas.low, deltas.high)),
+            count(row.before),
+            count(row.after),
+            row.floors
+                .map_or_default(|floors| format!("{:.3}", floors.larger())),
+            control.map_or_default(|control| cell(&control.id)),
+            percent(control.and_then(|control| control.change)),
+            cell(&row.notes.join("; "))
         );
     }
+    let _ = writeln!(text, "\n{EXPLORATORY}");
     text
 }
 

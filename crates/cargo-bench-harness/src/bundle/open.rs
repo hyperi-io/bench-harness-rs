@@ -17,6 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use bench_harness::internal::CLASS_VAR;
+
 use super::sums::{check_sums, copy_tree};
 use super::{MANIFEST, Manifest, PROOF, RECHECK_SIDES, SIDES, all_sides, manifest};
 use crate::block::{self, Block, Source};
@@ -156,6 +158,10 @@ impl Target {
             .env(FIXTURES_ENV, &self.fixtures)
             .env("PATH", path)
             .env(RUNNER_ENV, &self.runner);
+        // A prebuilt pair's profile isn't known, so its rows say what the caller's environment does.
+        if !self.block.profile.is_empty() {
+            command.env(CLASS_VAR, &self.block.profile);
+        }
         Ok((command, home))
     }
 

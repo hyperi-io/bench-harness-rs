@@ -307,9 +307,6 @@ pub struct MicroCount {
     /// glibc's tcache count
     #[arg(long, value_name = "COUNT", default_value_t = micro::TCACHE)]
     pub tcache: u32,
-    /// Count under Callgrind instead of perf stat
-    #[arg(long, conflicts_with = "events")]
-    pub callgrind: bool,
     /// The perf events, comma-separated
     #[arg(long, value_name = "EVENTS", default_value = perf_stat::INSTRUCTIONS)]
     pub events: String,
@@ -359,9 +356,6 @@ pub struct MicroAb {
     /// Elapsed time in place of instructions
     #[arg(long)]
     pub elapsed: bool,
-    /// Count under Callgrind instead of perf stat
-    #[arg(long, conflicts_with_all = ["elapsed", "side"])]
-    pub callgrind: bool,
     /// Cycles and branch misses of A as well, when counting instructions
     #[arg(long)]
     pub side: bool,
@@ -526,8 +520,8 @@ fn report_done(cx: &Context, report: &Report) -> Done {
             output::table(&outcome.rows).trim_end()
         ),
         bare: dir.to_string(),
-        failed: (outcome.failed > 0)
-            .then(|| format!("{} row(s) failed, written to {dir}", outcome.failed)),
+        failed: (outcome.failed() > 0)
+            .then(|| format!("{} row(s) failed, written to {dir}", outcome.failed())),
     }
 }
 
@@ -597,11 +591,7 @@ fn micro_count(cx: &Context, args: &MicroCount) -> Result<Done, Error> {
         exe: &exe,
         arm: &args.arm,
         iterations: &args.iterations,
-        events: if args.callgrind {
-            Vec::new()
-        } else {
-            args.events.split(',').map(str::to_owned).collect()
-        },
+        events: args.events.split(',').map(str::to_owned).collect(),
         tcache: args.tcache,
         cpus: micro_cpus(args.pin, false)?,
         lock_wait: args.lock_wait,
@@ -670,8 +660,6 @@ fn micro_ab(cx: &Context, args: &MicroAb) -> Result<Done, Error> {
         builds,
         measure: if args.elapsed {
             perf_stat::Measure::Elapsed
-        } else if args.callgrind {
-            perf_stat::Measure::Callgrind
         } else {
             perf_stat::Measure::Instructions
         },
@@ -920,18 +908,8 @@ mod tests {
             ("ab --base v1 --recheck", ErrorKind::MissingRequiredArgument),
             ("ab build --out bundle", ErrorKind::MissingRequiredArgument),
             ("micro count exe arm", ErrorKind::MissingRequiredArgument),
-            (
-                "micro count exe arm 100 --callgrind --events cycles:u",
-                ErrorKind::ArgumentConflict,
-            ),
-            (
-                "micro ab instr_csv --callgrind --elapsed",
-                ErrorKind::ArgumentConflict,
-            ),
-            (
-                "micro ab instr_csv --callgrind --side",
-                ErrorKind::ArgumentConflict,
-            ),
+            // Callgrind counts on a simulated CPU, so no command takes its count.
+            ("micro ab instr_csv --callgrind", ErrorKind::UnknownArgument),
             ("micro ab instr_csv --repeats 0", ErrorKind::ValueValidation),
             (
                 "micro ab instr_csv --elapsed --warmup inf",

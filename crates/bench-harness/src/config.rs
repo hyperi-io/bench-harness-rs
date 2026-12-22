@@ -19,6 +19,7 @@ use crate::inventory::{declared, inventory, inventory_name, pending_summary, wri
 use crate::row::ROWS_VAR;
 
 pub const ALLOCATOR_VAR: &str = "BENCH_ALLOCATOR";
+/// The `build_class` every row of a run has.
 pub const CLASS_VAR: &str = "BENCH_BUILD_CLASS";
 
 /// glibc's per-thread malloc cache size the measured runs use unless the bench names another.

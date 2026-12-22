@@ -24,7 +24,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::error::Error;
 
-/// How often a running child is checked.
+/// The longest a running child goes unchecked. The first check comes at 1 ms and each wait doubles,
+/// so 200 short processes don't take 200 of these.
 const POLL: Duration = Duration::from_millis(50);
 /// How long one build or bench run may take before its process group is killed.
 pub const LIMIT: Duration = Duration::from_hours(24);
@@ -153,6 +154,7 @@ fn joined(reader: JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>, Error> {
 /// Waits for `child`, the leader of its own group, killing the group past [`LIMIT`] or on a signal.
 fn wait_group(child: &mut Child, interrupt: &Interrupt) -> Result<ExitStatus, Error> {
     let deadline = Instant::now() + LIMIT;
+    let mut wait = Duration::from_millis(1);
     loop {
         if let Some(status) = child.try_wait().map_err(Error::from_io)? {
             return Ok(status);
@@ -174,6 +176,7 @@ fn wait_group(child: &mut Child, interrupt: &Interrupt) -> Result<ExitStatus, Er
             child.wait().map_err(Error::from_io)?;
             return Err(why);
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(POLL);
     }
 }

@@ -1,5 +1,5 @@
 {
- "source": "grippo scripts/bench_optimised.py at a97ad6ce6: counts, callgrind, iterations and spread",
+ "source": "grippo scripts/bench_optimised.py at a97ad6ce6: counts, iterations and spread",
  "perf": [
   {"name": "one event", "events": ["instructions:u"], "returncode": 0, "stderr": "1234,,instructions:u,1000,100.00,,\n", "counts": {"instructions:u": 1234}},
   {"name": "a hybrid host's two core types, one not counted", "events": ["instructions:u"], "returncode": 0, "stderr": "5000,,cpu_core/instructions/u,1000,100.00,,\n<not counted>,,cpu_atom/instructions/u,0,0.00,,\n", "counts": {"instructions:u": 5000}},
@@ -10,11 +10,6 @@
   {"name": "a scaled count fails", "events": ["instructions:u"], "returncode": 0, "stderr": "8000,,instructions:u,600,60.00,,\n", "error": "perf scaled a count, so pin the run with --pin:"},
   {"name": "a zero count fails", "events": ["instructions:u"], "returncode": 0, "stderr": "0,,instructions:u,1000,100.00,,\n", "error": "perf gave no instructions:u count:"},
   {"name": "no line for the event fails", "events": ["instructions:u"], "returncode": 0, "stderr": "12,,cycles:u,1000,100.00,,\n", "error": "perf gave no instructions:u count:"}
- ],
- "callgrind": [
-  {"name": "a count", "returncode": 0, "stderr": "==9== Events    : Ir\n==9== Collected : 123456789\n==9== I refs: 1\n", "count": 123456789},
-  {"name": "the first count", "returncode": 0, "stderr": "==9== Collected : 5\n==9== Collected : 6\n", "count": 5},
-  {"name": "no count fails", "returncode": 0, "stderr": "==9== nothing\n", "error": "callgrind gave no count:"}
  ],
  "sizing": [
   {"name": "an instruction count fills its time", "elapsed": false, "seconds": 2.0, "times": [0.01, 0.01, 0.01, 0.4, 0.4, 0.4], "asked": [0, 0, 0, 100, 100, 100], "n": 512},
@@ -28,7 +23,6 @@
  "spread": [
   {"name": "median under 4 repeats, range", "runs": [10.0, 12.0, 11.0], "centre": "median", "spread": 18.181818181818183},
   {"name": "median at 4 repeats, middle half", "runs": [10.0, 12.0, 11.0, 30.0], "centre": "median", "spread": 50.0},
-  {"name": "median at 5 repeats, middle half", "runs": [1.0, 2.0, 3.0, 4.0, 100.0], "centre": "median", "spread": 66.66666666666667},
-  {"name": "a zero centre", "runs": [0.0, 0.0], "centre": "median", "spread": 0.0}
+  {"name": "median at 5 repeats, middle half", "runs": [1.0, 2.0, 3.0, 4.0, 100.0], "centre": "median", "spread": 66.66666666666667}
  ]
 }

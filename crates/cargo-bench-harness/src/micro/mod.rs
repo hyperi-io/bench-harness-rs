@@ -7,7 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Micro benches: an example that runs `<exe> <arm> <n>`, one primitive against its alternative,
-//! counted under perf stat or Callgrind, or timed.
+//! counted under perf stat or timed.
 //!
 //! [`count`](count()) gives raw counts at the iterations asked, and [`ab`] an estimate an iteration
 //! for each arm of one build or two. Every count and timing runs in one host session: the host
@@ -16,6 +16,7 @@
 pub mod ab;
 pub mod perf_stat;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::error::Error;
 use crate::group::{Interrupt, output_group, shown};
 use crate::host::{CpuChoice, Plan, Session};
+use crate::work;
 use perf_stat::Counter;
 
 /// glibc's per-thread malloc cache. Its state differs between processes and moves an instruction
@@ -32,8 +34,6 @@ use perf_stat::Counter;
 pub const TCACHE: u32 = 4096;
 /// The CPU a shared bench slot hands a job, which takes the place of `--pin`.
 pub const SHARED_CPU: &str = "HYPERI_AI_BENCH_CPU";
-/// The name a Callgrind count goes by.
-pub const CALLGRIND_EVENT: &str = "Ir";
 
 /// `GLIBC_TUNABLES` for a measured run: any already set, then the malloc cache at `tcache`.
 #[must_use]
@@ -89,37 +89,49 @@ pub fn plan(cpus: CpuChoice, elapsed: bool) -> Plan {
     }
 }
 
-/// What a run printed, stdout then stderr, once it exited 0.
+/// What a run printed on stdout, once it exited 0.
 ///
 /// # Errors
 ///
 /// The program can't start, exits non-zero (its stderr in the message), runs past its time, or a
 /// signal arrives.
-pub fn run_out(command: &mut Command, interrupt: &Interrupt) -> Result<(String, String), Error> {
+pub fn run_out(command: &mut Command, interrupt: &Interrupt) -> Result<String, Error> {
     let out = output_group(command, interrupt)?;
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
         let line = shown(command);
         return Err(Error::Failed(format!("{line} failed:\n{stderr}")));
     }
-    Ok((String::from_utf8_lossy(&out.stdout).into_owned(), stderr))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The arms `exe list` prints, split on whitespace.
 ///
 /// # Errors
 ///
-/// `exe list` fails.
+/// `exe list` fails, prints no arm, or prints one twice.
 pub fn arms(exe: &Path, interrupt: &Interrupt) -> Result<Vec<String>, Error> {
-    let (stdout, _) = run_out(Command::new(exe).arg("list"), interrupt)?;
-    Ok(stdout.split_whitespace().map(str::to_owned).collect())
+    let stdout = run_out(Command::new(exe).arg("list"), interrupt)?;
+    let arms: Vec<String> = stdout.split_whitespace().map(str::to_owned).collect();
+    if arms.is_empty() {
+        return Err(Error::Failed(format!("{} lists no arm", exe.display())));
+    }
+    once_each(&arms).map_err(|why| format!("{} lists {why}", exe.display()))?;
+    Ok(arms)
+}
+
+/// Fails on the first of `names` that comes twice.
+fn once_each(names: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    let twice = names.iter().find(|name| !seen.insert(*name));
+    twice.map_or(Ok(()), |name| Err(format!("{name} twice")))
 }
 
 /// The arms asked for, `wanted` a comma list, every one of them listed. No list asks for all.
 ///
 /// # Errors
 ///
-/// An arm asked for isn't listed.
+/// An arm asked for isn't listed, or is asked for twice.
 pub fn chosen_arms(
     exe: &Path,
     listed: &[String],
@@ -129,6 +141,7 @@ pub fn chosen_arms(
         return Ok(listed.to_vec());
     };
     let chosen: Vec<String> = wanted.split(',').map(str::to_owned).collect();
+    once_each(&chosen).map_err(|why| format!("--arms names {why}"))?;
     let missing: Vec<&str> = chosen
         .iter()
         .filter(|arm| !listed.contains(arm))
@@ -154,7 +167,7 @@ pub struct Ask<'a> {
     pub arm: &'a str,
     /// The iterations, each counted in turn.
     pub iterations: &'a [u64],
-    /// perf's events, empty for Callgrind's count.
+    /// perf's events.
     pub events: Vec<String>,
     /// glibc's malloc cache count.
     pub tcache: u32,
@@ -179,20 +192,16 @@ pub fn count(
     interrupt: &Interrupt,
 ) -> Result<(Vec<Counted>, Value), Error> {
     let plan = plan(ask.cpus.clone(), false);
+    let work = work::fresh()?;
     let session = Session::open(ask.lock_wait, &plan, interrupt, progress)?;
     let counter = Counter {
         tcache: ask.tcache,
+        dir: work.path(),
         interrupt,
     };
     let mut readings = Vec::with_capacity(ask.iterations.len());
     for &n in ask.iterations {
-        let counts = if ask.events.is_empty() {
-            let count = counter.callgrind(ask.exe, ask.arm, n)?;
-            vec![(CALLGRIND_EVENT.to_owned(), count)]
-        } else {
-            counter.perf(ask.exe, ask.arm, n, &ask.events)?
-        };
-        readings.push((n, counts));
+        readings.push((n, counter.perf(ask.exe, ask.arm, n, &ask.events)?));
     }
     Ok((readings, session.close()))
 }
@@ -266,6 +275,7 @@ mod tests {
                 Some("a,z"),
                 Err("/x/instr_csv has no arm z, it has a, b, c"),
             ),
+            (Some("a,b,a"), Err("--arms names a twice")),
         ] {
             let want = want
                 .map(|arms| arms.into_iter().map(str::to_owned).collect())

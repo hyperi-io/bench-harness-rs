@@ -16,21 +16,21 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bench_harness::verdict::{ABBA, NEAR_FLOOR};
 use serde_json::{Value, json};
 
 use crate::block::{self, Block, FileName, Source};
 use crate::bundle::open::{self, Target, place};
-use crate::bundle::{FLOOR_SIDES, RECHECK_SIDES, SIDES, name_of};
+use crate::bundle::{FLOOR_SIDES, Manifest, RECHECK_SIDES, SIDES, name_of};
 use crate::error::Error;
 use crate::group::Interrupt;
 use crate::host::{Plan, Session};
 use crate::record::Name;
-use crate::run::compare::{self, Context, Outcome};
+use crate::run::compare::{self, Context, Outcome, Row};
 use crate::run::output::{self, run_dir};
 use crate::run::proof::{Proof, proof};
 use crate::run::{ColdPlan, Invocations, Reads, read_all, read_log, select};
 use crate::runner::RUNNER;
+use crate::verdict::ABBA;
 
 /// How a run measures.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,12 +56,33 @@ pub struct Report {
     pub record: Value,
 }
 
+/// What differs between the two sides' builds besides their source. A prebuilt pair has no manifest
+/// to read it from.
+fn build_differences(sides: &BTreeMap<String, Target>) -> Vec<String> {
+    fn rustc(manifest: &Manifest) -> &str {
+        manifest.rustc.lines().next().unwrap_or("")
+    }
+    let [Some(before), Some(after)] = SIDES.map(|side| sides.get(side)?.manifest.as_ref()) else {
+        return Vec::new();
+    };
+    [
+        ("rustc", rustc(before), rustc(after)),
+        ("profile", &before.profile, &after.profile),
+        ("RUSTFLAGS", &before.rustflags, &after.rustflags),
+    ]
+    .into_iter()
+    .filter(|(_, before, after)| before != after)
+    .map(|(name, before, after)| format!("{name} {before} -> {after}"))
+    .collect()
+}
+
 /// Measures `targets` under the host lock and writes the run under `out/runs/`, telling `progress`
 /// of each wait.
 ///
 /// # Errors
 ///
-/// The host lock is held, a run fails, the sides list no arm in common, or a signal arrives.
+/// The host lock is held, a run fails, the sides have no shown arm in common, neither has the
+/// block's `control_arm`, or a signal arrives.
 pub fn measure(
     targets: Vec<Target>,
     out: &Path,
@@ -85,7 +106,7 @@ pub fn measure(
         .filter(|side| sides.contains_key(**side))
         .map(|side| (*side).to_owned())
         .collect();
-    let mut order: Vec<String> = ABBA.iter().map(ToString::to_string).collect();
+    let mut order: Vec<String> = ABBA.map(|side| SIDES[side].to_owned()).to_vec();
     order.extend(floors.iter().cloned());
     let mut plan = ColdPlan::default();
     let mut log = Invocations::new(dir.join("invocations"), interrupt);
@@ -95,34 +116,36 @@ pub fn measure(
     let reads = read_all(&sides, &order, turns, &mut plan, pattern, &mut log)?;
     let proof = proof(&after, &mut log)?;
     let arms = compare::arms(&reads);
-    let selection = select(&arms, pattern, &after.block.control_arm);
-    let ctx = Context {
-        floors,
-        blocks: how.blocks,
-        controls: compare::controls(&arms, &after.block.control_arm),
-        gungraun: after.bins.keys().cloned().collect(),
-    };
-    let judge = |recheck: Option<&Reads>, plan: &ColdPlan| {
-        compare::compare(&reads, recheck, &ctx, &selection, (plan, &proof))
-    };
-    let mut outcome = judge(None, &plan);
-    if !outcome.rows.iter().any(|row| {
-        selection.shown.contains(&row.line.id) && !row.line.status.starts_with("only in ")
-    }) {
+    let control_arm = after.block.control_arm.clone();
+    if !control_arm.is_empty() && !arms.contains_key(&control_arm) {
+        return Err(Error::Failed(format!(
+            "the bench: block's control_arm {control_arm:?} names no arm of either side"
+        )));
+    }
+    let selection = select(&arms, pattern, &control_arm);
+    let mut shown = selection.shown.iter();
+    if !shown.any(|id| compare::in_common(&reads, id)) {
         return Err(Error::Failed(pattern.map_or_else(
             || "the two sides list no arm in common".to_owned(),
             |pattern| format!("--filter {pattern:?} matches no arm both sides list"),
         )));
     }
-    let near = outcome
-        .rows
-        .iter()
-        .any(|row| row.line.verdict.starts_with(NEAR_FLOOR));
+    let ctx = Context {
+        floors,
+        blocks: how.blocks,
+        control_arm,
+        builds: build_differences(&sides),
+    };
+    let judge = |recheck: Option<&Reads>, plan: &ColdPlan| {
+        compare::compare(&reads, recheck, &ctx, &selection, (plan, &proof))
+    };
+    let mut outcome = judge(None, &plan);
+    let near = outcome.rows.iter().any(Row::needs_recheck);
     let mut recheck = Reads::new();
     if near && RECHECK_SIDES.iter().all(|side| sides.contains_key(*side)) {
         progress("a row is near its build floor: reading the recheck rebuilds");
         let turns = (how.blocks, order.len() * how.blocks);
-        let order: Vec<String> = ABBA.iter().map(|side| format!("recheck-{side}")).collect();
+        let order: Vec<String> = ABBA.map(|side| RECHECK_SIDES[side].to_owned()).to_vec();
         recheck = read_all(&sides, &order, turns, &mut plan, pattern, &mut log)?;
         outcome = judge(Some(&recheck), &plan);
     }
@@ -133,7 +156,7 @@ pub fn measure(
         .collect();
     let mut log_reads = read_log(&reads, &revisions);
     log_reads.extend(read_log(&recheck, &revisions));
-    let of_manifests = |of: fn(&crate::bundle::Manifest) -> Value| -> Vec<Value> {
+    let of_manifests = |of: fn(&Manifest) -> Value| -> Vec<Value> {
         let manifests = SIDES.iter().filter_map(|side| sides.get(*side));
         manifests
             .map(|target| target.manifest.as_ref().map_or(Value::Null, of))
@@ -151,7 +174,7 @@ pub fn measure(
         "overlays": of_manifests(|manifest| json!(manifest.overlay)),
         "processes": plan.processes,
         "below_floor": plan.below_floor,
-        "failed": outcome.failed,
+        "failed": outcome.failed(),
         "warnings": outcome.warnings,
         "proof": proof,
         "host_check": host["host_check"],

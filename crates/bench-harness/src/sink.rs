@@ -40,7 +40,8 @@ impl Sink {
         self.digest = xxh3_64_with_seed(bytes, self.digest);
     }
 
-    /// Fold bytes of a byte-stream output, which has no record boundaries.
+    /// Fold bytes of a byte-stream output, which has no record boundaries. Each call folds as one
+    /// piece, so the same bytes in other pieces give another digest.
     #[inline(never)]
     pub fn stream(&mut self, bytes: &[u8]) {
         self.digest = xxh3_64_with_seed(bytes, self.digest);

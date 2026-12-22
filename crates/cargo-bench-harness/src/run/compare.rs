@@ -1,67 +1,176 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/run/compare.rs
-// Purpose:   Each arm's row judged in exploratory mode, and the run's verdicts
+// Purpose:   Each arm's row judged from both sides' reads, and the rules that take in the whole run
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Each arm's row judged in exploratory mode.
+//! Each arm's row judged from both sides' reads, and the rules that take in the whole run.
 //!
-//! Exploratory mode has no committed baseline: the gate floor is this run's after spread, the
-//! build floor needs floor rebuilds, and the arms compared are those both static inventories list.
+//! No committed baseline is read: the noise floor is the wider spread of this run's own reads, and
+//! the build floor needs floor rebuilds. Two reads compare only when their facts agree.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use bench_harness::verdict::{
-    self, ArmTicks, Floors, Host, Line, ReadCpus, Recheck, Side, SideReads, counts_instructions,
-    expected_reads, gate, judged_noise, median_text, pct, predates_cpus,
-};
+use std::collections::BTreeMap;
 
 use super::proof::Proof;
-use super::{ColdPlan, Reads, Selection, Taken, is_control};
-use crate::record::{Arm, Observed, Print, SideRun};
+use super::{COLD_TICKS, ColdPlan, MAX_PROCESSES, Reads, Selection, Taken, is_control};
+use crate::bundle::{RECHECK_SIDES, SIDES};
+use crate::record::{Arm, Cpu, Print, SideRun, Work};
+use crate::verdict::{
+    Band, COUNT_FLOOR, Deltas, Floors, Hold, NON_RESETTABLE_FROM, Verdict, judge, median, settle,
+    spread_pct, warm_hold,
+};
 
-/// The status of an arm whose candidate's cold read stayed short at 200 processes.
-pub const BELOW_FLOOR: &str = "below_floor";
-/// The verdict suffix of an arm with no committed expected digest on either side.
-pub const PENDING_DIGEST: &str = " (provisional: no committed expected digest on either side)";
+/// The least ticks a read spans.
+pub const MIN_TICKS: u64 = 200;
+/// A sibling busy past one tick in this many of the read's may have moved the count.
+pub const SIBLING_SHARE: u64 = 100;
+/// The busy ticks a sibling is always allowed.
+pub const SIBLING_TICKS: u64 = 2;
+/// The fact two sides may both leave unknown, which holds the row's verdict.
+const DIGEST: &str = "expected digest";
 
-/// A row: the verdict module's line and what a reader needs beside it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// What two reads must agree on to compare, by name, `None` where the arm doesn't report it. A
+/// command source's row has none of what the harness adds.
+fn facts(arm: &Arm) -> [(&'static str, Option<String>); 13] {
+    let text = |print: Option<&Print>| print.map(Print::to_string);
+    let (work, seen, declared) = (arm.work(), arm.observed.as_ref(), arm.declared.as_ref());
+    let host = seen.and_then(|seen| seen.host.as_ref());
+    [
+        ("input fingerprint", text(arm.fingerprint())),
+        ("N", work.map(|work| work.n.to_string())),
+        ("B", work.map(|work| work.b.to_string())),
+        ("unit", work.map(|work| work.unit.to_string())),
+        ("tool", work.map(|work| work.tool.to_string())),
+        ("build class", work.map(|work| work.build_class.to_string())),
+        ("metric", Some(arm.metric().to_owned())),
+        (DIGEST, text(seen.and_then(|seen| seen.expect.as_ref()))),
+        (
+            "start state",
+            text(seen.and_then(|seen| seen.state_digest.as_ref())),
+        ),
+        (
+            "end state",
+            text(seen.and_then(|seen| seen.end_state_digest.as_ref())),
+        ),
+        ("cold flag", declared.map(|row| row.cold.to_string())),
+        (
+            "resettable flag",
+            declared.and_then(|row| Some(row.resettable?.to_string())),
+        ),
+        (
+            "host",
+            host.filter(|host| host.is_readable())
+                .map(|host| format!("{} / {} / {}", host.hostname, host.cpu_model, host.kernel)),
+        ),
+    ]
+}
+
+/// The facts that differ between two reads of one build.
+pub(super) fn changed(one: &Arm, other: &Arm) -> Vec<&'static str> {
+    let pairs = facts(one).into_iter().zip(facts(other));
+    pairs
+        .filter(|((_, one), (_, other))| one != other)
+        .map(|((name, _), _)| name)
+        .collect()
+}
+
+/// The facts that differ between the sides, each with both values, and those one side leaves unknown.
+/// Both sides may leave the expected digest unknown, and a command source's row any fact.
+fn disagreements(before: &Arm, after: &Arm) -> (Vec<String>, Vec<String>) {
+    let harness = before.observed.is_some() || after.observed.is_some();
+    let (mut differ, mut unknown) = (Vec::new(), Vec::new());
+    for ((name, old), (_, new)) in facts(before).into_iter().zip(facts(after)) {
+        match (old, new) {
+            (Some(old), Some(new)) if old == new => {}
+            (Some(old), Some(new)) => differ.push(format!("{name} {old} -> {new}")),
+            (None, None) if name == DIGEST || !harness => {}
+            (old, new) => {
+                let sides = [(SIDES[0], old), (SIDES[1], new)];
+                let missing = sides.into_iter().filter(|(_, fact)| fact.is_none());
+                let missing: Vec<&str> = missing.map(|(side, _)| side).collect();
+                unknown.push(format!("{name} unknown on {}", missing.join(" and ")));
+            }
+        }
+    }
+    (differ, unknown)
+}
+
+/// What a workload's control did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    /// Its row id.
+    pub id: String,
+    /// Its median change in percent, `None` when it has none.
+    pub change: Option<f64>,
+}
+
+/// One arm's row.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
-    /// The judged line.
-    pub line: Line,
-    /// Whether the row is gated, and why not.
-    pub gate: String,
+    /// The arm.
+    pub id: String,
+    /// Its workload, empty for a command source's row.
+    pub workload: String,
     /// What one operation is.
     pub unit: String,
-    /// The batch size.
-    pub b: String,
     /// What the row counts.
     pub metric: String,
-    /// The inventory's cold flag.
+    /// Iterations a run.
+    pub n: u64,
+    /// Records an iteration.
+    pub b: u64,
+    /// Whether it's counted cold.
     pub cold: bool,
-    /// The input fingerprint both sides agreed on.
-    pub fingerprint: String,
-    /// Each side's expected digest.
-    pub expect: [String; 2],
-    /// The arm's workload.
-    pub workload: String,
-    /// The workload's control arm.
-    pub control_id: String,
-    /// The control's printed change.
-    pub control_delta_pct: String,
-    /// Whether the row failed the run.
-    pub failed: bool,
+    /// The before reads' median, for one operation.
+    pub before: Option<f64>,
+    /// The after reads'.
+    pub after: Option<f64>,
+    /// Each pair's change.
+    pub deltas: Option<Deltas>,
+    /// The recheck's median change.
+    pub recheck: Option<f64>,
+    /// What the changes are judged against.
+    pub floors: Option<Floors>,
+    /// The verdict, `None` for a row with nothing to judge.
+    pub verdict: Option<Verdict>,
+    /// The workload's control.
+    pub control: Option<Control>,
+    /// What a reader should know beside the verdict.
+    pub notes: Vec<String>,
+    /// Why the row fails the run.
+    pub failed: Option<String>,
 }
 
 impl Row {
-    /// A row with no reading, for the arm `id`.
-    fn new(id: &str, status: &str) -> Self {
+    fn new(id: &str, arm: &Arm) -> Self {
+        let work = arm.work();
         Self {
-            line: Line::new(id, status),
+            id: id.to_owned(),
+            workload: arm.workload().to_owned(),
+            unit: work.map_or_default(|work| work.unit.to_string()),
+            metric: arm.metric().to_owned(),
+            n: work.map_or(0, |work| work.n.get()),
+            b: work.map_or(0, |work| work.b.get()),
+            cold: arm.is_cold(),
             ..Self::default()
+        }
+    }
+
+    /// Whether a recheck would settle it.
+    #[must_use]
+    pub fn needs_recheck(&self) -> bool {
+        matches!(&self.verdict, Some(Verdict::Judged { holds, .. }) if holds.contains(&Hold::NearFloor))
+    }
+
+    /// The verdict or the failure as text.
+    #[must_use]
+    pub fn outcome(&self) -> String {
+        match (&self.failed, &self.verdict) {
+            (Some(why), _) => format!("failed: {why}"),
+            (None, Some(verdict)) => verdict.to_string(),
+            (None, None) => "no verdict".to_owned(),
         }
     }
 }
@@ -73,307 +182,281 @@ pub struct Context {
     pub floors: Vec<String>,
     /// ABBA blocks read.
     pub blocks: usize,
-    /// The control arms.
-    pub controls: BTreeSet<String>,
-    /// The gungraun sources, whose arms the harness reports in full.
-    pub gungraun: BTreeSet<String>,
+    /// The block's `control_arm`, empty for none.
+    pub control_arm: String,
+    /// What differs between the two builds besides their source.
+    pub builds: Vec<String>,
 }
 
-/// The fields two sides must agree on for an arm to compare, each `None` where the side doesn't
-/// report it. A host with an unreadable part counts as unreported.
-fn facts(arm: &Arm) -> [(&'static str, Option<String>); 6] {
-    let seen = arm.observed.as_ref();
-    let print = |of: fn(&Observed) -> &Option<Print>| {
-        seen.and_then(|seen| of(seen).as_ref().map(Print::to_string))
+/// `id`'s reads on `side`, every one the run asked for and all of one bench.
+fn whole<'a>(reads: &'a Reads, side: &str, id: &str, ctx: &Context) -> Result<&'a Taken, String> {
+    let taken = reads.get(side).and_then(|arms| arms.get(id));
+    let taken = taken.ok_or_else(|| format!("missing on {side}"))?;
+    let floor = ctx.floors.iter().any(|floor| floor == side);
+    let want = if floor { ctx.blocks } else { 2 * ctx.blocks };
+    if taken.reads.len() != want {
+        let got = taken.reads.len();
+        return Err(format!("{got} of {want} reads on {side}"));
+    }
+    if !taken.unsteady.is_empty() {
+        let unsteady: Vec<&str> = taken.unsteady.iter().copied().collect();
+        let unsteady = unsteady.join(", ");
+        return Err(format!("{unsteady} changes between reads on {side}"));
+    }
+    Ok(taken)
+}
+
+/// Why the CPUs a side's reads ran on leave its count in doubt, and whether one has no SMT sibling.
+/// A command source's reads record none.
+fn doubts(side: &str, taken: &Taken) -> (Vec<String>, bool) {
+    let seen = || taken.reads.iter().filter_map(|read| read.observed.as_ref());
+    let any = |test: fn(&Cpu) -> bool| seen().flat_map(|seen| &seen.cpus).any(test);
+    let busy = |cpu: &Cpu| {
+        let allowed = (cpu.interval_ticks / SIBLING_SHARE).max(SIBLING_TICKS);
+        cpu.sibling_busy_ticks.is_some_and(|busy| busy > allowed)
     };
-    let declared = arm.declared.as_ref();
-    let host = seen
-        .and_then(|seen| seen.host.as_ref())
-        .filter(|host| host.values().all(|part| !part.is_empty()))
-        .map(|host| format!("{host:?}"));
-    [
-        ("expected digest", print(|seen| &seen.expect)),
-        ("start state digest", print(|seen| &seen.state_digest)),
-        ("end state digest", print(|seen| &seen.end_state_digest)),
-        ("cold flag", declared.map(|row| row.cold.to_string())),
-        (
-            "resettable flag",
-            declared.and_then(|row| Some(row.resettable?.to_string())),
-        ),
-        ("host", host),
-    ]
+    let mut doubts = Vec::new();
+    if seen().any(|seen| seen.cpus.is_empty()) {
+        doubts.push(format!("no pinned CPU recorded on {side}"));
+    }
+    if any(|cpu| cpu.interval_ticks < MIN_TICKS) {
+        doubts.push(format!("a read under {MIN_TICKS} ticks on {side}, raise N"));
+    }
+    if any(busy) {
+        doubts.push(format!("an SMT sibling was busy on {side}, rerun"));
+    }
+    (doubts, any(|cpu| cpu.sibling_cpu.is_none()))
 }
 
-/// Which of the fields a harness arm reports differ between the sides, and which are unknown on
-/// one. The host rules cover an unknown host.
-fn disagreements(before: &Arm, after: &Arm) -> (Vec<String>, Vec<String>) {
-    let (mut differ, mut unknown) = (Vec::new(), Vec::new());
-    for ((name, old), (_, new)) in facts(before).into_iter().zip(facts(after)) {
-        match (old, new) {
-            (Some(old), Some(new)) if old != new => differ.push(format!("{name} differs")),
-            (Some(_), Some(_)) => {}
-            _ if name == "host" => {}
-            (old, new) => {
-                let sides = [("before", old), ("after", new)];
-                let missing: Vec<&str> = sides
-                    .into_iter()
-                    .filter(|(_, fact)| fact.is_none())
-                    .map(|(side, _)| side)
-                    .collect();
-                unknown.push(format!("{name} unknown on {}", missing.join(" and ")));
-            }
+/// The verdict of `before` against `after`'s reads as the CPUs they ran on allow it, with the
+/// changes. `verdict` gets the changes when nothing puts them in doubt.
+fn reading(
+    sides: [(&str, &Taken); 2],
+    mut unknown: Vec<String>,
+    verdict: impl FnOnce(&Deltas) -> Verdict,
+) -> Result<(Deltas, Verdict, bool), String> {
+    let [before, after] = sides.map(|(_, taken)| taken.values());
+    let deltas = Deltas::new(&before, &after).ok_or("its reads give no change")?;
+    let exempt = |taken: &Taken| {
+        let declared = taken.arm.declared.as_ref();
+        declared.is_some_and(|row| row.interference_sensitive == Some(false))
+    };
+    let mut lone = false;
+    if !sides.iter().all(|(_, taken)| exempt(taken)) {
+        for (side, taken) in sides {
+            let (doubts, no_sibling) = doubts(side, taken);
+            unknown.extend(doubts);
+            lone |= no_sibling;
         }
     }
-    (differ, unknown)
+    let verdict = if unknown.is_empty() {
+        verdict(&deltas)
+    } else {
+        Verdict::Inconclusive(unknown.join("; "))
+    };
+    Ok((deltas, verdict, lone))
 }
 
-/// The fingerprint two sides agree on, or why the row fails. Two sides that each read one schedule
-/// and differ give `None`.
-fn agreed_print(before: &Taken, after: &Taken) -> Result<Option<Print>, String> {
-    let sides = [("before", before), ("after", after)];
-    if let Some((side, _)) = sides.iter().find(|(_, taken)| taken.prints.len() > 1) {
-        return Err(format!("fingerprint changes between repeats on {side}"));
+/// Judges `row` from both sides' reads, or says why it fails the run.
+fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> {
+    let [before, after] = SIDES.map(|side| whole(reads, side, &row.id, ctx));
+    let (before, after) = (before?, after?);
+    let [old, new] = [before, after].map(Taken::values);
+    let mut builds = vec![median(&old)];
+    for side in &ctx.floors {
+        let floor = whole(reads, side, &row.id, ctx)?;
+        let differ = changed(&before.arm, &floor.arm);
+        if !differ.is_empty() {
+            let differ = differ.join(", ");
+            return Err(format!("{side} rebuilds before and differs in {differ}"));
+        }
+        builds.push(median(&floor.values()));
     }
-    let missing: Vec<&str> = sides
-        .iter()
-        .filter(|(_, taken)| taken.prints.is_empty())
-        .map(|(side, _)| *side)
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!("no fingerprint on {}", missing.join(" and ")));
+    (row.before, row.after) = (median(&old), median(&new));
+    let (mut differ, unknown) = disagreements(&before.arm, &after.arm);
+    differ.extend(ctx.builds.iter().cloned());
+    if !differ.is_empty() {
+        row.verdict = Some(Verdict::Incomparable(differ));
+        return Ok(());
     }
-    Ok(after.prints.intersection(&before.prints).next().cloned())
+    let builds: Vec<f64> = builds.into_iter().flatten().collect();
+    let least = if row.metric.contains("instructions") {
+        COUNT_FLOOR
+    } else {
+        0.0
+    };
+    let (old, new) = spread_pct(&old)
+        .zip(spread_pct(&new))
+        .ok_or("its reads give no noise floor")?;
+    let floors = Floors {
+        noise: old.max(new).max(least),
+        build: spread_pct(&builds),
+    };
+    let sides = [(SIDES[0], before), (SIDES[1], after)];
+    let (deltas, mut verdict, lone) = reading(sides, unknown, |deltas| judge(deltas, floors))?;
+    let declared = after.arm.declared.as_ref();
+    if declared.and_then(|row| row.resettable) == Some(false)
+        && deltas.median >= NON_RESETTABLE_FROM
+    {
+        verdict.hold(Hold::NonResettable(deltas.median));
+    }
+    let digest = |taken: &Taken| {
+        let seen = taken.arm.observed.as_ref();
+        seen.is_some_and(|seen| seen.expect.is_some())
+    };
+    if !digest(after) {
+        verdict.hold(Hold::NoDigest);
+    }
+    if lone {
+        row.notes.push("no SMT sibling to check".to_owned());
+    }
+    (row.deltas, row.floors, row.verdict) = (Some(deltas), Some(floors), Some(verdict));
+    Ok(())
 }
 
-/// One arm's reads on every side.
-#[derive(Clone, Copy)]
-struct ArmReads<'a> {
-    reads: &'a Reads,
-    id: &'a str,
+/// The row of an arm either side lists. One the before side alone has fails the run when the
+/// inventory requires it. One the after side alone has is new, and has nothing to compare with.
+fn compare_arm(id: &str, reads: &Reads, ctx: &Context) -> Option<Row> {
+    let [before, after] = SIDES.map(|side| reads.get(side).and_then(|arms| arms.get(id)));
+    let mut row = Row::new(id, &after.or(before)?.arm);
+    match (before, after) {
+        (Some(before), None) => {
+            row.before = median(&before.values());
+            if before.arm.is_required() {
+                row.failed = Some("a required arm, missing on after".to_owned());
+            } else {
+                row.notes.push("only on before".to_owned());
+            }
+        }
+        (None, Some(after)) => {
+            row.after = median(&after.values());
+            row.notes.push("new on after".to_owned());
+        }
+        _ => row.failed = judge_row(&mut row, reads, ctx).err(),
+    }
+    Some(row)
 }
 
-impl<'a> ArmReads<'a> {
-    fn taken(self, side: &str) -> Option<&'a Taken> {
-        self.reads.get(side)?.get(self.id)
-    }
-
-    fn values(self, side: &str) -> Vec<f64> {
-        self.taken(side)
-            .map_or_default(|taken| taken.reads.iter().map(|read| read.value).collect())
-    }
-
-    /// `of` each read's observed row.
-    fn seen<T>(self, side: &str, of: impl Fn(Option<&Observed>) -> T) -> Vec<T> {
-        self.taken(side).map_or_default(|taken| {
-            let reads = taken.reads.iter();
-            reads.map(|read| of(read.observed.as_ref())).collect()
-        })
-    }
-
-    fn cpus(self, side: &str) -> Vec<ReadCpus> {
-        self.seen(side, |seen| seen.map(|seen| seen.cpus.clone()))
-    }
-
-    fn hosts(self, side: &str) -> Vec<Option<Host>> {
-        self.seen(side, |seen| seen.and_then(|seen| seen.host.clone()))
-    }
-
-    #[allow(clippy::cast_precision_loss, reason = "a warm count is under 2^53")]
-    fn warm(self, side: &str) -> Vec<Option<f64>> {
-        self.seen(side, |seen| {
-            seen.and_then(|seen| seen.warm_count)
-                .map(|count| count as f64)
-        })
-    }
-}
-
-/// Whether every observed row on `side`, of any arm, records no pinned CPU.
-fn predates(reads: &Reads, side: &str) -> bool {
-    let cpus: Vec<ReadCpus> = reads
-        .get(side)
-        .into_iter()
-        .flat_map(|arms| arms.keys())
-        .flat_map(|id| ArmReads { reads, id }.cpus(side))
-        .collect();
-    predates_cpus(&cpus)
-}
-
-/// Compares one arm. A row that fails the run is marked failed.
+/// Every arm either side has, with the after side's records where it has some.
 #[must_use]
-pub fn compare_arm(id: &str, reads: &Reads, ctx: &Context) -> Row {
-    judge_arm(ArmReads { reads, id }, ctx).unwrap_or_else(|(unit, status)| Row {
-        unit,
-        failed: true,
-        ..Row::new(id, &status)
+pub fn arms(reads: &Reads) -> SideRun {
+    let sides = SIDES.into_iter().filter_map(|side| reads.get(side));
+    sides
+        .flatten()
+        .map(|(id, taken)| (id.clone(), taken.arm.clone()))
+        .collect()
+}
+
+/// Whether both sides have the arm.
+#[must_use]
+pub fn in_common(reads: &Reads, id: &str) -> bool {
+    let has = |side| {
+        reads
+            .get(side)
+            .is_some_and(|arms: &BTreeMap<String, Taken>| arms.contains_key(id))
+    };
+    SIDES.into_iter().all(has)
+}
+
+/// Why the run judges nothing: its proof wasn't read, or a control both sides have moved or wasn't
+/// compared.
+fn voided(rows: &[Row], controls: &[String], proof: &Proof) -> Option<String> {
+    if let Proof::Unconfirmed { note } = proof {
+        return Some(format!("unconfirmed: {note}"));
+    }
+    let mut rows = rows.iter().filter(|row| controls.contains(&row.id));
+    rows.find_map(|row| match (&row.deltas, row.floors) {
+        (Some(deltas), Some(floors)) if deltas.median.abs() <= floors.noise => None,
+        (Some(deltas), _) => Some(format!("control {} moved {:+.3}%", row.id, deltas.median)),
+        (None, _) => {
+            let why = row.outcome();
+            Some(format!("control {} has no change: {why}", row.id))
+        }
     })
 }
 
-/// [`compare_arm`]'s row, or the unit and the reason of an arm that can't be compared at all.
-fn judge_arm(arm: ArmReads<'_>, ctx: &Context) -> Result<Row, (String, String)> {
-    let nothing = Taken::default();
-    let [before, after] = ["before", "after"].map(|side| arm.taken(side).unwrap_or(&nothing));
-    let declared = after.arm.declared.as_ref();
-    let unit = declared.map_or_default(|row| row.unit.to_string());
-    let failed = |status: String| (unit.clone(), status);
-    let sides: Vec<&str> = ["before", "after"]
-        .into_iter()
-        .chain(ctx.floors.iter().map(String::as_str))
-        .collect();
-    let mut missing = Vec::new();
-    let mut short = Vec::new();
-    for side in &sides {
-        let (got, want) = (arm.values(side).len(), expected_reads(side, ctx.blocks));
-        if got == 0 {
-            missing.push(*side);
-        } else if got != want {
-            short.push(format!("{side} ({got} of {want})"));
-        }
-    }
-    if !missing.is_empty() {
-        return Err(failed(format!("missing on {}", missing.join(" and "))));
-    }
-    if !short.is_empty() {
-        return Err(failed(format!("short reads on {}", short.join(", "))));
-    }
-    if predates(arm.reads, "after") {
-        let status = "the after harness predates cpus, update the harness";
-        return Err(failed(status.to_owned()));
-    }
-    let (old, new) = (arm.values("before"), arm.values("after"));
-    let rebuilds: Vec<(Vec<f64>, usize)> = std::iter::once("before")
-        .chain(ctx.floors.iter().map(String::as_str))
-        .map(|side| (arm.values(side), expected_reads(side, ctx.blocks)))
-        .collect();
-    let builds: Vec<(&[f64], usize)> = rebuilds
-        .iter()
-        .map(|(reads, want)| (reads.as_slice(), *want))
-        .collect();
-    let floors = Floors::new(&new, None, &builds);
-    let metric = after.arm.metric().to_owned();
-    let print = agreed_print(before, after);
-    let expect = [before, after].map(|taken| {
-        let seen = taken.arm.observed.as_ref();
-        seen.and_then(|seen| seen.expect.as_ref())
-            .map_or_default(Print::to_string)
-    });
-    let mut row = Row {
-        gate: gate(floors.gate, floors.build).to_string(),
-        unit: unit.clone(),
-        b: declared.map_or_default(|row| row.b.to_string()),
-        metric,
-        cold: after.arm.is_cold(),
-        expect,
-        workload: after.arm.workload().to_owned(),
-        failed: print.is_err(),
-        ..Row::new(arm.id, "ok")
+/// Settles a row near its build floor from the reads of one more rebuild of both revisions.
+fn recheck_row(row: &mut Row, first: &Reads, again: &Reads, ctx: &Context) -> Result<(), String> {
+    let (Some(deltas), Some(floors), Some(verdict)) = (&row.deltas, row.floors, &row.verdict)
+    else {
+        return Ok(());
     };
-    let line = &mut row.line;
-    line.counts = counts_instructions(Some(&row.metric));
-    line.insensitive = [before, after].iter().all(|taken| {
-        let declared = taken.arm.declared.as_ref();
-        declared.is_some_and(|row| row.interference_sensitive == Some(false))
-    });
-    line.n = after.arm.n().map_or_default(|n| n.to_string());
-    line.noise_floor = pct(floors.gate);
-    line.build_floor = pct(floors.build);
-    line.after = median_text(&new);
-    let (mut differ, unknown) = disagreements(&before.arm, &after.arm);
-    let rescheduled = print == Ok(None);
-    match print {
-        Ok(Some(print)) => row.fingerprint = print.to_string(),
-        Ok(None) => {
-            let of = |taken: &Taken| taken.prints.first().map_or_default(Print::to_string);
-            line.status = format!(
-                "fingerprint differs (before {}, after {})",
-                of(before),
-                of(after)
-            );
-            differ.insert(0, "schedule changed".to_owned());
+    let [before, after] = RECHECK_SIDES.map(|side| whole(again, side, &row.id, ctx));
+    let (before, after) = (before?, after?);
+    for (side, rebuilt) in SIDES.into_iter().zip([before, after]) {
+        let differ = changed(&whole(first, side, &row.id, ctx)?.arm, &rebuilt.arm);
+        if !differ.is_empty() {
+            return Err(format!("{} differs from {side}", differ.join(", ")));
         }
-        Err(why) => line.status = why,
     }
-    if !differ.is_empty() {
-        line.before = median_text(&old);
-        line.verdict = if rescheduled && differ.len() == 1 {
-            verdict::RESCHEDULED.to_owned()
-        } else {
-            format!(
-                "{} ({}): new baseline, owner's disposition",
-                verdict::INCOMPARABLE,
-                differ.join(", ")
-            )
-        };
-        return Ok(row);
-    }
-    let noise = floors.gate.map(|floor| judged_noise(floor, line.counts));
-    if let Err(why) = line.judge(&old, &new, noise, floors.build) {
-        line.status = why.to_string();
-        row.failed = true;
-        return Ok(row);
-    }
-    let harness = ctx.gungraun.contains(&after.arm.source);
-    let pending = harness && unknown == ["expected digest unknown on before and after"];
-    if harness && !unknown.is_empty() && !pending {
-        line.verdict = format!("inconclusive ({})", unknown.join("; "));
-    }
-    line.dispositions(declared.and_then(|row| row.resettable));
-    if !row.failed {
-        let sides = [(Side::Before, "before"), (Side::After, "after")];
-        let cpus = sides.map(|(_, side)| arm.cpus(side));
-        let hosts = sides.map(|(_, side)| arm.hosts(side));
-        let reads = [0, 1].map(|at| SideReads {
-            side: sides[at].0,
-            cpus: &cpus[at],
-            hosts: &hosts[at],
+    let sides = [(RECHECK_SIDES[0], before), (RECHECK_SIDES[1], after)];
+    let (first, verdict) = (deltas.median, verdict.clone());
+    let settled = |again: &Deltas| settle(verdict, first, again, floors.larger());
+    let (again, verdict, _) = reading(sides, Vec::new(), settled)?;
+    (row.recheck, row.verdict) = (Some(again.median), Some(verdict));
+    Ok(())
+}
+
+/// Holds a win the warm iteration's count puts in doubt, and notes any rise in it.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "a warm count and an arm's operations are under 2^53"
+)]
+fn check_warm(row: &mut Row, reads: &Reads) {
+    let warm = |side: &str| -> Option<f64> {
+        let taken = reads.get(side)?.get(&row.id)?;
+        let counts = taken.reads.iter().map(|read| {
+            let seen = read.observed.as_ref()?;
+            seen.warm_count.map(|count| count as f64)
         });
-        // The after side was refused above when it predates them.
-        let predating: &[Side] = if predates(arm.reads, "before") {
-            &[Side::Before]
-        } else {
-            &[]
-        };
-        line.apply_ticks(&ArmTicks {
-            sides: &reads,
-            predating,
-        });
+        median(&counts.collect::<Option<Vec<f64>>>()?)
+    };
+    let [before, after] = SIDES.map(warm);
+    let rise = after.zip(before).map(|(after, before)| after - before);
+    if let Some(rise) = rise.filter(|rise| *rise > 0.0) {
+        row.notes.push(format!("warm count up {rise:.0}"));
     }
-    if pending && !line.verdict.starts_with("inconclusive") {
-        line.verdict.push_str(PENDING_DIGEST);
+    let after = reads.get(SIDES[1]).and_then(|arms| arms.get(&row.id));
+    let Some(after) = after.filter(|after| after.arm.observed.is_some()) else {
+        return;
+    };
+    let work = after.arm.work().and_then(Work::operations);
+    let (Some(operations), Some(before), Some(deltas)) = (work, row.before, &row.deltas) else {
+        return;
+    };
+    let saved = operations as f64 * before * -deltas.median / 100.0;
+    if let Some(verdict) = &mut row.verdict
+        && let Verdict::Judged {
+            band: Band::Win | Band::WinUnproven,
+            ..
+        } = verdict
+        && let Some(hold) = warm_hold(rise, saved)
+    {
+        verdict.hold(hold);
     }
-    Ok(row)
 }
 
 /// The result of comparing every arm of a run.
 #[derive(Clone, Debug, Default)]
 pub struct Outcome {
-    /// The rows, in the order printed.
+    /// The rows, by id.
     pub rows: Vec<Row>,
-    /// Rows that failed the run.
-    pub failed: usize,
-    /// What the run warns of: arms below the floor and unconfirmed rows.
+    /// What the run warns of: arms below the floor, and why nothing is judged.
     pub warnings: Vec<String>,
 }
 
-/// Every arm either side's static inventory lists, with the after side's record where it has one.
-#[must_use]
-pub fn arms(reads: &Reads) -> SideRun {
-    ["before", "after"]
-        .into_iter()
-        .filter_map(|side| reads.get(side))
-        .flatten()
-        .filter(|(_, taken)| taken.arm.declared.is_some())
-        .map(|(id, taken)| (id.clone(), taken.arm.clone()))
-        .collect()
+impl Outcome {
+    /// How many rows fail the run.
+    #[must_use]
+    pub fn failed(&self) -> usize {
+        self.rows.iter().filter(|row| row.failed.is_some()).count()
+    }
 }
 
-/// Whether `side`'s static inventory lists the arm.
-fn lists(reads: &Reads, side: &str, id: &str) -> bool {
-    let taken = ArmReads { reads, id }.taken(side);
-    taken.is_some_and(|taken| taken.arm.declared.is_some())
-}
-
-/// Compares every arm the selection reads, then applies the run-wide rules: control drift, the
-/// proof, the near-floor recheck and the warm-count check.
+/// Compares every arm the selection reads, then applies the rules that take in the whole run.
+///
+/// The proof and the controls come first, then the recheck of a row near its build floor and the
+/// warm count, all before anything is printed.
 #[must_use]
 pub fn compare(
     reads: &Reads,
@@ -383,136 +466,76 @@ pub fn compare(
     (plan, proof): (&ColdPlan, &Proof),
 ) -> Outcome {
     let mut outcome = Outcome::default();
-    let mut one_sided = Vec::new();
-    for (id, arm) in arms(reads) {
-        let gone = [("before", "after"), ("after", "before")]
-            .into_iter()
-            .find(|(_, other)| !lists(reads, other, &id));
-        if let Some((side, _)) = gone {
-            if selection.shown.contains(&id) {
-                one_sided.push(Row::new(&id, &format!("only in {side}'s inventory")));
+    let arms = arms(reads);
+    for id in &selection.measured {
+        let Some(arm) = arms.get(id) else { continue };
+        let mut row = if plan.below_floor.contains(id) {
+            let why = format!(
+                "below the floor: {MAX_PROCESSES} cold processes span under {COLD_TICKS} ticks"
+            );
+            outcome.warnings.push(format!("{id} is {why}"));
+            Row {
+                notes: vec![why],
+                ..Row::new(id, arm)
             }
+        } else if let Some(row) = compare_arm(id, reads, ctx) {
+            row
+        } else {
             continue;
+        };
+        if !selection.shown.contains(id) {
+            row.notes.push("read for a shown arm".to_owned());
         }
-        if !selection.measured.contains(&id) {
-            continue;
-        }
-        if plan.below_floor.contains(&id) {
-            let mut row = Row {
-                cold: true,
-                workload: arm.workload().to_owned(),
-                ..Row::new(&id, BELOW_FLOOR)
-            };
-            row.line.n = arm.n().map_or_default(|n| n.to_string());
-            outcome.rows.push(row);
-            outcome.warnings.push(format!(
-                "{id} is below the floor: {} cold processes span under {} ticks, so it has no \
-                 reading (drop it or move it to a warm arm)",
-                super::MAX_PROCESSES,
-                super::COLD_TICKS
-            ));
-            continue;
-        }
-        let mut row = compare_arm(&id, reads, ctx);
-        if !selection.shown.contains(&id) {
-            row.line.status.push_str(" (read for a shown arm)");
-        }
-        if selection.uncontrolled.contains(&row.workload) {
-            row.line.status.push_str(" (no control in selection)");
-        }
-        outcome.failed += usize::from(row.failed);
         outcome.rows.push(row);
     }
-    outcome.rows.extend(one_sided);
-    let mut lines: Vec<Line> = outcome
-        .rows
-        .iter_mut()
-        .map(|row| std::mem::take(&mut row.line))
+    let controls: Vec<String> = arms
+        .iter()
+        .filter(|(id, arm)| is_control(id, arm, &ctx.control_arm) && in_common(reads, id))
+        .map(|(id, _)| id.clone())
         .collect();
-    let controls: Vec<&str> = ctx.controls.iter().map(String::as_str).collect();
-    verdict::control_drift(&mut lines, &controls);
-    if let Proof::Unconfirmed { note } = proof {
-        for line in lines.iter_mut().filter(|line| !line.verdict.is_empty()) {
-            line.verdict = format!("inconclusive (unconfirmed: {note})");
-        }
-        let warning = format!("every row is unconfirmed: {note}");
-        outcome.warnings.push(warning);
+    let void = voided(&outcome.rows, &controls, proof);
+    if let Some(why) = &void {
+        outcome.warnings.push(format!("no row is judged, {why}"));
     }
-    settle(&mut lines, reads, recheck, ctx);
-    for (row, line) in outcome.rows.iter_mut().zip(lines) {
-        row.line = line;
-        if row.cold || row.line.verdict.is_empty() {
+    for row in &mut outcome.rows {
+        if !matches!(row.verdict, Some(Verdict::Judged { .. })) {
             continue;
         }
-        let id = row.line.id.clone();
-        let arm = ArmReads { reads, id: &id };
-        let rise = verdict::warm_rise(&arm.warm("before"), &arm.warm("after"));
-        let source = arm.taken("after").map(|taken| &taken.arm.source);
-        let harness = source.is_some_and(|source| ctx.gungraun.contains(source));
-        row.line.warm_check(rise, harness);
+        if let Some(why) = &void {
+            row.verdict = Some(Verdict::Inconclusive(why.clone()));
+            continue;
+        }
+        let floors = row.floors.zip(row.deltas.as_ref());
+        if floors.is_some_and(|(floors, deltas)| floors.near(deltas.median)) {
+            if let Some(again) = recheck {
+                if let Err(why) = recheck_row(row, reads, again, ctx) {
+                    row.verdict = Some(Verdict::Inconclusive(format!("recheck: {why}")));
+                }
+            } else if let Some(verdict) = &mut row.verdict {
+                verdict.hold(Hold::NearFloor);
+            }
+        }
+        if !row.cold {
+            check_warm(row, reads);
+        }
     }
-    let control_of: BTreeMap<String, (String, String)> = outcome
+    let of_workload: BTreeMap<String, Control> = outcome
         .rows
         .iter()
-        .filter(|row| ctx.controls.contains(&row.line.id))
+        .filter(|row| controls.contains(&row.id))
         .map(|row| {
-            let control = (row.line.id.clone(), row.line.delta_pct.clone());
+            let control = Control {
+                id: row.id.clone(),
+                change: row.deltas.as_ref().map(|deltas| deltas.median),
+            };
             (row.workload.clone(), control)
         })
         .collect();
     for row in &mut outcome.rows {
-        if let Some((id, delta)) = control_of.get(&row.workload) {
-            row.control_id.clone_from(id);
-            row.control_delta_pct.clone_from(delta);
+        row.control = of_workload.get(&row.workload).cloned();
+        if row.control.is_none() {
+            row.notes.push("no control to check for drift".to_owned());
         }
     }
     outcome
-}
-
-/// Settles each row near its build floor from the recheck's reads, or marks it when there are none.
-fn settle(lines: &mut [Line], reads: &Reads, recheck: Option<&Reads>, ctx: &Context) {
-    for line in lines.iter_mut() {
-        let Some(larger) = line.near_floor() else {
-            continue;
-        };
-        let Some(recheck) = recheck else {
-            line.mark_near();
-            continue;
-        };
-        let id = line.id.clone();
-        let again = ArmReads {
-            reads: recheck,
-            id: &id,
-        };
-        let sides = ["recheck-before", "recheck-after"];
-        let [before, after] = sides.map(|side| again.values(side));
-        let cpus = sides.map(|side| again.cpus(side));
-        line.recheck(
-            &Recheck {
-                before: &before,
-                after: &after,
-                cpus: [&cpus[0], &cpus[1]],
-            },
-            larger,
-        );
-    }
-    if let Some(recheck) = recheck {
-        verdict::floor_raises(lines, |id| {
-            let (first, again) = (ArmReads { reads, id }, ArmReads { reads: recheck, id });
-            std::iter::once("before")
-                .chain(ctx.floors.iter().map(String::as_str))
-                .map(|side| first.values(side))
-                .chain([again.values("recheck-before")])
-                .collect()
-        });
-    }
-}
-
-/// The controls a run reads: the inventory's and the block's `control_arm`.
-#[must_use]
-pub fn controls(arms: &SideRun, control_arm: &str) -> BTreeSet<String> {
-    arms.iter()
-        .filter(|(id, arm)| is_control(id, arm, control_arm))
-        .map(|(id, _)| id.clone())
-        .collect()
 }

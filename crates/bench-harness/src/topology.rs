@@ -28,17 +28,23 @@ pub enum CoreTypes {
     Unknown,
 }
 
+/// The most CPUs a Linux kernel is built for.
+const MOST_CPUS: usize = 8192;
+
 /// A kernel CPU list such as `3`, `3,11` or `3-4`, as `Cpus_allowed_list` and
-/// `thread_siblings_list` write it. `None` for an empty or malformed list.
+/// `thread_siblings_list` write it. `None` for an empty or malformed list, or a CPU no kernel has.
 #[must_use]
 pub fn cpu_list(text: &str) -> Option<Vec<usize>> {
     let mut cpus = Vec::new();
     for item in text.trim().split(',') {
         let (from, to) = item.split_once('-').unwrap_or((item, item));
         let (from, to): (usize, usize) = (from.parse().ok()?, to.parse().ok()?);
+        if from > to || to >= MOST_CPUS {
+            return None;
+        }
         cpus.extend(from..=to);
     }
-    Some(cpus).filter(|cpus| !cpus.is_empty())
+    Some(cpus)
 }
 
 /// The CPU list in the file at `path`, `None` when it can't be read or parsed.
@@ -270,6 +276,9 @@ mod tests {
             ("0-1,8-9", Some(vec![0, 1, 8, 9])),
             ("", None),
             ("3-x", None),
+            ("4-3", None),
+            ("0-8191", Some((0..8192).collect())),
+            ("0-18446744073709551615", None),
         ] {
             assert_eq!(cpu_list(text), want, "{text:?}");
         }

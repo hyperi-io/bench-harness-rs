@@ -18,15 +18,17 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::common::{
-    MARKER_BUILD, Scratch, a_cpu, binary, command_block, harness_commit, init_repo, json_of, names,
-    script, side_commit, succeeded, temporary,
+    MARKER_BUILD, Scratch, a_cpu, binary, command_block, gungraun_block, harness_commit, init_repo,
+    json_of, names, script, side_commit, succeeded, temporary, write,
 };
 
-/// One stand-in arm: its id, key, one operation's count, and extra inventory and observed fields.
+/// One stand-in arm: its id, key, one operation's count, the event counted, and extra inventory and
+/// observed fields.
 struct Arm {
     id: &'static str,
     key: &'static str,
     value: f64,
+    event: &'static str,
     inventory: Value,
     observed: Value,
 }
@@ -36,6 +38,7 @@ fn arm(id: &'static str, key: &'static str, value: f64) -> Arm {
         id,
         key,
         value,
+        event: "instructions:u",
         inventory: json!({}),
         observed: json!({}),
     }
@@ -71,7 +74,8 @@ fn fake_bench(dir: &Path, arms: &[Arm]) -> PathBuf {
         );
         writeln!(inventory, "BENCH_ROW {line}").unwrap();
         let observed = merged(
-            json!({"record": "observed", "id": arm.id, "fingerprint": "fp", "n": n, "expect": 7,
+            json!({"record": "observed", "id": arm.id, "tool": "gungraun", "build_class": "bench",
+                   "n": n, "b": 1, "unit": "record", "fingerprint": "fp", "expect": 7,
                    "state_digest": "s", "end_state_digest": "e", "warm_count": 10,
                    "cpus": [{"cpu": 0, "sibling_cpu": null, "interval_ticks": 500, "sibling_busy_ticks": null}],
                    "host": {"hostname": "h", "cpu_model": "m", "kernel": "k"}}),
@@ -85,8 +89,9 @@ fn fake_bench(dir: &Path, arms: &[Arm]) -> PathBuf {
         #[allow(clippy::cast_precision_loss, reason = "small test counts")]
         let total = arm.value * n as f64;
         let (path, id) = arm.key.rsplit_once("::").unwrap();
-        let summary = json!({"module_path": path, "id": id, "profiles": [{"tool": "Perf", "data":
-            {"parts": [{"metrics": {"instructions:u": {"values": {"new": {"value": total}}}}}]}}]});
+        let metrics = json!({arm.event: {"values": {"new": {"value": total}}}});
+        let summary = json!({"module_path": path, "id": id, "profiles": [
+            {"tool": "Perf", "data": {"parts": [{"metrics": metrics}]}}]});
         fs::write(spec.join("summary").join(arm.key), format!("{summary}\n")).unwrap();
     }
     fs::write(spec.join("inventory.jsonl"), inventory).unwrap();
@@ -317,8 +322,8 @@ fn a_filter_reads_the_control_its_arms_need() {
         column(&report, "verdict"),
         owned(&[("W1/control", "pass"), ("W1/out", "pass")])
     );
-    let status = &column(&report, "status")[0].1;
-    assert!(status.ends_with("(read for a shown arm)"), "{status}");
+    let notes = &report["rows"][0]["notes"];
+    assert_eq!(notes[1], "read for a shown arm", "{notes}");
     let dir = PathBuf::from(report["run_dir"].as_str().unwrap());
     let invocations = fs::read_to_string(dir.join("invocations.jsonl")).unwrap();
     let filters: Vec<Value> = invocations
@@ -367,21 +372,83 @@ fn a_cold_arm_reaching_the_cap_is_below_the_floor_and_the_run_succeeds() {
     assert_eq!(report["run"]["processes"]["W1/cold"], 200);
 }
 
-/// A run whose rows failed exits 1 with the run in what it prints, so a caller reads the rows.
+/// A required arm the head lost fails its row, and the run exits 1 with every row in what it prints.
 #[test]
-fn a_failed_row_fails_the_run_and_prints_it() {
-    let steady = [arm("W1/a", "instr::w1::a", 1000.0)];
-    let unprinted = [Arm {
-        observed: json!({"id": "W1/other"}),
-        ..arm("W1/a", "instr::w1::a", 1000.0)
-    }];
-    let pair = Pair::new("ab-failed", &steady, &unprinted);
+fn a_required_arm_the_head_lost_fails_the_run_and_prints_it() {
+    let steady = || arm("W1/a", "instr::w1::a", 1000.0);
+    let lost = arm("W1/lost", "instr::w1::lost", 1000.0);
+    let pair = Pair::new("ab-failed", &[steady(), lost], &[steady()]);
     let ran = pair.proved(&[]);
     assert_eq!(ran.status.code(), Some(1));
     let failure = json_of(&ran);
     assert_eq!(failure["error_type"], "failed");
-    let status = failure["run"]["rows"][0]["status"].as_str().unwrap();
-    assert!(status.starts_with("no fingerprint on after"), "{status}");
+    let rows = &failure["run"]["rows"];
+    assert_eq!(
+        (&rows[0]["verdict"], &rows[0]["failed"]),
+        (&json!("pass"), &Value::Null)
+    );
+    assert_eq!(rows[1]["failed"], "a required arm, missing on after");
+}
+
+/// A head whose count is missing, 0, repeated or of other work stops the run before any verdict, as
+/// does a `control_arm` neither side has.
+#[test]
+fn a_bench_that_measured_something_else_stops_the_run() {
+    let steady = || arm("W1/a", "instr::w1::a", 1000.0);
+    let none = "perf gave no instructions:u count";
+    for (name, head, want) in [
+        (
+            "uncounted",
+            vec![Arm {
+                event: "cycles:u",
+                ..steady()
+            }],
+            none,
+        ),
+        (
+            "zero",
+            vec![Arm {
+                value: 0.0,
+                ..steady()
+            }],
+            none,
+        ),
+        (
+            "twin",
+            vec![steady(), steady()],
+            "W1/a has two inventory rows",
+        ),
+        (
+            "shorter",
+            vec![Arm {
+                observed: json!({"n": 500}),
+                ..steady()
+            }],
+            "and its inventory row says",
+        ),
+        (
+            "unlisted",
+            vec![Arm {
+                observed: json!({"id": "W1/b"}),
+                ..steady()
+            }],
+            "W1/a was counted and its teardown wrote no row",
+        ),
+    ] {
+        let pair = Pair::new("ab-other", &[steady()], &head);
+        let ran = pair.proved(&[]);
+        assert_eq!(ran.status.code(), Some(1), "{name}");
+        let failure = json_of(&ran);
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains(want), "{name}: {message}");
+        assert_eq!(failure["run"], Value::Null, "{name}");
+    }
+    let pair = Pair::new("ab-control", &[steady()], &[steady()]);
+    let block = gungraun_block("instr", "p", "instr") + "  control_arm: W1/typo\n";
+    write(&pair.scratch.join("."), &[("bench-harness.yaml", &block)]);
+    let failure = json_of(&pair.proved(&[]));
+    let want = "the bench: block's control_arm \"W1/typo\" names no arm of either side";
+    assert_eq!(failure["message"], want);
 }
 
 /// The harness's own proof bench, built into a bundle and measured here pinned to one CPU.

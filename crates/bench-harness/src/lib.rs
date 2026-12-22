@@ -46,11 +46,6 @@
 //! `slice_cap_source` (`grant`, `cgroup` or `meminfo`) and `view_id`. A pinned run adds `cpus`, one
 //! `{cpu, sibling_cpu, interval_ticks, sibling_busy_ticks}` for each masked CPU, and every observed row adds
 //! `host`, `{hostname, cpu_model, kernel}`.
-//!
-//! # Verdicts
-//!
-//! The [`verdict`] module judges an A/B comparison from its reads. [`row`] has the row prefix and id
-//! forms a reader needs, and [`topology`] the CPU topology a host check reads.
 
 #![allow(
     clippy::panic,
@@ -65,16 +60,26 @@ mod fixtures;
 mod inventory;
 mod noise;
 mod pin;
-pub mod row;
+mod row;
 mod sink;
 mod sys;
 mod teardown;
 mod threads;
-pub mod topology;
-pub mod verdict;
+mod topology;
 
 #[cfg(test)]
 mod testkit;
+
+/// What the `cargo bench-harness` command shares with this crate. No version of the crate covers it:
+/// anything here can change or go in a patch release.
+#[doc(hidden)]
+pub mod internal {
+    pub use crate::config::CLASS_VAR;
+    pub use crate::row::{ROW_PREFIX, ROWS_VAR};
+    pub use crate::topology::{
+        CoreTypes, check_mask, core_types, cpu_list, host, narrow, siblings_of,
+    };
+}
 
 pub use gungraun;
 

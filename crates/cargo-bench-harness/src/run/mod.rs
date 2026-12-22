@@ -22,7 +22,6 @@ use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
 
-use bench_harness::verdict::Cpu;
 use serde_json::{Value, json};
 
 use crate::block::Source;
@@ -30,7 +29,8 @@ use crate::bundle::open::Target;
 use crate::cargo::tail;
 use crate::error::{Error, at};
 use crate::group::{Interrupt, run_group};
-use crate::record::{Arm, Observed, Print, SideRun, collect};
+use crate::record::{Arm, Cpu, Observed, SideRun, absorb, measured};
+use compare::changed;
 use gungraun::{escape_key, filter_matches, key_of};
 
 /// The summed ticks a cold arm's processes span.
@@ -47,8 +47,6 @@ pub struct Selection {
     pub shown: BTreeSet<String>,
     /// The arms read: the shown ones and their controls.
     pub measured: BTreeSet<String>,
-    /// The workloads of shown arms with no control read.
-    pub uncontrolled: BTreeSet<String>,
 }
 
 /// Whether the arm is a control: its inventory says so, or it's the block's `control_arm`.
@@ -66,19 +64,14 @@ pub fn select(arms: &SideRun, pattern: Option<&str>, control_arm: &str) -> Selec
         if pattern.is_some_and(|pattern| !filter_matches(pattern, key_of(id, arm))) {
             continue;
         }
-        let controls: Vec<String> = arms
-            .iter()
-            .filter(|(other, row)| {
-                is_control(other, row, control_arm) && row.workload() == arm.workload()
-            })
-            .map(|(other, _)| other.clone())
-            .collect();
-        if controls.is_empty() {
-            selection.uncontrolled.insert(arm.workload().to_owned());
-        }
-        selection.shown.insert(id.clone());
+        let controls = arms.iter().filter(|(other, row)| {
+            is_control(other, row, control_arm) && row.workload() == arm.workload()
+        });
+        selection
+            .measured
+            .extend(controls.map(|(other, _)| other.clone()));
         selection.measured.insert(id.clone());
-        selection.measured.extend(controls);
+        selection.shown.insert(id.clone());
     }
     selection
 }
@@ -137,17 +130,6 @@ impl<'a> Invocations<'a> {
             "{side}/{source}: {status}\n{}",
             tail(&String::from_utf8_lossy(&stderr), 2000)
         )))
-    }
-}
-
-/// Fails an arm whose observed `cold` isn't its inventory's.
-fn check_cold_flag(id: &str, arm: &Arm) -> Result<(), String> {
-    match arm.observed.as_ref().and_then(|seen| seen.cold) {
-        Some(seen) if seen != arm.is_cold() => Err(format!(
-            "{id} observed cold {seen}, its static inventory says {}",
-            arm.is_cold()
-        )),
-        _ => Ok(()),
     }
 }
 
@@ -217,37 +199,28 @@ fn span(id: &str, parts: &[Arm]) -> Result<Option<u64>, String> {
     Ok(cpus.iter().map(|cpu| cpu.interval_ticks).min())
 }
 
-/// Replaces a cold arm's read with the mean of P processes that each run it alone. An arm with no
-/// P calibrates it, and the candidate grows a P whose summed ticks are short. A candidate still
-/// short at [`MAX_PROCESSES`] is below the floor and reads nothing.
+/// A cold arm's read: the mean of P processes that each run it alone. An arm with no P calibrates
+/// it, and the candidate grows a P whose summed ticks are short. A candidate still short at
+/// [`MAX_PROCESSES`] is below the floor and reads nothing.
 fn cold_read(
-    run: &mut SideRun,
     target: &Target,
     source: &str,
-    id: &str,
+    (id, key): (&str, &str),
     plan: &mut ColdPlan,
     log: &mut Invocations<'_>,
-) -> Result<(), Error> {
+) -> Result<Arm, Error> {
     let count = plan.processes.get(id).copied();
-    let pattern = escape_key(run.get(id).map_or(id, |arm| key_of(id, arm)));
+    let pattern = escape_key(key);
     let grows = count.is_none() || target.side == CANDIDATE;
     let mut parts: Vec<Arm> = Vec::new();
     let mut wanted = count.unwrap_or(1);
     while parts.len() < wanted {
-        let mut part = SideRun::new();
         let bench = target.bench(source)?;
-        gungraun::read(
-            &mut part,
-            (&target.side, source),
-            bench,
-            Some(&pattern),
-            log,
-        )?;
+        let mut part = gungraun::read((&target.side, source), bench, Some(&pattern), log)?;
         let arm = part
             .remove(id)
             .filter(|arm| arm.value.is_some())
             .ok_or_else(|| format!("{}/{source}: {id} ran alone reads none", target.side))?;
-        check_cold_flag(id, &arm)?;
         parts.push(arm);
         if parts.len() == wanted && grows && wanted < MAX_PROCESSES {
             match span(id, &parts)? {
@@ -261,13 +234,16 @@ fn cold_read(
             }
         }
     }
-    if parts
+    let differ: BTreeSet<&str> = parts
         .iter()
-        .any(|part| part.fingerprint() != parts[0].fingerprint())
-    {
+        .flat_map(|part| changed(&parts[0], part))
+        .collect();
+    if !differ.is_empty() {
+        let differ: Vec<&str> = differ.into_iter().collect();
         return Err(Error::Failed(format!(
-            "{}: {id}'s fingerprint changed by process",
-            target.side
+            "{}: {id}'s {} changed by process",
+            target.side,
+            differ.join(", ")
         )));
     }
     let short = span(id, &parts)?.is_some_and(|ticks| ticks < COLD_TICKS);
@@ -287,19 +263,47 @@ fn cold_read(
         seen.cpus = cpus;
     }
     arm.value = (!plan.below_floor.contains(id)).then_some(mean);
-    run.insert(id.to_owned(), arm);
-    Ok(())
+    Ok(arm)
+}
+
+/// Reads the gungraun source `name` of one side once: its arms, then each control the shown ones
+/// need that `pattern` left out, then each cold arm from processes of its own.
+fn read_bench(
+    target: &Target,
+    name: &str,
+    plan: &mut ColdPlan,
+    pattern: Option<&str>,
+    log: &mut Invocations<'_>,
+) -> Result<SideRun, Error> {
+    let side = (target.side.as_str(), name);
+    let mut run = gungraun::read(side, target.bench(name)?, pattern, log)?;
+    let selection = select(&run, pattern, &target.block.control_arm);
+    for id in selection.measured.difference(&selection.shown) {
+        let key = escape_key(key_of(id, &run[id]));
+        let control = gungraun::read(side, target.bench(name)?, Some(&key), log)?;
+        absorb(&mut run, control)?;
+    }
+    let cold: Vec<(String, String)> = run
+        .iter()
+        .filter(|(_, arm)| arm.value.is_some() && arm.is_cold())
+        .map(|(id, arm)| (id.clone(), key_of(id, arm).to_owned()))
+        .collect();
+    for (id, key) in cold {
+        if plan.below_floor.contains(&id) {
+            run.entry(id).or_default().value = None;
+        } else {
+            let arm = cold_read(target, name, (&id, &key), plan, log)?;
+            run.insert(id, arm);
+        }
+    }
+    Ok(run)
 }
 
 /// Reads every source of one side once.
 ///
-/// A filtered gungraun source runs again for each control the shown arms need that the filter left
-/// out, under that arm's escaped key. A cold arm is read again from processes of its own, and one
-/// below the floor reads nothing.
-///
 /// # Errors
 ///
-/// A run or record failed, an observed cold flag differs from the inventory's, or a signal arrived.
+/// A run or a record failed, an arm is in two sources, or a signal arrived.
 pub fn run_side(
     target: &Target,
     plan: &mut ColdPlan,
@@ -309,44 +313,18 @@ pub fn run_side(
     let mut run = SideRun::new();
     for source in &target.block.sources {
         let name = source.name();
-        if let Source::Command { run: argv, .. } = source {
-            let context = format!("{}/{name}", target.side);
+        let context = format!("{}/{name}", target.side);
+        let failed = |why: String| Error::Failed(why).context(&context);
+        let read = if let Source::Command { run: argv, .. } = source {
             let mut command = target
                 .command(name, argv)
                 .map_err(|why| why.context(&context))?;
             let stdout = log.run(&target.side, name, None, &mut command)?;
-            collect(&mut run, name, &stdout).map_err(|why| Error::Failed(why).context(&context))?;
-            continue;
-        }
-        let side = (target.side.as_str(), name);
-        let mut counted = gungraun::read(&mut run, side, target.bench(name)?, pattern, log)?;
-        if pattern.is_some() {
-            let arms: SideRun = run
-                .iter()
-                .filter(|(_, arm)| arm.declared.is_some() && arm.source == name)
-                .map(|(id, arm)| (id.clone(), arm.clone()))
-                .collect();
-            let selection = select(&arms, pattern, &target.block.control_arm);
-            for id in selection.measured.difference(&selection.shown) {
-                if run[id].value.is_some() {
-                    continue;
-                }
-                let key = escape_key(key_of(id, &arms[id]));
-                let bench = target.bench(name)?;
-                counted.extend(gungraun::read(&mut run, side, bench, Some(&key), log)?);
-            }
-        }
-        for id in counted {
-            check_cold_flag(&id, &run[&id])?;
-            if !run[&id].is_cold() {
-                continue;
-            }
-            if plan.below_floor.contains(&id) {
-                run.entry(id).or_default().value = None;
-            } else {
-                cold_read(&mut run, target, name, &id, plan, log)?;
-            }
-        }
+            measured(name, &stdout).map_err(failed)?
+        } else {
+            read_bench(target, name, plan, pattern, log)?
+        };
+        absorb(&mut run, read).map_err(failed)?;
     }
     Ok(run)
 }
@@ -365,12 +343,35 @@ pub struct Read {
 /// One arm's reads of one side across a run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Taken {
-    /// Its records, the last read's over the earlier ones'.
+    /// Its first read's records.
     pub arm: Arm,
-    /// The fingerprints the reads reported.
-    pub prints: BTreeSet<Print>,
+    /// What a later read reported differently.
+    pub unsteady: BTreeSet<&'static str>,
     /// Its reads in run order.
     pub reads: Vec<Read>,
+}
+
+impl Taken {
+    /// Adds the read `arm`, taken at `seq`. An arm listed and not read adds nothing.
+    pub fn add(&mut self, seq: usize, arm: Arm) {
+        if self.reads.is_empty() {
+            self.arm = arm.clone();
+        }
+        let Some(value) = arm.value else { return };
+        self.unsteady.extend(changed(&self.arm, &arm));
+        let observed = arm.observed;
+        self.reads.push(Read {
+            seq,
+            value,
+            observed,
+        });
+    }
+
+    /// Every read's value, in run order.
+    #[must_use]
+    pub fn values(&self) -> Vec<f64> {
+        self.reads.iter().map(|read| read.value).collect()
+    }
 }
 
 /// Every side's reads by side name, each by row id.
@@ -406,16 +407,7 @@ pub fn read_all(
             }
             let taken = reads.entry(side.clone()).or_default();
             for (id, arm) in run {
-                let one = taken.entry(id).or_default();
-                one.prints.extend(arm.fingerprint().cloned());
-                if let Some(value) = arm.value {
-                    one.reads.push(Read {
-                        seq,
-                        value,
-                        observed: arm.observed.clone(),
-                    });
-                }
-                one.arm.merge(arm);
+                taken.entry(id).or_default().add(seq, arm);
             }
         }
         return Ok(reads);
@@ -430,19 +422,10 @@ pub fn read_log(reads: &Reads, revisions: &BTreeMap<String, String>) -> Vec<Valu
         for (id, taken) in arms {
             for read in &taken.reads {
                 let seen = read.observed.as_ref();
-                let cpus: Option<Vec<Value>> = seen.map(|seen| {
-                    let cpu = |cpu: &Cpu| {
-                        json!({
-                            "cpu": cpu.cpu, "sibling_cpu": cpu.sibling_cpu,
-                            "interval_ticks": cpu.interval_ticks,
-                            "sibling_busy_ticks": cpu.sibling_busy_ticks,
-                        })
-                    };
-                    seen.cpus.iter().map(cpu).collect()
-                });
                 let line = json!({
                     "seq": read.seq, "side": side, "revision": revisions.get(side), "id": id,
-                    "metric": taken.arm.metric(), "value": read.value, "cpus": cpus,
+                    "metric": taken.arm.metric(), "value": read.value,
+                    "cpus": seen.map(|seen| &seen.cpus),
                     "warm_count": seen.and_then(|seen| seen.warm_count),
                     "host": seen.and_then(|seen| seen.host.as_ref()),
                 });
@@ -468,49 +451,45 @@ mod tests {
         ] {
             let (workload, _) = id.split_once('/').expect("a workload");
             let row = json!({"id": id, "n": 1, "b": 1, "unit": "record", "workload": workload,
-                             "bench_key": key, "control": control});
+                             "tool": "gungraun", "build_class": "bench", "bench_key": key,
+                             "control": control});
             let row = serde_json::from_value(row).expect("an inventory row");
             arms.entry(id.to_owned()).or_default().declared = Some(row);
         }
-        let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
-        let cases: [(Option<&str>, &str, Selection); 3] = [
+        let cases: [(Option<&str>, &str, &[&str], &[&str]); 4] = [
             (
                 Some("instr::receiver::*"),
                 "",
-                Selection {
-                    shown: set(&["W3/frame"]),
-                    measured: set(&["W3/frame", "W3/control"]),
-                    uncontrolled: set(&[]),
-                },
+                &["W3/frame"],
+                &["W3/control", "W3/frame"],
             ),
-            (
-                Some("instr::loader::*"),
-                "",
-                Selection {
-                    shown: set(&["W1/flat"]),
-                    measured: set(&["W1/flat"]),
-                    uncontrolled: set(&["W1"]),
-                },
-            ),
+            (Some("instr::loader::*"), "", &["W1/flat"], &["W1/flat"]),
+            (Some("nothing::*"), "", &[], &[]),
             (
                 None,
                 "W1/flat",
-                Selection {
-                    shown: set(&["W1/flat", "W3/control", "W3/frame"]),
-                    measured: set(&["W1/flat", "W3/control", "W3/frame"]),
-                    uncontrolled: set(&[]),
-                },
+                &["W1/flat", "W3/control", "W3/frame"],
+                &["W1/flat", "W3/control", "W3/frame"],
             ),
         ];
-        for (pattern, control_arm, want) in cases {
+        for (pattern, control_arm, shown, measured) in cases {
+            let [shown, measured] =
+                [shown, measured].map(|ids| ids.iter().map(|id| (*id).to_owned()).collect());
+            let want = Selection { shown, measured };
             assert_eq!(select(&arms, pattern, control_arm), want, "{pattern:?}");
         }
     }
 
     #[test]
     fn a_cold_reads_cpus_sum_and_must_agree() {
-        let smt = |ticks, busy| Cpu::new(0, Some(1), ticks, Some(busy));
-        let lone = |cpu, ticks| Cpu::new(cpu, None, ticks, None);
+        let on = |cpu, interval_ticks, sibling: Option<(usize, u64)>| Cpu {
+            cpu,
+            interval_ticks,
+            sibling_cpu: sibling.map(|(cpu, _)| cpu),
+            sibling_busy_ticks: sibling.map(|(_, busy)| busy),
+        };
+        let smt = |ticks, busy| on(0, ticks, Some((1, busy)));
+        let lone = |cpu, ticks| on(cpu, ticks, None);
         let cases: [(&[&[Cpu]], Result<&[Cpu], &str>); 6] = [
             (&[&[smt(150, 1)], &[smt(260, 2)]], Ok(&[smt(410, 3)])),
             (&[&[lone(0, 1)], &[lone(0, 2)]], Ok(&[lone(0, 3)])),

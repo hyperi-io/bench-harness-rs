@@ -1,99 +1,151 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/tests/integration/compare.rs
-// Purpose:   Exploratory judgement on reads built in memory: rows and run-wide rules
+// Purpose:   Judgement on reads built in memory: rows, holds and the rules of the whole run
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Exploratory judgement on reads built in memory: judged rows, pending digests, missing reads,
-//! one-sided arms, arms below the floor, the proof and control drift.
+//! Judgement on reads built in memory: what makes two sides comparable, reads that can't be
+//! trusted, arms missing from a side, floors and rechecks, and what a control, a proof or a warm
+//! count does to a verdict.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cargo_bench_harness::bundle::{FLOOR_SIDES, RECHECK_SIDES};
 use cargo_bench_harness::record::Arm;
-use cargo_bench_harness::run::compare::{Context, Outcome, arms, compare, controls};
+use cargo_bench_harness::run::compare::{Context, Outcome, Row, arms, compare};
+use cargo_bench_harness::run::output::{table, verdict_line};
 use cargo_bench_harness::run::proof::Proof;
-use cargo_bench_harness::run::{ColdPlan, Read, Reads, Selection, Taken};
+use cargo_bench_harness::run::{ColdPlan, Reads, Selection, Taken};
 use serde_json::{Value, json};
 
 /// One arm of a side: its id, its reads, and fields over a warm gungraun record arm's of W1.
 type Given<'a> = (&'a str, &'a [f64], Value);
 
-/// A side's reads of `arms`, each field going to both of an arm's records.
+/// One read of `id`, each field going to both of its records.
+fn read(id: &str, value: f64, extra: &Value) -> Arm {
+    let mut row = json!({
+        "id": id, "unit": "record", "n": 1000, "b": 1, "workload": "W1", "resettable": true,
+        "tool": "gungraun", "build_class": "bench", "fingerprint": "fp", "expect": 7,
+        "state_digest": "s", "end_state_digest": "e", "warm_count": 10,
+        "host": {"hostname": "h", "cpu_model": "m", "kernel": "k"},
+        "cpus": [{"cpu": 0, "sibling_cpu": 1, "interval_ticks": 500, "sibling_busy_ticks": 5}],
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        row[key.as_str()] = value.clone();
+    }
+    Arm {
+        source: "instr".to_owned(),
+        declared: Some(serde_json::from_value(row.clone()).expect("an inventory row")),
+        observed: Some(serde_json::from_value(row).expect("an observed row")),
+        value: Some(value),
+        ..Arm::default()
+    }
+}
+
+/// A side's reads of `arms`.
 fn side(arms: &[Given<'_>]) -> BTreeMap<String, Taken> {
     let taken = |(id, values, extra): &Given<'_>| {
-        let mut row = json!({
-            "id": id, "unit": "record", "n": 1000, "b": 1, "workload": "W1", "resettable": true,
-            "fingerprint": "fp", "expect": 7, "state_digest": "s", "end_state_digest": "e",
-            "warm_count": 10, "host": {"hostname": "h", "cpu_model": "m", "kernel": "k"},
-            "cpus": [{"cpu": 0, "sibling_cpu": null, "interval_ticks": 500, "sibling_busy_ticks": null}],
-        });
-        for (key, value) in extra.as_object().unwrap() {
-            row[key.as_str()] = value.clone();
+        let mut taken = Taken {
+            arm: Arm {
+                value: None,
+                ..read(id, 0.0, extra)
+            },
+            ..Taken::default()
+        };
+        for (seq, value) in values.iter().enumerate() {
+            taken.add(seq, read(id, *value, extra));
         }
-        let arm = Arm {
-            source: "instr".to_owned(),
-            declared: Some(serde_json::from_value(row.clone()).expect("an inventory row")),
-            observed: Some(serde_json::from_value(row).expect("an observed row")),
-            ..Arm::default()
-        };
-        let read = |(index, value): (usize, &f64)| Read {
-            seq: index + 1,
-            value: *value,
-            observed: arm.observed.clone(),
-        };
-        let taken = Taken {
-            prints: arm.fingerprint().cloned().into_iter().collect(),
-            reads: values.iter().enumerate().map(read).collect(),
-            arm,
-        };
         ((*id).to_owned(), taken)
     };
     arms.iter().map(taken).collect()
 }
 
-fn judged(before: &[Given<'_>], after: &[Given<'_>], plan: &ColdPlan, proof: &Proof) -> Outcome {
-    let reads = Reads::from([
-        ("before".to_owned(), side(before)),
-        ("after".to_owned(), side(after)),
-    ]);
-    let arms = arms(&reads);
-    let ids: BTreeSet<String> = arms.keys().cloned().collect();
-    let selection = Selection {
-        shown: ids.clone(),
-        measured: ids,
-        uncontrolled: BTreeSet::new(),
-    };
-    let ctx = Context {
-        floors: Vec::new(),
-        blocks: 1,
-        controls: controls(&arms, ""),
-        gungraun: BTreeSet::from(["instr".to_owned()]),
-    };
-    compare(&reads, None, &ctx, &selection, (plan, proof))
+/// A run of one ABBA block, confirmed unless it says otherwise.
+struct Run {
+    reads: Reads,
+    recheck: Option<Reads>,
+    ctx: Context,
+    plan: ColdPlan,
+    proof: Proof,
 }
 
-/// [`judged`] with no cold arm on a repo off the harness, whose rows stand.
-fn stood(before: &[Given<'_>], after: &[Given<'_>]) -> Outcome {
-    let note = "not on the harness".to_owned();
-    judged(
-        before,
-        after,
-        &ColdPlan::default(),
-        &Proof::Inapplicable { note },
-    )
+impl Run {
+    fn new(before: &[Given<'_>], after: &[Given<'_>]) -> Self {
+        Self {
+            reads: Reads::from([
+                ("before".to_owned(), side(before)),
+                ("after".to_owned(), side(after)),
+            ]),
+            recheck: None,
+            ctx: Context {
+                blocks: 1,
+                ..Context::default()
+            },
+            plan: ColdPlan::default(),
+            proof: Proof::Confirmed {
+                counter_floor: 700,
+                burnt_floor: 700,
+            },
+        }
+    }
+
+    /// With each floor rebuild read once an arm.
+    fn floors(mut self, floors: [&[Given<'_>]; 2]) -> Self {
+        for (name, arms) in FLOOR_SIDES.into_iter().zip(floors) {
+            self.reads.insert(name.to_owned(), side(arms));
+            self.ctx.floors.push(name.to_owned());
+        }
+        self
+    }
+
+    /// With both rebuilds of a recheck.
+    fn recheck(mut self, rebuilt: [&[Given<'_>]; 2]) -> Self {
+        let sides = RECHECK_SIDES.into_iter().zip(rebuilt);
+        self.recheck = Some(
+            sides
+                .map(|(name, arms)| (name.to_owned(), side(arms)))
+                .collect(),
+        );
+        self
+    }
+
+    fn compare(&self) -> Outcome {
+        let ids: BTreeSet<String> = arms(&self.reads).into_keys().collect();
+        let selection = Selection {
+            shown: ids.clone(),
+            measured: ids,
+        };
+        let beside = (&self.plan, &self.proof);
+        compare(
+            &self.reads,
+            self.recheck.as_ref(),
+            &self.ctx,
+            &selection,
+            beside,
+        )
+    }
 }
 
-fn verdicts(outcome: &Outcome) -> Vec<(&str, &str)> {
+/// Each row's id, and its verdict or failure.
+fn outcomes(outcome: &Outcome) -> Vec<(String, String)> {
     let rows = outcome.rows.iter();
-    rows.map(|row| (row.line.id.as_str(), row.line.verdict.as_str()))
-        .collect()
+    rows.map(|row| (row.id.clone(), row.outcome())).collect()
 }
 
-fn statuses(outcome: &Outcome) -> Vec<(&str, &str)> {
-    let rows = outcome.rows.iter();
-    rows.map(|row| (row.line.id.as_str(), row.line.status.as_str()))
+/// The one row of an arm read as `before` and `after`, with no control and no rebuilds.
+fn one(before: (&[f64], Value), after: (&[f64], Value)) -> Row {
+    let sides = [("W1/a", before.0, before.1), ("W1/a", after.0, after.1)];
+    let [before, after] = sides.map(|given| [given]);
+    let mut outcome = Run::new(&before, &after).compare();
+    assert_eq!(outcome.rows.len(), 1);
+    outcome.rows.remove(0)
+}
+
+fn owned(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+    let rows = rows.iter();
+    rows.map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
         .collect()
 }
 
@@ -103,50 +155,359 @@ const SAME: [f64; 2] = [1000.0, 1000.0];
 fn an_arm_is_judged_on_what_both_sides_report() {
     let none = || json!({});
     let pending = || json!({"expect": null});
-    let cases = [
+    for (name, before, after, reads, want) in [
         ("steady", none(), none(), SAME, "pass"),
         ("slower", none(), none(), [1100.0; 2], "rework"),
+        (
+            "faster",
+            none(),
+            none(),
+            [900.0; 2],
+            "pass, win unproven (no build floor)",
+        ),
         (
             "pending",
             pending(),
             pending(),
             SAME,
-            "pass (provisional: no committed expected digest on either side)",
+            "unsettled pass (no committed digest on either side)",
         ),
         (
-            "half-pending",
+            "half pending",
             pending(),
             none(),
             SAME,
             "inconclusive (expected digest unknown on before)",
         ),
         (
-            "rescheduled",
-            none(),
-            json!({"fingerprint": "other"}),
-            SAME,
-            "schedule changed: new baseline",
+            "no reset",
+            json!({"resettable": false}),
+            json!({"resettable": false}),
+            [1015.0; 2],
+            "unsettled pass (non-resettable at +1.500%, owner's call)",
+        ),
+    ] {
+        let row = one((&SAME, before), (&reads, after));
+        assert_eq!((row.outcome().as_str(), row.failed), (want, None), "{name}");
+    }
+}
+
+/// Anything the two sides did differently makes the after side a new baseline, never a change.
+#[test]
+fn a_side_that_did_other_work_is_a_new_baseline() {
+    for (change, want) in [
+        (json!({"n": 2000}), "N 1000 -> 2000"),
+        (json!({"b": 4}), "B 1 -> 4"),
+        (json!({"unit": "batch"}), "unit record -> batch"),
+        (json!({"tool": "perf"}), "tool gungraun -> perf"),
+        (
+            json!({"build_class": "release"}),
+            "build class bench -> release",
+        ),
+        (json!({"fingerprint": "gp"}), "input fingerprint fp -> gp"),
+        (json!({"expect": 8}), "expected digest 7 -> 8"),
+        (json!({"state_digest": "t"}), "start state s -> t"),
+        (json!({"end_state_digest": "t"}), "end state e -> t"),
+        (
+            json!({"resettable": false}),
+            "resettable flag true -> false",
         ),
         (
-            "another-output",
-            none(),
-            json!({"expect": 8, "state_digest": "t"}),
-            SAME,
-            "incomparable (expected digest differs, start state digest differs): new baseline, \
-             owner's disposition",
-        ),
-        (
-            "another-host",
-            none(),
             json!({"host": {"hostname": "i", "cpu_model": "m", "kernel": "k"}}),
-            SAME,
-            "incomparable (host differs): new baseline, owner's disposition",
+            "host h / m / k -> i / m / k",
         ),
+    ] {
+        let row = one((&SAME, json!({})), (&[900.0; 2], change));
+        let want = format!("incomparable, a new baseline (differs in {want})");
+        assert_eq!(row.outcome(), want);
+        assert_eq!((&row.deltas, &row.failed), (&None, &None));
+        assert_eq!(verdict_line(&row)["win"], false);
+    }
+    // A command source's rows name no digest, and their metric is their own.
+    let arm = [("W1/a", &SAME[..], json!({}))];
+    let mut run = Run::new(&arm, &arm);
+    for (side, metric) in [("before", "instructions"), ("after", "cycles")] {
+        let row = json!({"id": "W1/a", "unit": "record", "n": 1, "b": 1, "tool": "perf",
+                         "build_class": "release", "metric": metric, "value": 5.0});
+        let measured = Some(serde_json::from_value(row).expect("a result row"));
+        let mut taken = Taken::default();
+        for seq in [1, 2] {
+            let (measured, value) = (measured.clone(), Some(5.0));
+            taken.add(
+                seq,
+                Arm {
+                    measured,
+                    value,
+                    ..Arm::default()
+                },
+            );
+        }
+        run.reads.insert(
+            side.to_owned(),
+            BTreeMap::from([("W1/a".to_owned(), taken)]),
+        );
+    }
+    let want = "incomparable, a new baseline (differs in metric instructions -> cycles)";
+    assert_eq!(outcomes(&run.compare()), owned(&[("W1/a", want)]));
+    let before = run.reads["before"].clone();
+    run.reads.insert("after".to_owned(), before);
+    let want = "unsettled pass (no committed digest on either side)";
+    assert_eq!(outcomes(&run.compare()), owned(&[("W1/a", want)]));
+    // Two builds that differ in more than their source, which their manifests say.
+    let mut run = Run::new(&arm, &arm);
+    run.ctx.builds = vec!["profile bench -> release".to_owned()];
+    let want = "incomparable, a new baseline (differs in profile bench -> release)";
+    assert_eq!(outcomes(&run.compare()), owned(&[("W1/a", want)]));
+}
+
+/// A read the host may have disturbed leaves its row inconclusive, unless both sides declare that
+/// interference can't move the count.
+#[test]
+fn a_disturbed_read_settles_nothing() {
+    let on = |ticks: u64, sibling: Value, busy: Value| {
+        let mut cpu = json!({"cpu": 0, "sibling_cpu": sibling, "interval_ticks": ticks});
+        cpu["sibling_busy_ticks"] = busy;
+        json!([cpu])
+    };
+    let (short, busy) = (on(199, json!(1), json!(0)), on(500, json!(1), json!(6)));
+    let quiet = "pass";
+    for (cpus, want) in [
+        (on(200, json!(1), json!(2)), quiet),
+        (on(200, Value::Null, Value::Null), quiet),
+        (
+            short.clone(),
+            "inconclusive (a read under 200 ticks on after, raise N)",
+        ),
+        (
+            busy,
+            "inconclusive (an SMT sibling was busy on after, rerun)",
+        ),
+        (json!([]), "inconclusive (no pinned CPU recorded on after)"),
+    ] {
+        let row = one((&SAME, json!({})), (&SAME, json!({ "cpus": cpus })));
+        assert_eq!(row.outcome(), want, "{cpus}");
+    }
+    let unread = json!({"host": {"hostname": "h", "cpu_model": "", "kernel": "k"}});
+    let row = one((&SAME, json!({})), (&SAME, unread));
+    assert_eq!(row.outcome(), "inconclusive (host unknown on after)");
+    for (before, after, judged) in [
+        (json!(false), json!(false), true),
+        (Value::Null, json!(false), false),
+        (json!(false), Value::Null, false),
+        (json!(true), json!(false), false),
+    ] {
+        let given = |sensitive| json!({"interference_sensitive": sensitive, "cpus": short});
+        let row = one((&SAME, given(before)), (&SAME, given(after)));
+        assert_eq!(row.outcome() == "pass", judged, "{}", row.outcome());
+    }
+}
+
+/// Every arm the base's inventory requires must be read in full on both sides, or the run fails. An
+/// optional one may go and a new one may come, and neither has a verdict.
+#[test]
+fn a_required_arm_missing_a_read_fails_the_run() {
+    let none = || json!({});
+    let outcome = Run::new(
+        &[
+            ("W1/full", &SAME, none()),
+            ("W1/gone", &SAME, none()),
+            ("W1/optional", &SAME, json!({"required": false})),
+            ("W1/short", &[1000.0], none()),
+            ("W1/unread", &SAME, none()),
+        ],
+        &[
+            ("W1/full", &SAME, none()),
+            ("W1/new", &SAME, none()),
+            ("W1/short", &SAME, none()),
+            ("W1/unread", &[], none()),
+        ],
+    )
+    .compare();
+    assert_eq!(
+        outcomes(&outcome),
+        owned(&[
+            ("W1/full", "pass"),
+            ("W1/gone", "failed: a required arm, missing on after"),
+            ("W1/new", "no verdict"),
+            ("W1/optional", "no verdict"),
+            ("W1/short", "failed: 1 of 2 reads on before"),
+            ("W1/unread", "failed: 0 of 2 reads on after"),
+        ])
+    );
+    assert_eq!(outcome.failed(), 3);
+    let notes = |at: usize| outcome.rows[at].notes[0].as_str();
+    assert_eq!((notes(2), notes(3)), ("new on after", "only on before"));
+    let mut unsteady = Run::new(&[("W1/a", &SAME, none())], &[("W1/a", &[1000.0], none())]);
+    let after = unsteady.reads.get_mut("after").unwrap();
+    let moved = read("W1/a", 1000.0, &json!({"expect": 8, "fingerprint": "gp"}));
+    after.get_mut("W1/a").unwrap().add(3, moved);
+    let want = "failed: expected digest, input fingerprint changes between reads on after";
+    assert_eq!(outcomes(&unsteady.compare()), owned(&[("W1/a", want)]));
+}
+
+/// A floor over 1%, from either side's own reads, leaves a row unsettled whichever way it moved.
+#[test]
+fn the_wider_of_both_sides_spreads_is_the_floor() {
+    let steady = [1000.0; 2];
+    let noisy = [1100.0, 1120.0];
+    let row = one((&noisy, json!({})), (&steady, json!({})));
+    let want = "unsettled pass, win unproven (no build floor) (a floor of 1.802% is over 1%)";
+    assert_eq!(row.outcome(), want);
+    let row = one((&steady, json!({})), (&steady, json!({})));
+    let floor = row.floors.expect("floors").noise;
+    assert_eq!(floor.to_bits(), 0.01_f64.to_bits());
+}
+
+/// Two rebuilds of the base give the build floor. A change past it is a win, one near it waits for
+/// a recheck, and a rebuild that read something else fails the row.
+#[test]
+fn a_win_clears_the_build_floor_and_a_near_one_needs_a_recheck() {
+    let at = |value: f64, count: usize, extra: Value| (vec![value; count], extra);
+    let judged = |after: f64, floor: Value, again: Option<f64>| {
+        let given = |of: &(Vec<f64>, Value)| ("W1/a", of.0.clone(), of.1.clone());
+        let sides = [
+            at(1000.0, 2, json!({})),
+            at(after, 2, json!({})),
+            at(1002.0, 1, floor),
+            at(1005.0, 1, json!({})),
+            at(1001.0, 2, json!({})),
+            at(again.unwrap_or(1.0), 2, json!({})),
+        ];
+        let owned = sides.each_ref().map(given);
+        let [before, after, floor_2, floor_3, first, second] = owned
+            .each_ref()
+            .map(|(id, values, extra)| [(*id, values.as_slice(), extra.clone())]);
+        let mut run = Run::new(&before, &after).floors([&floor_2, &floor_3]);
+        if again.is_some() {
+            run = run.recheck([&first, &second]);
+        }
+        run.compare().rows.remove(0)
+    };
+    let none = || json!({});
+    let near = "unsettled win (near its build floor, needs a recheck)";
+    for (after, again, want, win) in [
+        (980.0, None, "win", true),
+        (993.0, None, near, false),
+        (993.0, Some(990.0), "win", true),
+        (
+            993.0,
+            Some(1000.0),
+            "neutral (the recheck is inside the larger floor)",
+            false,
+        ),
+        (
+            993.0,
+            Some(1020.0),
+            "inconclusive (the recheck moved the other way, read the build floor again)",
+            false,
+        ),
+        (996.0, None, "pass", false),
+    ] {
+        let row = judged(after, none(), again);
+        assert_eq!(row.outcome(), want, "{after} {again:?}");
+        assert_eq!(verdict_line(&row)["win"], win, "{after} {again:?}");
+        assert_eq!(row.needs_recheck(), want == near, "{after} {again:?}");
+        assert_eq!(row.recheck.is_some(), again.is_some());
+    }
+    let row = judged(980.0, json!({"n": 500, "fingerprint": "gp"}), None);
+    let want = "failed: floor-2 rebuilds before and differs in input fingerprint, N";
+    assert_eq!(row.outcome(), want);
+}
+
+/// Work moved into the warm iteration leaves the count without being saved, so it holds a win.
+#[test]
+fn a_warm_count_that_rose_holds_a_win() {
+    // 1,000 operations saving 100 each is 100,000, and 5% of it is 5,000.
+    let warm = |count: Value| json!({ "warm_count": count });
+    for (count, want) in [
+        (json!(5010), "pass, win unproven (no build floor)"),
+        (
+            json!(5011),
+            "unsettled pass, win unproven (no build floor) (the warm iteration rose by 5001, over \
+             5% of the 100000 saved, owner's call)",
+        ),
+        (
+            Value::Null,
+            "unsettled pass, win unproven (no build floor) (warm count unknown, owner's call)",
+        ),
+    ] {
+        let row = one((&SAME, warm(json!(10))), (&[900.0; 2], warm(count)));
+        assert_eq!(row.outcome(), want);
+    }
+    let row = one((&SAME, warm(json!(10))), (&SAME, warm(json!(900_000))));
+    assert_eq!(row.outcome(), "pass");
+    assert_eq!(row.notes[0], "warm count up 899990");
+}
+
+/// A cold arm the candidate leaves below the floor has no reading and no verdict, its earlier
+/// reads discarded, and the run warns and doesn't fail.
+#[test]
+fn an_arm_below_the_floor_warns_and_has_no_verdict() {
+    let cold = || json!({"cold": true, "n": 1});
+    let mut run = Run::new(
+        &[("W1/warm", &SAME, json!({})), ("W1/cold", &SAME, cold())],
+        &[("W1/warm", &SAME, json!({})), ("W1/cold", &[], cold())],
+    );
+    run.plan.below_floor.insert("W1/cold".to_owned());
+    let outcome = run.compare();
+    let want = [("W1/cold", "no verdict"), ("W1/warm", "pass")];
+    assert_eq!(outcomes(&outcome), owned(&want));
+    assert_eq!((outcome.failed(), outcome.warnings.len()), (0, 1));
+    let warning = &outcome.warnings[0];
+    assert!(
+        warning.starts_with("W1/cold is below the floor"),
+        "{warning}"
+    );
+}
+
+/// No proof reading, or a control that moved or has no change of its own, leaves nothing judged,
+/// and it does so before anything is printed.
+#[test]
+fn an_unconfirmed_run_and_a_moved_control_leave_nothing_judged() {
+    let control = || json!({"control": true});
+    let before = [
+        ("W1/a", &SAME[..], json!({})),
+        ("W1/control", &SAME, control()),
     ];
-    for (name, before, after, reads, want) in cases {
-        let outcome = stood(&[("W1/a", &SAME, before)], &[("W1/a", &reads, after)]);
-        assert_eq!(verdicts(&outcome), [("W1/a", want)], "{name}");
-        assert_eq!(outcome.failed, 0, "{name}");
+    let mut run = Run::new(&before, &before);
+    let note = "no setup proof reading: no proof".to_owned();
+    run.proof = Proof::Unconfirmed { note };
+    let outcome = run.compare();
+    let want = "inconclusive (unconfirmed: no setup proof reading: no proof)";
+    assert_eq!(
+        outcomes(&outcome),
+        owned(&[("W1/a", want), ("W1/control", want)])
+    );
+    assert_eq!(outcome.warnings.len(), 1);
+    let drifted = "inconclusive (control W1/control moved +5.000%)";
+    let blind = "inconclusive (control W1/control has no change: incomparable, a new baseline \
+                 (differs in N 1000 -> 9))";
+    let moved = [1050.0; 2];
+    let little = [1000.02; 2];
+    for (reads, extra, want) in [
+        (&moved, json!({}), drifted),
+        // Two builds of one tree, which move a count this little.
+        (&little, json!({}), "pass, win unproven (no build floor)"),
+        (&SAME, json!({"n": 9}), blind),
+    ] {
+        let mut given = control();
+        given
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let after = [
+            ("W1/a", &[900.0; 2][..], json!({})),
+            ("W1/control", reads, given),
+        ];
+        let outcome = Run::new(&before, &after).compare();
+        let row = &outcome.rows[0];
+        assert_eq!(row.outcome(), want);
+        assert_eq!(verdict_line(row)["win"], false);
+        let shown = row.control.as_ref().expect("its control");
+        assert_eq!(shown.id, "W1/control");
+        let text = table(&outcome.rows);
+        assert!(text.contains(&format!("| W1/a | {want} |")), "{text}");
+        assert!(text.contains("no verdict here gates a change"), "{text}");
     }
 }
 
@@ -158,122 +519,5 @@ fn a_count_read_back_from_json_is_the_count() {
         let row: Value = serde_json::from_str(&json!({ "value": value }).to_string()).unwrap();
         let read = row["value"].as_f64().unwrap();
         assert_eq!(read.to_bits(), value.to_bits(), "{value}");
-    }
-}
-
-/// Only an arm both sides declare insensitive to interference keeps its verdict through a short read.
-#[test]
-fn a_short_read_is_judged_only_when_both_sides_declare_the_arm_insensitive() {
-    let short = |sensitive: Option<bool>| {
-        json!({"interference_sensitive": sensitive,
-               "cpus": [{"cpu": 0, "sibling_cpu": null, "interval_ticks": 3, "sibling_busy_ticks": null}]})
-    };
-    for (before, after, stands_up) in [
-        (Some(false), Some(false), true),
-        (None, Some(false), false),
-        (Some(false), None, false),
-        (Some(true), Some(false), false),
-    ] {
-        let outcome = stood(
-            &[("W1/a", &SAME, short(before))],
-            &[("W1/a", &SAME, short(after))],
-        );
-        let verdict = verdicts(&outcome)[0].1;
-        assert_eq!(verdict == "pass", stands_up, "{verdict}");
-    }
-}
-
-/// Every arm both inventories list must be read in full on both sides, or the run fails, while an
-/// arm one side alone lists is shown and never fails.
-#[test]
-fn a_common_arm_missing_a_read_fails_and_a_one_sided_arm_does_not() {
-    let none = || json!({});
-    let outcome = stood(
-        &[
-            ("W1/full", &SAME, none()),
-            ("W1/short", &[1000.0], none()),
-            ("W1/gone", &SAME, none()),
-            ("W1/old", &SAME, none()),
-        ],
-        &[
-            ("W1/full", &SAME, none()),
-            ("W1/short", &SAME, none()),
-            ("W1/gone", &[], none()),
-            ("W1/new", &SAME, none()),
-        ],
-    );
-    assert_eq!(
-        statuses(&outcome),
-        [
-            ("W1/full", "ok (sibling check skipped: no SMT sibling)"),
-            ("W1/gone", "missing on after"),
-            ("W1/short", "short reads on before (1 of 2)"),
-            ("W1/new", "only in after's inventory"),
-            ("W1/old", "only in before's inventory"),
-        ]
-    );
-    assert_eq!(outcome.failed, 2);
-}
-
-/// A cold arm the candidate leaves below the floor has no reading and no verdict, its earlier
-/// reads discarded, and the run warns and succeeds.
-#[test]
-fn an_arm_below_the_floor_warns_and_has_no_verdict() {
-    let cold = || json!({"cold": true, "n": 1});
-    let plan = ColdPlan {
-        below_floor: BTreeSet::from(["W1/cold".to_owned()]),
-        ..ColdPlan::default()
-    };
-    let note = "not on the harness".to_owned();
-    let outcome = judged(
-        &[("W1/warm", &SAME, json!({})), ("W1/cold", &SAME, cold())],
-        &[("W1/warm", &SAME, json!({})), ("W1/cold", &[], cold())],
-        &plan,
-        &Proof::Inapplicable { note },
-    );
-    assert_eq!(statuses(&outcome)[0], ("W1/cold", "below_floor"));
-    assert_eq!(verdicts(&outcome), [("W1/cold", ""), ("W1/warm", "pass")]);
-    assert_eq!((outcome.failed, outcome.warnings.len()), (0, 1));
-    let warning = &outcome.warnings[0];
-    assert!(
-        warning.starts_with("W1/cold is below the floor"),
-        "{warning}"
-    );
-}
-
-/// No proof reading makes every verdict inconclusive, and a control that moved past its floor
-/// makes every other verdict inconclusive.
-#[test]
-fn an_unconfirmed_run_and_a_drifted_control_leave_nothing_judged() {
-    let control = || json!({"control": true});
-    let before = [
-        ("W1/a", &SAME[..], json!({})),
-        ("W1/control", &SAME, control()),
-    ];
-    let note = "no setup proof reading: no proof".to_owned();
-    let unconfirmed = Proof::Unconfirmed { note };
-    let outcome = judged(&before, &before, &ColdPlan::default(), &unconfirmed);
-    for (id, verdict) in verdicts(&outcome) {
-        assert_eq!(
-            verdict, "inconclusive (unconfirmed: no setup proof reading: no proof)",
-            "{id}"
-        );
-    }
-    for (moved, change, verdict) in [
-        (1050.0, "5.000", "inconclusive (control W1/control drifted)"),
-        // Two builds of one tree, which move a count this little.
-        (1000.02, "0.002", "pass"),
-    ] {
-        let after = [
-            ("W1/a", &SAME[..], json!({})),
-            ("W1/control", &[moved; 2], control()),
-        ];
-        let outcome = stood(&before, &after);
-        assert_eq!(verdicts(&outcome)[0], ("W1/a", verdict));
-        let row = &outcome.rows[0];
-        assert_eq!(
-            (row.control_id.as_str(), row.control_delta_pct.as_str()),
-            ("W1/control", change)
-        );
     }
 }

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::{Duration, Instant};
 
-use bench_harness::topology;
+use bench_harness::internal::cpu_list;
 use cargo_bench_harness::bundle::Tools;
 use cargo_bench_harness::error::Error;
 use cargo_bench_harness::group::Interrupt;
@@ -66,7 +66,7 @@ pub fn a_cpu() -> usize {
     let allowed = rustix::thread::sched_getaffinity(None).expect("the affinity mask");
     let performance = fs::read_to_string("/sys/devices/cpu_core/cpus")
         .ok()
-        .map(|cpus| topology::cpu_list(&cpus).expect("the performance cores"));
+        .map(|cpus| cpu_list(&cpus).expect("the performance cores"));
     let counted = |cpu: &usize| performance.as_ref().is_none_or(|cpus| cpus.contains(cpu));
     let found = (0..rustix::thread::CpuSet::MAX_CPU)
         .filter(|cpu| allowed.is_set(*cpu))

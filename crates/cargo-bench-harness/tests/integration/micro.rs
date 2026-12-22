@@ -6,9 +6,8 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `micro`: perf stat's and Callgrind's counts and the N sizing read as grippo's
-//! `bench_optimised.py` reads them, and the binary's `count`, `list` and `ab` against a stand-in
-//! example, perf, Valgrind and cargo.
+//! `micro`: perf stat's counts and the N sizing read as grippo's `bench_optimised.py` reads them, and
+//! the binary's `count`, `list` and `ab` against a stand-in example, perf and cargo.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +15,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use cargo_bench_harness::micro::ab::{iterations, timing_spread};
-use cargo_bench_harness::micro::perf_stat::{Measure, parse_callgrind, parse_perf};
+use cargo_bench_harness::micro::perf_stat::{Measure, parse_perf};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -25,13 +24,11 @@ use crate::common::{
     succeeded, take, temporary, write,
 };
 
-/// `bench_optimised.py`'s answers on its own inputs, made by running its `counts`, `callgrind`,
-/// `iterations` and `spread` with their runs replaced (grippo `scripts/bench_optimised.py` at
-/// a97ad6ce6).
+/// `bench_optimised.py`'s answers on its own inputs, made by running its `counts`, `iterations` and
+/// `spread` with their runs replaced (grippo `scripts/bench_optimised.py` at a97ad6ce6).
 #[derive(Deserialize)]
 struct Vectors {
     perf: Vec<Perf>,
-    callgrind: Vec<Callgrind>,
     sizing: Vec<Sizing>,
     spread: Vec<Spread>,
 }
@@ -43,13 +40,6 @@ struct Perf {
     stderr: String,
     counts: Option<Map<String, Value>>,
     error: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Callgrind {
-    name: String,
-    stderr: String,
-    count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -75,9 +65,9 @@ fn vectors() -> Vectors {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
-/// perf stat's lines and Callgrind's count read as `bench_optimised.py` reads them, and each it
-/// refused refused with its message. An event whose name is part of another's keeps its own count,
-/// where `bench_optimised.py` adds the two.
+/// perf stat's lines read as `bench_optimised.py` reads them, and each it refused refused with its
+/// message. Where `bench_optimised.py` adds events that share a word, each keeps its own count and
+/// its own privilege, a 0 that isn't instructions is a count, and an event counted twice is an error.
 #[test]
 fn a_count_reads_as_bench_optimised_reads_it() {
     let vectors = vectors();
@@ -95,19 +85,35 @@ fn a_count_reads_as_bench_optimised_reads_it() {
             assert_eq!(Some(&counts), case.counts.as_ref(), "{}", case.name);
         }
     }
-    for case in &vectors.callgrind {
-        assert_eq!(parse_callgrind(&case.stderr), case.count, "{}", case.name);
-    }
     let own = [
         ("instructions:u", 900),
+        ("instructions:k", 80),
         ("branch-instructions:u", 40),
+        ("branch-misses:u", 0),
         ("cpu_core/slots/", 7),
-    ]
-    .map(|(event, count)| (event.to_owned(), count));
-    let stderr = "900,,cpu_core/instructions/u,9,100.00,,\n40,,branch-instructions:u,9,100.00,,\n\
-                  7,,cpu_core/slots/,9,100.00,,\n";
-    let events = own.clone().map(|(event, _)| event);
-    assert_eq!(parse_perf(stderr, &events), Ok(own.to_vec()));
+    ];
+    let lines = "900,,cpu_core/instructions/u,9,100.00,,\n80,,cpu_core/instructions/k,9,100.00,,\n\
+                 40,,branch-instructions:u,9,100.00,,\n0,,branch-misses:u,9,100.00,,\n\
+                 7,,cpu_core/slots/,9,100.00,,\n";
+    let read = |events: &[&str], lines: &str| {
+        let events: Vec<String> = events.iter().map(|event| (*event).to_owned()).collect();
+        parse_perf(lines, &events).map_err(|why| why.lines().next().unwrap_or("").to_owned())
+    };
+    let counts = own.map(|(event, count)| (event.to_owned(), count)).to_vec();
+    assert_eq!(read(&own.map(|(event, _)| event), lines), Ok(counts));
+    let one = "900,,instructions:u,9,100.00,,\n";
+    let cases: [(&[&str], usize, &str); 3] = [
+        (&["instructions"], 1, "perf gave no instructions count:"),
+        (&["instructions:k"], 1, "perf gave no instructions:k count:"),
+        (
+            &["instructions:u"; 2],
+            2,
+            "perf counted instructions:u twice:",
+        ),
+    ];
+    for (events, times, want) in cases {
+        assert_eq!(read(events, &one.repeat(times)), Err(want.to_owned()));
+    }
 }
 
 /// N is sized from the same timed runs to the same value, the runs asked for in the same order,
@@ -131,8 +137,12 @@ fn n_is_sized_and_a_timing_spread_as_bench_optimised_does() {
         assert_eq!((n, &asked), (case.n, &case.asked), "{}", case.name);
     }
     for case in &vectors.spread {
-        let got = timing_spread(&case.runs);
+        let got = timing_spread(&case.runs).expect(&case.name);
         assert!((got - case.want).abs() < 1e-9, "{}: {got}", case.name);
+    }
+    // bench_optimised.py calls these a spread of 0, which any change would pass.
+    for runs in [&[][..], &[3.0], &[0.0; 2], &[0.0; 5]] {
+        assert_eq!(timing_spread(runs), None, "{runs:?}");
     }
     let untimed = |_| panic!("a fixed N runs nothing");
     let fixed = iterations(untimed, Some(37), Measure::Instructions, 2.0);
@@ -145,6 +155,7 @@ fn n_is_sized_and_a_timing_spread_as_bench_optimised_does() {
 const EXAMPLE: &str = r#"#!/bin/sh
 slopes=$(cat '@TREE@/slopes') || exit 1
 drift=@DRIFT@
+echo '5,,instructions:u,1000,100.00,,' >&2
 case "$1" in
   list)
     for s in $slopes; do printf '%s ' "${s%%:*}"; done
@@ -169,9 +180,10 @@ fn example(dir: &Path, slopes: &str) -> PathBuf {
     )
 }
 
-/// Stand-in `perf` and `valgrind` ahead of PATH: each runs the example, logs `<exe> <arm> <n>`, and
-/// counts `setup + slope x n`, plus 7 under Callgrind. `FAKE_PERF=denied` refuses as a locked-down
-/// perf does, and `FAKE_PERF=scaled` prints a scaled count.
+/// A stand-in `perf` ahead of PATH, which runs the example, logs `<exe> <arm> <n>`, and writes the
+/// count `setup + slope x n` to its `-o` file. The example prints a count of its own on stderr, which
+/// isn't perf's. `FAKE_PERF=denied` refuses as a locked-down perf does, `FAKE_PERF=scaled` writes a
+/// scaled count, and `FAKE_PERF=curved` makes each iteration cost more than the last.
 struct Bench {
     scratch: Scratch,
     path: String,
@@ -183,7 +195,8 @@ impl Bench {
         let scratch = Scratch::new(test);
         script(
             &scratch.join("tools/perf"),
-            r#"shift 3; events=$1; shift 2
+            r##"[ "$1 $2 $3 $5" = "stat -x, -o -e" ] || exit 2
+out=$4; events=$6; shift 7
 exe=$1; arm=$2; n=$3
 echo "$exe $arm $n" >> "$FAKE_LOG"
 if [ "$FAKE_PERF" = denied ]; then
@@ -194,19 +207,13 @@ fi
 set -- $("$exe" --slope "$arm")
 share=100.00
 if [ "$FAKE_PERF" = scaled ]; then share=60.00; fi
+curve=0
+if [ "$FAKE_PERF" = curved ]; then curve=$(( n * n / 100 )); fi
+echo "# started on Mon" > "$out"
 for event in $(echo "$events" | tr ',' ' '); do
-  printf '%s,,%s,1000,%s,,\n' "$(( $2 + $1 * n ))" "$event" "$share" >&2
+  printf '%s,,%s,1000,%s,,\n' "$(( $2 + $1 * n + curve ))" "$event" "$share" >> "$out"
 done
-"#,
-        );
-        script(
-            &scratch.join("tools/valgrind"),
-            r#"shift 2
-exe=$1; arm=$2; n=$3
-"$exe" "$arm" "$n" || exit 1
-set -- $("$exe" --slope "$arm")
-echo "==1== Collected : $(( $2 + $1 * n + 7 ))" >&2
-"#,
+"##,
         );
         let path = path_with(&[&scratch.join("cargo/bin"), &scratch.join("tools")]);
         Self {
@@ -241,8 +248,8 @@ echo "==1== Collected : $(( $2 + $1 * n + 7 ))" >&2
 }
 
 /// `micro count` counts each N asked in turn in one session, as `success_table.py`'s four counts
-/// of an arm, on the CPU it pins to, under perf or Callgrind. A locked-down perf exits 4, a scaled
-/// count 1, a held lock 5, and a shared slot's timing is a usage error, exit 2.
+/// of an arm, on the CPU it pins to. A locked-down perf exits 4, a scaled count 1, a held lock 5, and
+/// a shared slot's timing is a usage error, exit 2.
 #[test]
 fn micro_count_counts_each_n_in_one_session() {
     let bench = Bench::new("micro-count");
@@ -261,9 +268,6 @@ fn micro_count_counts_each_n_in_one_session() {
     assert_eq!(done["counts"], json!(want.map(|(n, count)| of(n, count))));
     assert_eq!(done["host_check"]["cpus"], json!([a_cpu()]));
     assert!(done["lock"]["released_at"].is_string(), "{done}");
-    let callgrind = [&["count", exe, "slow", "10", "--callgrind"], &pin[..]].concat();
-    let done = succeeded(&bench.run(&here, &callgrind, &[]));
-    assert_eq!(done["counts"], json!([{"n": 10, "counts": {"Ir": 2507}}]));
     let listed = succeeded(&bench.run(&here, &["list", exe], &[]));
     assert_eq!(listed["arms"], json!(["fast", "slow"]));
     let holder = take(&bench.scratch.join("lock"), Duration::ZERO).unwrap();
@@ -339,6 +343,76 @@ fn micro_ab_reads_two_builds_in_abba_blocks_and_one_build_raw() {
         (&Value::Null, &Value::Null)
     );
     assert_eq!(bench.logged().len(), 6);
+    let curved = |how: &[&str]| {
+        let args = [&common[..], how].concat();
+        succeeded(&bench.run(&here, &args, &[("FAKE_PERF", "curved")]))
+    };
+    let done = curved(&["--against", a, "--repeats", "1"]);
+    assert_eq!(
+        done["arms"][0]["compare"]["verdict"],
+        "unsettled pass (its slope at 2N leaves the noise floor)"
+    );
+    let agrees = |done: &Value| done["arms"][0]["reread"]["agrees"].clone();
+    assert_eq!(agrees(&curved(&["--repeats", "2"])), false);
+    assert_eq!(agrees(&curved(&["--repeats", "1"])), Value::Null);
+    let text = [&common[..], &["--repeats", "2", "-o", "text"]].concat();
+    let ended = bench.run(&here, &text, &[("FAKE_PERF", "curved")]);
+    let text = String::from_utf8(ended.stdout).unwrap();
+    assert!(
+        text.contains("| fast | 22.0 | 0.00%, unstable at 2N |"),
+        "{text}"
+    );
+}
+
+/// `micro ab` compares only arms both builds have, each once, whose work grows with N. Anything else
+/// fails before a verdict, and a win it reports isn't a claimed one, because it reads no build floor.
+#[test]
+fn micro_ab_judges_only_arms_with_a_cost_in_both_builds() {
+    let bench = Bench::new("micro-ab-arms");
+    let here = bench.scratch.join(".");
+    let at = |name: &str, slopes: &str| {
+        let exe = example(&bench.scratch.join(name), slopes);
+        exe.to_str().unwrap().to_owned()
+    };
+    let a = at("a", "fast:10:1000 slow:50:1000");
+    let run = |b: &str, more: &[&str]| {
+        let args = ["ab", "example", "--exe", &a, "--against", b, "--n", "1000"];
+        let args = [&args[..], &["--repeats", "1", "--pin", &bench.pin], more].concat();
+        bench.run(&here, &args, &[])
+    };
+    let faster = at("faster", "fast:8:1000 slow:50:1000");
+    let done = succeeded(&run(&faster, &[]));
+    let compared = |arm: usize| &done["arms"][arm]["compare"];
+    assert_eq!(
+        (&compared(0)["verdict"], &compared(1)["verdict"]),
+        (
+            &json!("pass, win unproven (no build floor)"),
+            &json!("pass")
+        )
+    );
+    assert_eq!(compared(0)["win"], false);
+    let same = "fast:10:1000 slow:50:1000";
+    let twice = ["--arms", "fast,fast"];
+    let no_cost = "it has no cost an iteration";
+    let cases: [(&str, &str, &[&str], &str); 6] = [
+        ("empty", "", &[], "lists no arm"),
+        ("fewer", "fast:10:1000", &[], "has no arm slow, it has fast"),
+        (
+            "twin",
+            "fast:10:0 fast:10:0 slow:5:0",
+            &[],
+            "lists fast twice",
+        ),
+        ("flat", "fast:0:1000 slow:50:1000", &[], no_cost),
+        ("falls", "fast:-1:9000 slow:50:1000", &[], no_cost),
+        ("same", same, &twice, "--arms names fast twice"),
+    ];
+    for (name, slopes, more, want) in cases {
+        let ended = run(&at(name, slopes), more);
+        assert_eq!(ended.status.code(), Some(1), "{name}");
+        let message = json_of(&ended)["message"].to_string();
+        assert!(message.contains(want), "{name}: {message}");
+    }
 }
 
 /// `--base` builds the revision and then the working tree at one path in the run's own directory,

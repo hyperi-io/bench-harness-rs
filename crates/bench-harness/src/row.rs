@@ -6,8 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The crate docs list the fields, under "Row format". A reader of rows takes the prefix, the
-//! rows file's variable and the id and key forms from here.
+//! The crate docs list the fields, under "Row format".
 
 use std::io::Write;
 use std::sync::Once;
@@ -23,7 +22,7 @@ pub const ROW_PREFIX: &str = "BENCH_ROW ";
 pub const ROWS_VAR: &str = "BENCH_ROWS_FILE";
 
 /// Says once a process that a plain `cargo bench` (no rows file, or an empty one) records no rows.
-pub(crate) static ROWS_UNSET: Once = Once::new();
+pub static ROWS_UNSET: Once = Once::new();
 
 /// Whether this run records rows: `BENCH_ROWS_FILE` is set and not empty.
 #[must_use]
@@ -50,7 +49,7 @@ pub fn bench_key(module: &str, function: &str, arm: &str) -> String {
 }
 
 /// One `BENCH_ROW ` line in the crate's row format, `record` naming its kind and `extra` its own fields.
-pub(crate) fn line(m: &Meta, workload: &str, class: &str, record: &str, extra: Value) -> String {
+pub fn line(m: &Meta, workload: &str, class: &str, record: &str, extra: Value) -> String {
     let id = row_id(workload, &m.name);
     let unit = format!("{:?}", m.unit).to_lowercase();
     let mut row = json!({
@@ -67,6 +66,6 @@ pub(crate) fn line(m: &Meta, workload: &str, class: &str, record: &str, extra: V
 }
 
 /// `row` and its newline in one write, so rows from two processes never share a line.
-pub(crate) fn append_row(out: &mut impl Write, row: &str) -> std::io::Result<()> {
+pub fn append_row(out: &mut impl Write, row: &str) -> std::io::Result<()> {
     out.write_all(format!("{row}\n").as_bytes())
 }

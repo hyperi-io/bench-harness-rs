@@ -82,15 +82,8 @@ fn read(after: &Target, log: &mut Invocations<'_>) -> Result<Proof, Error> {
         .proof
         .as_ref()
         .ok_or_else(|| "no proof bench, and a prebuilt pair names one with --proof".to_owned())?;
-    let mut run = SideRun::new();
     let bench = after.gungraun(exe, PROOF)?;
-    gungraun::read(
-        &mut run,
-        (&after.side, PROOF),
-        bench,
-        Some(PROOF_FILTER),
-        log,
-    )?;
+    let run = gungraun::read((&after.side, PROOF), bench, Some(PROOF_FILTER), log)?;
     let (bare, burnt) = (count(&run, "bare")?, count(&run, "burnt")?);
     let apart = bare.abs_diff(burnt);
     if apart > PROOF_TOLERANCE {
@@ -104,28 +97,21 @@ fn read(after: &Target, log: &mut Invocations<'_>) -> Result<Proof, Error> {
     })
 }
 
-/// The count of the proof's `arm`: one row, one iteration, over 0.
+/// The count of the proof's `arm`: one row of one operation.
 fn count(run: &SideRun, arm: &str) -> Result<u64, String> {
     let suffix = format!("::setup_only::{arm}");
-    let found: Vec<_> = run
+    let found: Vec<(f64, Option<u64>)> = run
         .iter()
-        .filter(|(id, arm)| arm.value.is_some() && key_of(id, arm).ends_with(&suffix))
-        .map(|(_, arm)| arm)
+        .filter(|(id, arm)| key_of(id, arm).ends_with(&suffix))
+        .filter_map(|(_, arm)| Some((arm.value?, arm.work()?.operations())))
         .collect();
-    let [row] = found.as_slice() else {
-        return Err(format!("{} setup_only {arm} rows", found.len()));
+    let [(value, Some(1))] = found.as_slice() else {
+        return Err(format!("setup_only {arm} isn't one row of one operation"));
     };
-    if row.n().is_none_or(|n| n.get() != 1) {
-        return Err(format!("setup_only {arm} doesn't run n 1"));
-    }
-    let value = row.value.unwrap_or_default();
-    if !value.is_finite() || value <= 0.0 {
-        return Err(format!("setup_only {arm} counted {value}"));
-    }
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "a finite count over 0"
+        reason = "a count is over 0 and under 2^53"
     )]
     Ok(value.round() as u64)
 }
