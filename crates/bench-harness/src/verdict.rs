@@ -23,7 +23,9 @@
 //! deltas and floors to three places ([`pct`]) and medians to one ([`median_text`]), and the
 //! non-resettable, control-drift, near-floor and warm-count rules decide on that printed text, as
 //! hyperi-ci's do. Gungraun's own percentage divides the raw counts in another order and differs in
-//! the fourth place, so a check against Gungraun compares its counts, never its percentage.
+//! the fourth place, so a check against Gungraun compares its counts, never its percentage. A
+//! caller that reads counts back from JSON turns on `serde_json`'s `float_roundtrip`, without
+//! which one can land a bit off.
 //!
 //! # Reads
 //!
@@ -2777,24 +2779,11 @@ mod tests {
         }
     }
 
-    /// 100,000,000 against 102,000,000 instructions over N = 53: the per-operation values written to
-    /// JSON and read back are the values counted, so the change is +2.000000000000004% either way,
-    /// which prints 2.000 and is not under +2%.
+    /// 100,000,000 against 102,000,000 instructions over N = 53 is +2.000000000000004%, which prints
+    /// 2.000 and is not under +2%.
     #[test]
-    fn a_count_read_back_from_json_judges_as_the_live_count() {
+    fn a_change_that_prints_as_the_limit_is_judged_on_every_bit() {
         let (before, after): (f64, f64) = (100_000_000.0 / 53.0, 102_000_000.0 / 53.0);
-        for value in [before, after] {
-            let text = serde_json::to_string(&value).expect("a finite number");
-            let read: f64 = serde_json::from_str(&text).expect("a number");
-            let field: serde_json::Value =
-                serde_json::from_str(&format!("{{\"value\": {text}}}")).expect("an object");
-            assert_eq!(read.to_bits(), value.to_bits(), "{text}");
-            assert_eq!(
-                field["value"].as_f64().map(f64::to_bits),
-                Some(value.to_bits()),
-                "{text}"
-            );
-        }
         let counted = change(before, after).expect("a non-zero before");
         assert_eq!(counted.to_bits(), 2.000_000_000_000_004_f64.to_bits());
         let line = judged(&[before; 2], &[after; 2], Some(0.0), None);

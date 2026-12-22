@@ -28,7 +28,8 @@ md-5 = { workspace = true }
 # Pinning to the picked CPUs and killing a child's process group, both safe calls.
 rustix = { workspace = true, features = ["std", "thread", "process"] }
 serde-saphyr = { workspace = true }
-serde_json = { workspace = true }
+# float_roundtrip: the default parser can land a count one bit off, and a verdict reads counts back from JSON.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 signal-hook = { workspace = true }
 simplematch = { workspace = true }

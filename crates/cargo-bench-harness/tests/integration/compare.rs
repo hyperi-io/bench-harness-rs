@@ -143,6 +143,17 @@ fn a_whole_row_is_judged_and_an_arm_pending_its_digest_on_both_sides_is_provisio
     assert_eq!(outcome.failed, 0);
 }
 
+/// A count an operation written to JSON and read back is the count to the bit, which `serde_json`'s
+/// `float_roundtrip` gives this command.
+#[test]
+fn a_count_read_back_from_json_is_the_count() {
+    for value in [100_000_000.0_f64 / 53.0, 102_000_000.0 / 53.0] {
+        let row: Value = serde_json::from_str(&json!({ "value": value }).to_string()).unwrap();
+        let read = row["value"].as_f64().unwrap();
+        assert_eq!(read.to_bits(), value.to_bits(), "{value}");
+    }
+}
+
 /// Only an arm both sides declare insensitive to interference keeps its verdict through a short read.
 #[test]
 fn a_short_read_is_judged_only_when_both_sides_declare_the_arm_insensitive() {

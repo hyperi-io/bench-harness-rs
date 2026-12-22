@@ -19,8 +19,8 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 gungraun = { version = ">=0.20.1, <0.21" }
-# float_roundtrip: the default parser can land a count one bit off, and a verdict reads counts back from JSON.
-serde_json = { version = ">=1.0.157, <2", features = ["float_roundtrip"] }
+# Default features alone: cargo turns the library's on in every bench that uses it, serde_json's own included.
+serde_json = { version = ">=1.0.157, <2" }
 xxhash-rust = { version = ">=0.8.21, <0.9" }
 # Pinned: its releases come years apart, so a new one gets read before it lands.
 perf-event = { version = "=0.4.9" }
