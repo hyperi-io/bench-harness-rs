@@ -109,7 +109,7 @@ The win is unproven because building the same code twice can move a count too. S
 <details>
 <summary>For an agent</summary>
 
-Output is JSON when stdout isn't a terminal, and `-o text` prints the table. Exit 0 means the run finished, whatever its verdicts say, so read `verdict` on each arm. Run `--control` in place of `--base` to build your working tree twice. It exits 1 if the second build moves past the noise floor.
+Output is JSON when stdout isn't a terminal, and `-o text` prints the table. Exit 0 means the run finished, whatever its verdicts say, so read `verdict` on each arm. Run `--control` in place of `--base HEAD` to build your working tree twice. It exits 1 if the second build moves past the noise floor.
 
 </details>
 
@@ -189,7 +189,7 @@ main!(
 - `expect` is the answer one iteration should give. Get it from somewhere other than your function. Here `printf '%s' 'GET /index.html 200 512 0.003 curl/8.5' | wc -wm` says 6 words and 38 characters.
 - `1_000_000` is how many times a run calls the function. Pick a number that takes each arm past 100 million instructions, so the cost of starting up is too small to see.
 - `select` records the input, so both sides are known to read the same line.
-- `control` marks the arm your change shouldn't move. If it moves past its noise floor, every arm is `inconclusive`.
+- `control` marks the arm your change shouldn't move. If it moves past its noise floor, gets no steady reading or is the control on one side alone, every arm is `inconclusive`.
 - `interference_sensitive(false)` is for code on one thread with no timer or retry loop, because other work on the machine can't change its count. Leave it out for any other code, and raise the 1,000,000 until the arm runs for 4 seconds.
 
 Tell `cargo bench-harness` where the bench is and which Cargo profile to build it with, in a file named `bench-harness.yaml`.
@@ -254,7 +254,7 @@ A run reads the two sides in pairs, and the verdict comes from every pair, never
 | `incomparable` | did different work | Compare sides with the same bench |
 | `failed` | a required arm or a read is missing | Put it back |
 
-A verdict ending `(rustc differs, owner's disposition)` compares two sides that were built differently, so you decide if your change explains it. The same goes for `RUSTFLAGS`, the profile's name and the features each package builds with, and a warning gives both values. The settings inside a profile and the flags in `.cargo/config.toml` aren't compared, so keep them the same on both sides.
+A verdict ending `(rustc differs, owner's disposition)` compares two sides that were built differently, so you decide if your change explains it. The same goes for the compile target, `RUSTFLAGS`, the profile's name, the `gungraun` version and the features each package builds with, and a warning gives both values. The settings inside a profile and the flags in `.cargo/config.toml` aren't compared, so keep them the same on both sides.
 
 Under the table a line says the run is exploratory. Its noise floor comes from its own reads, so use a verdict to decide what to keep, and don't fail a CI build on one.
 
@@ -280,15 +280,15 @@ Report a win only on the verdict `win`, with its change and floor. Never repeat 
 
 ## 6. Find what moved
 
-Install Valgrind and put the `+ 1` back. Check out the commit beside your working tree, build both with line numbers, and run the `count` arm in each under Cachegrind.
+Install Valgrind and put the `+ 1` back. Check out the commit beside your working tree, build both with line numbers, and run the `count` arm in each under Cachegrind. If `CARGO_BUILD_BUILD_DIR` is set, unset it first, because the second build would reuse the first one's code.
 
 ```sh
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 git worktree add ../fields-before HEAD
-cargo build --release --example instr_fields --manifest-path ../fields-before/Cargo.toml
-cargo build --release --example instr_fields
-valgrind --tool=cachegrind --cachegrind-out-file=target/before.out ../fields-before/target/release/examples/instr_fields count 10000
-valgrind --tool=cachegrind --cachegrind-out-file=target/after.out target/release/examples/instr_fields count 10000
+cargo build --release --example instr_fields --target-dir target/before --manifest-path ../fields-before/Cargo.toml
+cargo build --release --example instr_fields --target-dir target/after
+valgrind --tool=cachegrind --cachegrind-out-file=target/before.out target/before/release/examples/instr_fields count 10000
+valgrind --tool=cachegrind --cachegrind-out-file=target/after.out target/after/release/examples/instr_fields count 10000
 cg_annotate --diff --mod-filename='s/fields-before/fields/' target/before.out target/after.out
 git worktree remove ../fields-before
 ```

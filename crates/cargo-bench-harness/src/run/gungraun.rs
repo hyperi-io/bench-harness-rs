@@ -23,7 +23,7 @@ use simplematch::{DoWild, Options};
 use super::Invocations;
 use crate::bundle::name_of;
 use crate::error::{Error, at};
-use crate::micro::perf_stat::{INSTRUCTIONS, counts_event};
+use crate::micro::perf_stat::{INSTRUCTIONS, counts_event, may_be_missing};
 use crate::record::{Arm, SideRun, collect};
 
 /// gungraun-runner's own filter options, so "would this arm run" is gungraun's answer.
@@ -102,11 +102,16 @@ struct Values {
     new: Count,
 }
 
-/// A count, and the share of the run perf counted it over.
-#[derive(Deserialize)]
+/// A count, and the share of the run perf counted it over, all of it where gungraun gives none.
+#[derive(Clone, Copy, Deserialize)]
 struct Count {
     value: f64,
-    pcnt_running: Option<f64>,
+    #[serde(default = "whole")]
+    pcnt_running: f64,
+}
+
+const fn whole() -> f64 {
+    100.0
 }
 
 impl Summary {
@@ -118,38 +123,51 @@ impl Summary {
             .map_or_else(|| path.clone(), |id| format!("{path}::{id}"))
     }
 
-    /// Every instructions metric of every perf part summed. A hybrid CPU gives one a core type, 0
-    /// for the type the run wasn't on.
+    /// Every perf part's instructions summed, and there's at least one part.
     fn instructions(&self) -> Result<f64, String> {
-        let counts = self
-            .profiles
-            .iter()
-            .filter_map(|profile| match profile {
-                Profile::Perf { data } => Some(&data.parts),
-                Profile::Other => None,
-            })
-            .flatten()
-            .flat_map(|part| &part.metrics)
-            .filter(|(event, _)| counts_event(event, INSTRUCTIONS))
-            .map(|(_, metric)| &metric.values.new);
-        let mut total = 0.0;
-        for Count {
-            value,
-            pcnt_running,
-        } in counts
-        {
-            if let Some(share) = pcnt_running.filter(|share| *share < 100.0 && *value > 0.0) {
+        let parts = self.profiles.iter().filter_map(|profile| match profile {
+            Profile::Perf { data } => Some(&data.parts),
+            Profile::Other => None,
+        });
+        let mut total = None;
+        for part in parts.flatten() {
+            total = Some(total.unwrap_or(0.0) + part.instructions()?);
+        }
+        total.ok_or_else(uncounted)
+    }
+}
+
+fn uncounted() -> String {
+    format!("perf gave no {INSTRUCTIONS} count")
+}
+
+impl Part {
+    /// Its instructions, a hybrid CPU's core types summed. The type a run is pinned to must have a
+    /// count.
+    fn instructions(&self) -> Result<f64, String> {
+        let metrics = self.metrics.iter();
+        let (mut total, mut counted) = (0.0, false);
+        for (event, metric) in metrics.filter(|(event, _)| counts_event(event, INSTRUCTIONS)) {
+            let Count {
+                value,
+                pcnt_running: share,
+            } = metric.values.new;
+            if value == 0.0 && may_be_missing(event) {
+                continue;
+            }
+            if value <= 0.0 {
+                return Err(uncounted());
+            }
+            if share < 100.0 {
                 return Err(format!(
                     "perf counted over {share}% of the run and scaled it up"
                 ));
             }
             total += value;
+            // gungraun leaves out what perf didn't count, so `cpu_atom` alone has no `cpu_core`.
+            counted |= !event.starts_with("cpu_atom/");
         }
-        if total > 0.0 {
-            Ok(total)
-        } else {
-            Err(format!("perf gave no {INSTRUCTIONS} count"))
-        }
+        counted.then_some(total).ok_or_else(uncounted)
     }
 }
 
@@ -157,7 +175,7 @@ impl Summary {
 ///
 /// # Errors
 ///
-/// A summary doesn't parse, has no whole count of instructions, or repeats another's key.
+/// A summary doesn't parse, a perf part has no whole count of instructions, or a key repeats.
 pub fn counts(output: &str) -> Result<BTreeMap<String, f64>, String> {
     let mut counts = BTreeMap::new();
     for line in output.lines().filter(|line| line.starts_with('{')) {
@@ -258,12 +276,11 @@ pub(super) fn read(
         None => command.env_remove(FILTER_ENV),
     };
     let stdout = log.run(side, source, pattern, &mut command)?;
-    let mut text = String::new();
+    let mut texts = vec![fs::read_to_string(&rows).unwrap_or_default()];
     for path in inventories(&home)? {
-        text += &fs::read_to_string(&path).map_err(at(&path))?;
+        texts.push(fs::read_to_string(&path).map_err(at(&path))?);
     }
-    text += &fs::read_to_string(&rows).unwrap_or_default();
-    collect(source, &text)
+    collect(source, &texts)
         .and_then(|run| joined(run, counts(&stdout)?, pattern))
         .map_err(|why| Error::Failed(why).context(&format!("{side}/{source}")))
 }
@@ -306,13 +323,17 @@ mod tests {
         }
     }
 
-    /// A summary of `instr::w1::<id>` whose perf parts have `metrics`.
-    fn summary(id: &str, metrics: &Value) -> String {
+    /// A summary of `instr::w1::<id>` with a perf part for each of `parts`' metrics.
+    fn summary(id: &str, parts: &[&Value]) -> String {
+        let parts: Vec<Value> = parts
+            .iter()
+            .map(|metrics| json!({ "metrics": metrics }))
+            .collect();
         json!({
             "module_path": "instr::w1", "id": id, "version": "9",
             "profiles": [
                 {"tool": "Callgrind", "data": {"parts": "another tool's"}},
-                {"tool": "Perf", "data": {"parts": [{ "metrics": metrics }]}},
+                {"tool": "Perf", "data": {"parts": parts}},
             ],
         })
         .to_string()
@@ -338,29 +359,47 @@ mod tests {
         let plain = json!({"instructions:u": {"values": {"new": {"value": 7}}}});
         let text = [
             "text".to_owned(),
-            summary("a", &hybrid),
-            summary("b", &one_type),
-            summary("c", &plain),
+            summary("a", &[&hybrid]),
+            summary("b", &[&one_type]),
+            summary("c", &[&plain]),
+            summary("d", &[&plain, &one_type]),
         ];
         let want = [
             ("instr::w1::a", 1000.0),
             ("instr::w1::b", 600.0),
             ("instr::w1::c", 7.0),
+            ("instr::w1::d", 607.0),
         ];
         let want: BTreeMap<String, f64> = want.map(|(key, count)| (key.to_owned(), count)).into();
         assert_eq!(counts(&text.join("\n")), Ok(want));
     }
 
-    /// A count that's missing, 0, scaled or repeated is an error, and never a 0 a later rule divides.
+    /// A count that's missing from any part, not over 0, scaled or repeated is an error, and never a 0
+    /// a later rule divides. On a hybrid CPU so is one of the efficiency cores alone.
     #[test]
     fn a_summary_without_one_whole_count_is_refused() {
-        let of = |event: &str, value, share| summary("a", &json!({event: count(value, share)}));
+        let of = |event: &str, value, share| summary("a", &[&json!({event: count(value, share)})]);
         let good = of("instructions:u", 5.0, 100.0);
         let none = "instr::w1::a: perf gave no instructions:u count";
+        let (whole, nothing) = (json!({"instructions:u": count(5.0, 100.0)}), json!({}));
+        let one_core_type = json!({
+            "cpu_core/instructions/u": count(0.0, 0.0),
+            "cpu_atom/instructions/u": count(5.0, 100.0),
+        });
         for (text, want) in [
-            (summary("a", &json!({})), none),
+            (summary("a", &[]), none),
+            (summary("a", &[&nothing]), none),
+            (summary("a", &[&whole, &nothing]), none),
+            (summary("a", &[&one_core_type]), none),
+            (of("cpu_atom/instructions/u", 5.0, 100.0), none),
+            (of("cpu_atom/instructions/u", -5.0, 100.0), none),
             (of("instructions:k", 5.0, 100.0), none),
             (of("instructions:u", 0.0, 100.0), none),
+            (of("instructions:u", -5.0, 100.0), none),
+            (
+                good.replace("100.0", "null"),
+                "a gungraun summary: invalid type: null, expected f64",
+            ),
             (
                 of("instructions:u", 5.0, 60.0),
                 "instr::w1::a: perf counted over 60% of the run",
@@ -386,7 +425,7 @@ mod tests {
         let mut row = json!({
             "record": record, "id": id, "tool": "gungraun", "build_class": "bench", "n": 100,
             "b": 4, "unit": "record", "workload": "W", "bench_key": format!("k::{id}"),
-            "fingerprint": 1, "cold": false,
+            "fingerprint": 1, "cold": false, "count": 400, "digest_checked": false,
         });
         for (key, value) in extra.as_object().expect("an object") {
             row[key.as_str()] = value.clone();
@@ -401,13 +440,13 @@ mod tests {
         let optional = row("inventory", "b", &json!({"required": false}));
         let read = |rows: &[&str], keys: &[&str], pattern: Option<&str>| {
             let counts = keys.iter().map(|key| ((*key).to_owned(), 800.0)).collect();
-            joined(collect("app", &rows.concat())?, counts, pattern)
+            joined(collect("app", &[rows.concat()])?, counts, pattern)
         };
         let run = read(&[&listed, &optional, &seen], &["k::a"], None).expect("one count");
         assert_eq!((run["a"].value, run["b"].value), (Some(2.0), None));
         let run = read(&[&listed], &[], Some("other::*")).expect("a listing");
         assert_eq!(run["a"].value, None);
-        let fewer = row("observed", "a", &json!({"n": 50}));
+        let fewer = row("observed", "a", &json!({"n": 50, "count": 200}));
         let colder = row("observed", "a", &json!({"cold": true}));
         let twin = row("inventory", "c", &json!({"bench_key": "k::a"}));
         let one = &["k::a"][..];

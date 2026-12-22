@@ -219,7 +219,7 @@ pub fn fake_cargo(dir: &Path) -> PathBuf {
             r#"echo "$*" >> "{control}/calls"
 if [ -f "{control}/hangs" ]; then sleep 97; exit 1; fi
 artifact() {{
-  printf '{{"reason":"compiler-artifact","package_id":"p","manifest_path":"/p/Cargo.toml","target":{{"kind":["bench"],"crate_types":["bin"],"name":"%s","src_path":"/p/b.rs","edition":"2024","doctest":false,"test":false,"doc":false}},"profile":{{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false}},"features":[],"filenames":[],"executable":"%s","fresh":false}}\n' "$1" "$2"
+  printf '{{"reason":"compiler-artifact","package_id":"p","manifest_path":"/p/Cargo.toml","target":{{"kind":["%s"],"crate_types":["bin"],"name":"%s","src_path":"/p/b.rs","edition":"2024","doctest":false,"test":false,"doc":false}},"profile":{{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false}},"features":[],"filenames":[],"executable":"%s","fresh":false}}\n' "$1" "$2" "$3"
 }}
 case "$1" in
   install)
@@ -238,8 +238,8 @@ case "$1" in
       shift
     done
     printf '%s' "${{GUNGRAUN_RUNNER-unset}}" > "$PWD/bench-exe"
-    artifact "$target" "$PWD/bench-exe" ;;
-  tree) printf 'p default\nq \np default (*)\n' ;;
+    artifact bench "$target" "$PWD/bench-exe" ;;
+  tree) printf 'p v1.0.0|default\nq v1.0.0 (/x)|\np v1.0.0|default (*)\n' ;;
   build)
     while [ $# -gt 0 ]; do
       case "$1" in --example) example=$2 ;; esac
@@ -256,7 +256,7 @@ case "$1" in
     mkdir -p "$(dirname "$exe")"
     sed -e "s|@TREE@|$PWD|" -e "s|@DRIFT@|$drift|" "{control}/example.sh" > "$exe"
     chmod +x "$exe"
-    artifact "$example" "$exe" ;;
+    artifact example "$example" "$exe" ;;
   *) exit 1 ;;
 esac
 "#

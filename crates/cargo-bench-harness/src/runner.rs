@@ -11,13 +11,13 @@
 //! gungraun's bench refuses a runner of any other version. Each version installs under its own
 //! root in `$CARGO_HOME`, so a second build of the same version installs nothing.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::bundle::Tools;
+use crate::bundle::sums::copy;
 use crate::cargo::Version;
-use crate::error::{Error, at};
+use crate::error::Error;
 
 /// The runner's binary and package name.
 pub const RUNNER: &str = "gungraun-runner";
@@ -73,6 +73,8 @@ pub fn install(tools: &Tools, version: &Version, target: &Path, dir: &Path) -> R
             "--version",
             &version.to_string(),
             "--locked",
+            // cargo leaves a binary that's already there as it is, whatever its version.
+            "--force",
             "--root",
             &root.to_string_lossy(),
         ])?;
@@ -83,7 +85,5 @@ pub fn install(tools: &Tools, version: &Version, target: &Path, dir: &Path) -> R
             )));
         }
     }
-    fs::create_dir_all(dir).map_err(at(dir))?;
-    fs::copy(&binary, dir.join(RUNNER)).map_err(at(&binary))?;
-    Ok(())
+    copy(&binary, &dir.join(RUNNER))
 }

@@ -9,6 +9,9 @@
 //! The `cargo bench-harness` command: build two revisions, measure their benches in ABBA blocks on
 //! one pinned host, and judge every arm.
 //!
+//! It's a command, with no library API to depend on. The modules are public for its own binary and
+//! tests, and any release may change them.
+//!
 //! [`cli`] is the command line. [`bundle`] builds two revisions into a portable bundle and reads one
 //! back, through [`git`], [`cargo`] and [`runner`], from the sources a repo's [`block`] names. [`ab`]
 //! measures a bundle or a prebuilt pair through [`run`], under [`host`]'s check and [`lock`]'s lock.

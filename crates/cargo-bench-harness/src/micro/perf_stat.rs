@@ -35,6 +35,14 @@ pub fn counts_event(name: &str, event: &str) -> bool {
     name == event || of_core_type() == Some(event.split_once(':').unwrap_or((event, "")))
 }
 
+/// Whether the count of perf's line `name` may be missing, because no run is pinned to that type of
+/// core. A run on a hybrid CPU is pinned to its performance cores, `cpu_core`.
+#[must_use]
+pub fn may_be_missing(name: &str) -> bool {
+    let pmu = name.split_once('/').map(|(pmu, _)| pmu);
+    pmu.is_some_and(|pmu| !["cpu", "cpu_core"].contains(&pmu))
+}
+
 /// Each of `events`' count in perf stat's `-x,` output, in the order asked.
 ///
 /// A hybrid CPU prints a line a core type, and `<not counted>` for the type the run wasn't on, so
@@ -42,9 +50,10 @@ pub fn counts_event(name: &str, event: &str) -> bool {
 ///
 /// # Errors
 ///
-/// A count was scaled, an event was counted twice or not at all, no instruction was counted, or a
-/// share isn't a number.
+/// A count was scaled, an event was counted twice or not at all, no instruction was counted on the
+/// core type the run is pinned to, or a share isn't a number.
 pub fn parse_perf(output: &str, events: &[String]) -> Result<Vec<(String, u64)>, String> {
+    let uncounted = |event: &str| format!("perf gave no {event} count:\n{output}");
     let mut totals: Vec<(&String, Option<u64>)> =
         events.iter().map(|event| (event, None)).collect();
     let mut seen = BTreeSet::new();
@@ -56,18 +65,24 @@ pub fn parse_perf(output: &str, events: &[String]) -> Result<Vec<(String, u64)>,
         let asked = totals
             .iter_mut()
             .find(|(event, _)| counts_event(name, event));
-        let Some((_, total)) = asked else { continue };
+        let Some((event, total)) = asked else {
+            continue;
+        };
         if !seen.insert(*name) {
             return Err(format!("perf counted {name} twice:\n{output}"));
         }
-        let Ok(count) = count.parse::<u64>() else {
-            continue;
+        let real = |count: &u64| *count > 0 || !event.starts_with("instructions");
+        let Some(count) = count.parse().ok().filter(real) else {
+            if may_be_missing(name) {
+                continue;
+            }
+            return Err(uncounted(event));
         };
         let share = cells.get(4).map_or("", |share| share.trim());
         if !share.is_empty() {
-            let share: f64 = share
-                .parse()
-                .map_err(|_| format!("perf printed a share that isn't a number:\n{line}"))?;
+            let share: Option<f64> = share.parse().ok().filter(|share: &f64| !share.is_nan());
+            let share = share
+                .ok_or_else(|| format!("perf printed a share that isn't a number:\n{line}"))?;
             if share < 100.0 {
                 return Err(format!(
                     "perf scaled a count, so pin the run with --pin:\n{line}"
@@ -76,15 +91,11 @@ pub fn parse_perf(output: &str, events: &[String]) -> Result<Vec<(String, u64)>,
         }
         *total = Some(total.unwrap_or(0) + count);
     }
-    totals
-        .into_iter()
-        .map(|(event, total)| {
-            total
-                .filter(|total| *total > 0 || !event.starts_with("instructions"))
-                .map(|total| (event.clone(), total))
-                .ok_or_else(|| format!("perf gave no {event} count:\n{output}"))
-        })
-        .collect()
+    let counts = totals.into_iter().map(|(event, total)| {
+        let count = total.map(|total| (event.clone(), total));
+        count.ok_or_else(|| uncounted(event))
+    });
+    counts.collect()
 }
 
 /// How one run of an arm is made.
@@ -120,12 +131,7 @@ impl Counter<'_> {
             .args(["-e", &events.join(","), "--"])
             .arg(exe)
             .args([arm, &n.to_string()]);
-        run_out(&mut command, self.interrupt).map_err(|why| match why {
-            Error::Failed(message) if message.contains("perf_event_paranoid") => {
-                Error::Permission(message)
-            }
-            other => other,
-        })?;
+        run_out(&mut command, self.interrupt)?;
         let output = fs::read_to_string(&counts).map_err(at(&counts))?;
         Ok(parse_perf(&output, events)?)
     }

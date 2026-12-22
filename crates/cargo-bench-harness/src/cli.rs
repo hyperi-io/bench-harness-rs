@@ -36,7 +36,8 @@ use crate::work;
 
 const EXIT_CODES: &str = "\
 Exit codes:
-  0  done, a run that warns included (unconfirmed, below the floor, filtered)
+  0  done, whatever its verdicts say, a run that warns included (unconfirmed, below the floor,
+     filtered)
   1  the run failed
   2  usage
   3  not found: a bundle, a side or a revision
@@ -351,7 +352,7 @@ pub struct MicroAb {
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub against: Option<PathBuf>,
     /// The working tree built twice in one path, B read against A, the run void if B moves
-    #[arg(long, group = "against_what")]
+    #[arg(long, group = "against_what", conflicts_with = "raw")]
     pub control: bool,
     /// Elapsed time in place of instructions
     #[arg(long)]
@@ -572,7 +573,7 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
         recheck: args.recheck,
     };
     let built = work.path().join("bundle");
-    bundle::build_into(&tools, &request, (work.path(), &built), &say)?;
+    bundle::build_into(&tools, &request, &built, &say)?;
     let places = (built.as_path(), work.path(), out.as_path());
     let report = ab::run_bundle(places, &how, &say, &cx.interrupt)?;
     Ok(report_done(cx, &report))
@@ -687,12 +688,14 @@ fn micro_ab(cx: &Context, args: &MicroAb) -> Result<Done, Error> {
     })
 }
 
-/// `path` made absolute with its `.` and `..` resolved by name.
+/// `path` made absolute with its `.` and `..` resolved.
 pub(crate) fn absolute(path: &Path) -> Result<PathBuf, Error> {
     let mut clean = PathBuf::new();
     for part in std::path::absolute(path).map_err(at(path))?.components() {
         match part {
+            // The parent of what a link leads to, as the kernel has it, never of the link.
             Component::ParentDir => {
+                clean = std::fs::canonicalize(&clean).unwrap_or(clean);
                 clean.pop();
             }
             Component::CurDir => {}
@@ -921,6 +924,11 @@ mod tests {
             ),
             (
                 "micro ab instr_csv --base v1 --control",
+                ErrorKind::ArgumentConflict,
+            ),
+            // Raw reads judge nothing, so nothing would void on them.
+            (
+                "micro ab instr_csv --control --raw",
                 ErrorKind::ArgumentConflict,
             ),
         ];

@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cargo_metadata::Message;
 pub use cargo_metadata::semver::Version;
+use cargo_metadata::{Message, Target, TargetKind};
 use serde::Deserialize;
 
 use crate::bundle::SIDES;
@@ -167,20 +167,22 @@ impl Cargo<'_> {
         }
     }
 
-    /// Runs a cargo build and returns the executable it made for `target`.
-    fn build(&self, args: &[&str], target: &str) -> Result<PathBuf, Error> {
+    /// Runs a cargo build and returns the executable it made for the `kind` of target named `name`. A
+    /// bench's package may build a binary of the same name beside it.
+    fn build(&self, args: &[&str], kind: &TargetKind, name: &str) -> Result<PathBuf, Error> {
         let mut args = args.to_vec();
         args.push("--message-format=json-render-diagnostics");
         let stdout = self.run(&args)?;
+        let is_it = |target: &Target| target.name == name && target.kind.contains(kind);
         Message::parse_stream(stdout.as_bytes())
             .filter_map(Result::ok)
             .filter_map(|message| match message {
-                Message::CompilerArtifact(built) if built.target.name == target => built.executable,
+                Message::CompilerArtifact(built) if is_it(&built.target) => built.executable,
                 _ => None,
             })
             .last()
             .map(PathBuf::from)
-            .ok_or_else(|| Error::Failed(format!("cargo built no executable for {target}")))
+            .ok_or_else(|| Error::Failed(format!("cargo built no executable for {name}")))
     }
 
     /// Builds a bench target without running it and returns its executable.
@@ -192,10 +194,10 @@ impl Cargo<'_> {
         let mut args = vec!["bench", "-p", bench.package, "--bench", bench.target];
         args.extend(bench.features.iter().map(String::as_str));
         args.extend(["--profile", bench.profile, "--locked", "--no-run"]);
-        self.build(&args, bench.target)
+        self.build(&args, &TargetKind::Bench, bench.target)
     }
 
-    /// Every package `bench` resolves, each as its library's name and the features it builds with.
+    /// Every package `bench` resolves, each as its name and the features it builds with.
     ///
     /// # Errors
     ///
@@ -203,10 +205,15 @@ impl Cargo<'_> {
     pub fn features(&self, bench: Bench<'_>) -> Result<BTreeSet<String>, Error> {
         let mut args = vec!["tree", "-p", bench.package];
         args.extend(bench.features.iter().map(String::as_str));
-        args.extend(["--locked", "--prefix", "none", "--format", "{lib} {f}"]);
+        args.extend(["--locked", "--prefix", "none", "--format", "{p}|{f}"]);
         let tree = self.run(&args)?;
-        let packages = tree.lines().map(|line| line.trim_end_matches(" (*)"));
-        Ok(packages.map(str::to_owned).collect())
+        // A line is `name v1.0.0 (/path)|one,two`, and ends ` (*)` where cargo listed it before.
+        let packages = tree.lines().filter_map(|line| {
+            let (package, features) = line.trim_end_matches(" (*)").rsplit_once('|')?;
+            let (name, _) = package.split_once(' ')?;
+            Some(format!("{name} {features}"))
+        });
+        Ok(packages.collect())
     }
 
     /// Builds example `name` under the release profile and returns its executable.
@@ -228,7 +235,10 @@ impl Cargo<'_> {
         if let Some(features) = features {
             args.extend(["--features", features]);
         }
-        self.build(&args, name)
+        if self.dir.join(LOCK).is_file() {
+            args.push("--locked");
+        }
+        self.build(&args, &TargetKind::Example, name)
     }
 }
 

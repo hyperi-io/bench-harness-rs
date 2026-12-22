@@ -49,7 +49,7 @@ pub enum CpuChoice {
     Unpinned,
 }
 
-/// `auto` or a kernel CPU list such as `0,2`, each CPU named once.
+/// `auto` or a kernel CPU list such as `0,2`, in any order, each CPU named once.
 ///
 /// # Errors
 ///
@@ -58,9 +58,13 @@ pub fn parse_cpus(text: &str) -> Result<CpuChoice, String> {
     if text.trim() == "auto" {
         return Ok(CpuChoice::Auto);
     }
-    let cpus = topology::cpu_list(text)
+    let mut cpus = topology::cpu_list(text)
         .ok_or_else(|| format!("{text:?} is neither auto nor a CPU list such as 0,2"))?;
-    if cpus.iter().collect::<BTreeSet<_>>().len() != cpus.len() {
+    let named = cpus.len();
+    // As the kernel lists the mask [`pin`] reads back.
+    cpus.sort_unstable();
+    cpus.dedup();
+    if cpus.len() != named {
         return Err(format!("{text:?} names a CPU twice"));
     }
     Ok(CpuChoice::List(cpus))
@@ -472,8 +476,10 @@ mod tests {
 
     #[test]
     fn a_chosen_list_is_distinct_allowed_and_on_separate_cores() {
-        let cases: [(&str, Result<&[usize], &str>); 7] = [
+        let cases: [(&str, Result<&[usize], &str>); 9] = [
             ("0,2", Ok(&[0, 2])),
+            ("2,0", Ok(&[0, 2])),
+            ("2,0,2", Err("names a CPU twice")),
             ("4", Ok(&[4])),
             ("0,1", Err("cpus 0 and 1 share a physical core")),
             ("0,7", Err("cpu 7 is outside the CPUs")),

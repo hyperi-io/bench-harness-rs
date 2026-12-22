@@ -38,8 +38,10 @@ pub fn check(out: &Path) -> Result<(), Error> {
         let entry = entry.map_err(at(out))?;
         let (name, path) = (entry.file_name(), entry.path());
         let side = all_sides().any(|side| name == side);
-        let whole = side && manifest(&path).is_some() && check_sums(&path).is_empty();
-        if !(whole || name == RUNS && path.is_dir()) {
+        let whole = || side && manifest(&path).is_some() && check_sums(&path).is_empty();
+        // By its own type, so a link in a directory's place is refused.
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if !(is_dir && (name == RUNS || whole())) {
             return refused(&format!(
                 "holds {}, which this command didn't make or which changed since, so nothing there \
                  is replaced",

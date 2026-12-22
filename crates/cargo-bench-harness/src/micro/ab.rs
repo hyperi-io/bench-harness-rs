@@ -16,6 +16,8 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::iter;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,7 @@ use serde_json::{Map, Value, json};
 
 use super::perf_stat::{Counter, Measure, SIDE_EVENTS};
 use super::{arms, chosen_arms, plan};
+use crate::bundle::sums::copy;
 use crate::bundle::{SRC, Tools};
 use crate::cargo::Cargo;
 use crate::error::{Error, at as io_at};
@@ -41,8 +44,8 @@ pub const INSTRUCTIONS_N: u64 = 100_000;
 pub const MAX_N: u64 = 100_000_000;
 /// Seconds a probe runs past the setup before it sizes N, so the process's start doesn't.
 pub const PROBE_SECONDS: f64 = 0.25;
-/// The least N a slope reads, so N is past M.
-pub const MIN_SLOPE_N: u64 = 10;
+/// The N a slope reads: past M, and with a 2N to read it again at.
+pub const SLOPE_N: RangeInclusive<u64> = 10..=u64::MAX / 2;
 
 /// N for an arm: `fixed` when given and not 0, else enough to run for `seconds`, from `timed`
 /// runs of the arm.
@@ -214,7 +217,7 @@ fn aside(src: &Path, at: usize) -> PathBuf {
 fn build_with(cargo: Cargo<'_>, ask: &Ask, exe: PathBuf) -> Result<PathBuf, Error> {
     let (package, features) = (ask.package.as_deref(), ask.features.as_deref());
     let built = cargo.example_build(package, &ask.example, features)?;
-    fs::copy(&built, &exe).map_err(io_at(&built))?;
+    copy(&built, &exe)?;
     Ok(exe)
 }
 
@@ -226,8 +229,13 @@ fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Resu
     let head = || git.snapshot(&work.join("index"), None);
     let commits = match &ask.builds {
         Builds::Prebuilt { exe, against } => {
-            let exes: Vec<PathBuf> = std::iter::once(exe).chain(against).cloned().collect();
-            let of = exes.iter().map(|exe| exe.display().to_string()).collect();
+            // Run from paths of one length, as two builds do.
+            let (mut of, mut exes) = (Vec::new(), Vec::new());
+            for (name, exe) in ["A", "B"].into_iter().zip(iter::once(exe).chain(against)) {
+                copy(exe, &work.join(name))?;
+                of.push(exe.display().to_string());
+                exes.push(work.join(name));
+            }
             return Ok(Built::of_exes(of, exes));
         }
         Builds::Tree => {
@@ -360,9 +368,10 @@ fn read_arm(
     let first = built.show(0)?;
     let timed = |n| counter.elapsed(&first, arm, n);
     let n = iterations(timed, ask.n, ask.measure, ask.seconds)?;
-    if n < MIN_SLOPE_N {
+    if !SLOPE_N.contains(&n) {
+        let (least, most) = (SLOPE_N.start(), SLOPE_N.end());
         return Err(Error::Usage(format!(
-            "{arm}: N is {n}, and a slope needs at least {MIN_SLOPE_N}"
+            "{arm}: N is {n}, and a slope needs {least} to {most}"
         )));
     }
     let mut reads = vec![Vec::new(); built.exes.len()];

@@ -65,7 +65,7 @@ main!(
 );
 ```
 
-Run it with `cargo bench --bench instr -- --default-tool=perf`, inside `taskset -c <cpus>` to pick the CPUs. It runs on Linux only.
+[Install `gungraun-runner`](docs/running.md) first. Then run it with `cargo bench --bench instr -- --default-tool=perf`, inside `taskset -c <cpus>` to pick the CPUs. It runs on Linux only.
 
 More on [running it](docs/running.md), its environment variables included.
 

@@ -6,12 +6,11 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The exploratory A/B through the binary: the fixtures each side reads, a prebuilt pair of
+//! The exploratory A/B through the binary: the paths each side runs from, a prebuilt pair of
 //! stand-in benches read in ABBA order, a filter reading what its arms need, a cold arm reaching
 //! the cap, and a bundle of the harness's own proof bench measured on this host.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,8 +19,8 @@ use cargo_bench_harness::bundle::sums::write_sums;
 use serde_json::{Value, json};
 
 use crate::common::{
-    MARKER_BUILD, Scratch, a_cpu, binary, command_block, gungraun_block, harness_commit, init_repo,
-    json_of, names, script, side_commit, succeeded, temporary, write,
+    Scratch, a_cpu, binary, command_block, gungraun_block, harness_commit, init_repo, json_of,
+    names, script, side_commit, succeeded, temporary, write,
 };
 
 /// One stand-in arm: its id, key, one operation's count, the event counted, and extra inventory and
@@ -54,15 +53,15 @@ fn merged(base: Value, extra: &Value) -> Value {
     base
 }
 
-/// A stand-in gungraun bench: it writes the whole inventory to its home, and for each arm its
-/// filter matches, its observed row to `BENCH_ROWS_FILE` and its summary to stdout. `calls`
-/// counts its runs.
+/// A stand-in gungraun bench: it writes its inventory to its home, an arm a file with no last
+/// newline, and for each arm its filter matches, its observed row to `BENCH_ROWS_FILE` and its
+/// summary to stdout. `calls` holds a line a run, with every path the run had.
 fn fake_bench(dir: &Path, arms: &[Arm]) -> PathBuf {
     let spec = dir.join("spec");
-    fs::create_dir_all(spec.join("summary")).unwrap();
-    fs::create_dir_all(spec.join("rows")).unwrap();
-    let mut inventory = String::new();
-    for arm in arms {
+    for part in ["inventory", "rows", "summary"] {
+        fs::create_dir_all(spec.join(part)).unwrap();
+    }
+    for (at, arm) in arms.iter().enumerate() {
         let n = arm
             .inventory
             .get("n")
@@ -74,11 +73,13 @@ fn fake_bench(dir: &Path, arms: &[Arm]) -> PathBuf {
                    "bench_key": arm.key, "cold": false, "resettable": true}),
             &arm.inventory,
         );
-        writeln!(inventory, "BENCH_ROW {line}").unwrap();
+        let inventory = spec.join("inventory").join(format!("{at}-inventory.jsonl"));
+        fs::write(inventory, format!("BENCH_ROW {line}")).unwrap();
         let observed = merged(
             json!({"record": "observed", "id": arm.id, "tool": "gungraun", "build_class": "bench",
-                   "n": n, "b": 1, "unit": "record", "fingerprint": "fp", "expect": 7,
-                   "state_digest": "s", "end_state_digest": "e", "warm_count": 10,
+                   "n": n, "b": 1, "unit": "record", "fingerprint": "fp", "count": n, "expect": 7,
+                   "digest_checked": true, "state_digest": "s", "end_state_digest": "e",
+                   "warm_count": 10,
                    "cpus": [{"cpu": 0, "sibling_cpu": null, "interval_ticks": 500, "sibling_busy_ticks": null}],
                    "host": {"hostname": "h", "cpu_model": "m", "kernel": "k"}}),
             &arm.observed,
@@ -96,14 +97,13 @@ fn fake_bench(dir: &Path, arms: &[Arm]) -> PathBuf {
             {"tool": "Perf", "data": {"parts": [{"metrics": metrics}]}}]});
         fs::write(spec.join("summary").join(arm.key), format!("{summary}\n")).unwrap();
     }
-    fs::write(spec.join("inventory.jsonl"), inventory).unwrap();
     let spec = spec.display();
     script(
         &dir.join("bench"),
         &format!(
-            r#"echo run >> "{spec}/calls"
+            r#"echo "$0 $* $PATH $GUNGRAUN_RUNNER $BENCH_FIXTURES $BENCH_ROWS_FILE" >> "{spec}/calls"
 while [ $# -gt 0 ]; do case "$1" in --home) home=$2 ;; esac; shift; done
-cp "{spec}/inventory.jsonl" "$home/instr-inventory.jsonl"
+cp "{spec}"/inventory/* "$home/"
 for file in "{spec}"/summary/*; do
   key=$(basename "$file")
   if [ -n "$GUNGRAUN_FILTER" ]; then
@@ -140,7 +140,7 @@ impl Pair {
         ];
         Self {
             base: fake_bench(&scratch.join("base"), base),
-            head: fake_bench(&scratch.join("head"), head),
+            head: fake_bench(&scratch.join("candidate"), head),
             proof: fake_bench(&scratch.join("proof"), &proof),
             scratch,
         }
@@ -185,23 +185,36 @@ fn owned(rows: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn calls(bench: &Path) -> usize {
+/// What each run of a [`fake_bench`] was given.
+fn calls(bench: &Path) -> Vec<String> {
     let spec = bench.parent().unwrap().join("spec").join("calls");
-    fs::read_to_string(spec).map_or(0, |text| text.lines().count())
+    let text = fs::read_to_string(spec).unwrap_or_default();
+    text.lines().map(str::to_owned).collect()
 }
 
-/// Every side reads its own fixtures at a path as long as every other side's, because the path sits
-/// on the counted process's heap, and no copy outlives the run.
+/// A result row of one operation, as a command source prints it.
+fn result_row(id: &str) -> Value {
+    json!({"id": id, "tool": "perf", "build_class": "release", "n": 1, "b": 1, "unit": "record",
+           "metric": "instructions:u", "value": 5.0})
+}
+
+/// Every side runs in its own directory and reads its own fixtures at paths as long as every other
+/// side's, because they sit on the counted process's stack and heap, and no copy outlives the run.
 #[test]
-fn every_side_reads_its_fixtures_at_a_path_of_one_length() {
-    let scratch = Scratch::new("ab-fixtures");
+fn every_side_runs_from_paths_of_one_length() {
+    let scratch = Scratch::new("ab-paths");
     let repo = init_repo(&scratch.join("repo"));
     let seen = scratch.join("seen");
-    let note = format!(
-        "run: [sh, -c, 'echo \"$BENCH_FIXTURES=$(cat \"$BENCH_FIXTURES/input.txt\")\" >> {}']",
+    // The run prints its row and notes the paths it has.
+    let run = format!(
+        "echo \"$PWD $BENCH_FIXTURES=$(cat \"$BENCH_FIXTURES/input.txt\")\" >> {}; cat rows",
         seen.display()
     );
-    let block = command_block(MARKER_BUILD).replace("run: [cat, rows]", &note);
+    let build = format!(
+        "echo 'BENCH_ROW {}' > \"$BENCH_OUT/rows\"",
+        result_row("W1/a")
+    );
+    let block = command_block(&build).replace("[cat, rows]", &format!("[sh, -c, '{run}']"));
     side_commit(&repo, "one", Some(&block));
     side_commit(&repo, "two", Some(&block));
     let args = [
@@ -216,13 +229,8 @@ fn every_side_reads_its_fixtures_at_a_path_of_one_length() {
         "1",
         "--no-host-check",
     ];
-    let ran = binary(&repo, &scratch.join("lock"), &args)
-        .output()
-        .unwrap();
-    assert_eq!(
-        json_of(&ran)["message"],
-        "the two sides list no arm in common"
-    );
+    let mut ran = binary(&repo, &scratch.join("lock"), &args);
+    succeeded(&ran.output().unwrap());
     let text = fs::read_to_string(&seen).unwrap();
     let (paths, fixtures): (BTreeSet<&str>, Vec<&str>) = text
         .lines()
@@ -244,8 +252,7 @@ fn every_side_reads_its_fixtures_at_a_path_of_one_length() {
 fn a_bundle_names_what_built_its_sides_differently() {
     let scratch = Scratch::new("ab-builds");
     let repo = init_repo(&scratch.join("repo"));
-    let row = json!({"id": "W1/a", "tool": "perf", "build_class": "release", "n": 1, "b": 1,
-                     "unit": "record", "metric": "instructions:u", "value": 5.0});
+    let row = result_row("W1/a");
     let block = command_block(&format!("echo 'BENCH_ROW {row}' > \"$BENCH_OUT/rows\""));
     side_commit(&repo, "one", Some(&block));
     let (lock, out) = (scratch.join("lock"), scratch.join("bundle"));
@@ -266,8 +273,21 @@ fn a_bundle_names_what_built_its_sides_differently() {
     };
     let unchecked = "unsettled pass (no committed digest on either side)";
     let native = json!({"rustflags": "-Ctarget-cpu=native", "profile": "bench"});
+    let made_with: Value = serde_json::from_slice(&original).unwrap();
+    let rustc = made_with["rustc"].as_str().unwrap();
+    let host = rustc
+        .lines()
+        .find(|line| line.starts_with("host: "))
+        .unwrap();
+    let other = json!({"rustc": rustc.replace(host, "host: wasm32"), "gungraun": "0.21.0"});
+    let another_host = format!("rustc: before {host:?}, after \"host: wasm32\"");
     for (change, label, warnings) in [
-        (json!({}), "", &[][..]),
+        (
+            other,
+            " (rustc and gungraun differ, owner's disposition)",
+            &[&*another_host, "gungraun: before \"\", after \"0.21.0\""][..],
+        ),
+        (json!({}), "", &[]),
         (
             json!({"features": {"rows": ["serde std", "zmij "]}}),
             " (features differ, owner's disposition)",
@@ -311,7 +331,11 @@ fn a_prebuilt_pair_reads_abba_and_writes_its_run() {
         owned(&[("W1/same", "pass"), ("W1/slower", "rework")])
     );
     let read = [&pair.base, &pair.head, &pair.proof].map(|bench| calls(bench));
-    assert_eq!(read, [2, 2, 1]);
+    assert_eq!(read.each_ref().map(Vec::len), [2, 2, 1]);
+    // The two were given at paths of two lengths, and each ran from a copy at a path of one.
+    let ran: BTreeSet<&String> = read[..2].iter().flatten().collect();
+    let lengths: BTreeSet<usize> = ran.iter().map(|call| call.len()).collect();
+    assert_eq!((ran.len(), lengths.len()), (2, 1), "{ran:?}");
     let run = &report["run"];
     let proof = json!({"state": "confirmed", "counter_floor": 700, "burnt_floor": 710});
     assert_eq!(
@@ -447,7 +471,7 @@ fn a_required_arm_the_head_lost_fails_the_run_and_prints_it() {
 }
 
 /// A head whose count is missing, 0, repeated or of other work stops the run before any verdict, as
-/// does a `control_arm` neither side has.
+/// does a `control_arm` neither side has where nothing else is a control.
 #[test]
 fn a_bench_that_measured_something_else_stops_the_run() {
     let steady = || arm("W1/a", "instr::w1::a", 1000.0);
@@ -477,10 +501,18 @@ fn a_bench_that_measured_something_else_stops_the_run() {
         (
             "shorter",
             vec![Arm {
-                observed: json!({"n": 500}),
+                observed: json!({"n": 500, "count": 500}),
                 ..steady()
             }],
             "and its inventory row says",
+        ),
+        (
+            "unfinished",
+            vec![Arm {
+                observed: json!({"count": 999}),
+                ..steady()
+            }],
+            "W1/a completed 999 records, not N x B, 1000 x 1",
         ),
         (
             "unlisted",
@@ -505,6 +537,25 @@ fn a_bench_that_measured_something_else_stops_the_run() {
     let failure = json_of(&pair.proved(&[]));
     let want = "the bench: block's control_arm \"W1/typo\" names no arm of either side";
     assert_eq!(failure["message"], want);
+    // With a control in the inventory the drift check stands, so the name is only warned of.
+    let flagged = || Arm {
+        inventory: json!({"control": true}),
+        ..arm("W1/control", "instr::w1::control", 1000.0)
+    };
+    let sides = [steady(), flagged()];
+    let named = Pair::new("ab-named-control", &sides, &sides);
+    write(&named.scratch.join("."), &[("bench-harness.yaml", &block)]);
+    let report = succeeded(&named.proved(&[]));
+    assert_eq!(report["run"]["warnings"], json!([want]));
+    assert_eq!(report["rows"][0]["verdict"], "pass");
+    // As gungraun-runner fails where perf may not count.
+    script(
+        &pair.head,
+        "echo 'Access is limited, perf_event_paranoid is 4' >&2; exit 1\n",
+    );
+    let refused = pair.proved(&[]);
+    assert_eq!(refused.status.code(), Some(4));
+    assert_eq!(json_of(&refused)["error_type"], "permission");
 }
 
 /// The harness's own proof bench, built into a bundle and measured here pinned to one CPU.

@@ -79,10 +79,9 @@ pub fn proof(after: &Target, log: &mut Invocations<'_>) -> Result<Proof, Error> 
 /// Reads both arms, any reason there's no reading an error.
 fn read(after: &Target, log: &mut Invocations<'_>) -> Result<Proof, Error> {
     let exe = after
-        .proof
-        .as_ref()
+        .proof()
         .ok_or_else(|| "no proof bench, and a prebuilt pair names one with --proof".to_owned())?;
-    let bench = after.gungraun(exe, PROOF)?;
+    let bench = after.gungraun(&exe, PROOF)?;
     let run = gungraun::read((&after.side, PROOF), bench, Some(PROOF_FILTER), log)?;
     let (bare, burnt) = (count(&run, "bare")?, count(&run, "burnt")?);
     let apart = bare.abs_diff(burnt);

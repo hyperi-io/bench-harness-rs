@@ -18,8 +18,8 @@ use super::{COLD_TICKS, ColdPlan, MAX_PROCESSES, Reads, Selection, Taken, is_con
 use crate::bundle::{RECHECK_SIDES, SIDES};
 use crate::record::{Arm, Cpu, Print, SideRun, Work};
 use crate::verdict::{
-    Band, COUNT_FLOOR, Deltas, Floors, Hold, NON_RESETTABLE_FROM, Verdict, judge, median, settle,
-    spread_pct, warm_hold,
+    Band, COUNT_FLOOR, Deltas, Floors, Hold, NOISY_OVER, NON_RESETTABLE_FROM, Verdict, judge,
+    median, settle, spread_pct, warm_hold,
 };
 
 /// The least ticks a read spans.
@@ -181,7 +181,7 @@ impl Row {
         let verdict = self.verdict.as_ref()?;
         let verb = match self.builds[..] {
             [] => return Some(verdict.to_string()),
-            ["rustc" | "profile"] => "differs",
+            ["rustc" | "profile" | "gungraun"] => "differs",
             _ => "differ",
         };
         let facts = self.builds.join(" and ");
@@ -204,17 +204,26 @@ pub struct Context {
     pub floors: Vec<String>,
     /// ABBA blocks read.
     pub blocks: usize,
-    /// The block's `control_arm`, empty for none.
-    pub control_arm: String,
+    /// Each side's `control_arm`, `before`'s first, empty for none.
+    pub control_arms: [String; 2],
     /// What each bench source's two builds differ in besides their source, by its name.
     pub builds: BTreeMap<String, Vec<&'static str>>,
 }
 
+/// The reads one judgement takes: the run's first, or its recheck's.
+struct Pass<'a> {
+    reads: &'a Reads,
+    /// The base's side and the head's.
+    sides: [&'static str; 2],
+    /// The base's floor rebuilds read with them.
+    floors: &'a [String],
+}
+
 /// `id`'s reads on `side`, every one the run asked for and all of one bench.
-fn whole<'a>(reads: &'a Reads, side: &str, id: &str, ctx: &Context) -> Result<&'a Taken, String> {
-    let taken = reads.get(side).and_then(|arms| arms.get(id));
+fn whole<'a>(pass: &Pass<'a>, side: &str, id: &str, ctx: &Context) -> Result<&'a Taken, String> {
+    let taken = pass.reads.get(side).and_then(|arms| arms.get(id));
     let taken = taken.ok_or_else(|| format!("missing on {side}"))?;
-    let floor = ctx.floors.iter().any(|floor| floor == side);
+    let floor = pass.floors.iter().any(|floor| floor == side);
     let want = if floor { ctx.blocks } else { 2 * ctx.blocks };
     if taken.reads.len() != want {
         let got = taken.reads.len();
@@ -286,14 +295,27 @@ fn reading(
     Ok((deltas, verdict, notes))
 }
 
+/// The wider spread of two sides' reads of `metric`, for an instruction count at least
+/// [`COUNT_FLOOR`].
+fn noise(metric: &str, sides: [&Taken; 2]) -> Result<f64, String> {
+    let least = if metric.contains(INSTRUCTIONS) {
+        COUNT_FLOOR
+    } else {
+        0.0
+    };
+    let [old, new] = sides.map(|taken| spread_pct(&taken.values()));
+    let (old, new) = old.zip(new).ok_or("its reads give no noise floor")?;
+    Ok(old.max(new).max(least))
+}
+
 /// Judges `row` from both sides' reads, or says why it fails the run.
-fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> {
-    let [before, after] = SIDES.map(|side| whole(reads, side, &row.id, ctx));
+fn judge_row(row: &mut Row, pass: &Pass<'_>, ctx: &Context) -> Result<(), String> {
+    let [before, after] = pass.sides.map(|side| whole(pass, side, &row.id, ctx));
     let (before, after) = (before?, after?);
     let [old, new] = [before, after].map(Taken::values);
     let mut builds = vec![median(&old)];
-    for side in &ctx.floors {
-        let floor = whole(reads, side, &row.id, ctx)?;
+    for side in pass.floors {
+        let floor = whole(pass, side, &row.id, ctx)?;
         let differ = changed(&before.arm, &floor.arm);
         if !differ.is_empty() {
             let differ = differ.join(", ");
@@ -308,19 +330,11 @@ fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> 
         return Ok(());
     }
     let builds: Vec<f64> = builds.into_iter().flatten().collect();
-    let least = if row.metric.contains(INSTRUCTIONS) {
-        COUNT_FLOOR
-    } else {
-        0.0
-    };
-    let (old, new) = spread_pct(&old)
-        .zip(spread_pct(&new))
-        .ok_or("its reads give no noise floor")?;
     let floors = Floors {
-        noise: old.max(new).max(least),
+        noise: noise(&row.metric, [before, after])?,
         build: spread_pct(&builds),
     };
-    let sides = [(SIDES[0], before), (SIDES[1], after)];
+    let sides = [(pass.sides[0], before), (pass.sides[1], after)];
     let (deltas, mut verdict, notes) = reading(sides, unknown, |deltas| judge(deltas, floors))?;
     let declared = after.arm.declared.as_ref();
     if declared.and_then(|row| row.resettable) == Some(false)
@@ -342,8 +356,9 @@ fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> 
 
 /// The row of an arm either side lists. One the before side alone has fails the run when the
 /// inventory requires it. One the after side alone has is new, and has nothing to compare with.
-fn compare_arm(id: &str, reads: &Reads, ctx: &Context) -> Option<Row> {
-    let [before, after] = SIDES.map(|side| reads.get(side).and_then(|arms| arms.get(id)));
+fn compare_arm(id: &str, pass: &Pass<'_>, ctx: &Context) -> Option<Row> {
+    let on = |side: &str| pass.reads.get(side).and_then(|arms| arms.get(id));
+    let [before, after] = pass.sides.map(on);
     let mut row = Row::new(id, &after.or(before)?.arm);
     match (before, after) {
         (Some(before), None) => {
@@ -358,7 +373,7 @@ fn compare_arm(id: &str, reads: &Reads, ctx: &Context) -> Option<Row> {
             row.after = median(&after.values());
             row.notes.push("new on after".to_owned());
         }
-        _ => row.failed = judge_row(&mut row, reads, ctx).err(),
+        _ => row.failed = judge_row(&mut row, pass, ctx).err(),
     }
     Some(row)
 }
@@ -384,38 +399,68 @@ pub fn in_common(reads: &Reads, id: &str) -> bool {
     SIDES.into_iter().all(has)
 }
 
-/// Why the run judges nothing: its proof wasn't read, or a control both sides have moved or wasn't
-/// compared.
-fn voided(rows: &[Row], controls: &[String], proof: &Proof) -> Option<String> {
-    if let Proof::Unconfirmed { note } = proof {
-        return Some(format!("unconfirmed: {note}"));
+/// The controls each of the pass's two sides has in `workloads`.
+fn controls(pass: &Pass<'_>, workloads: &BTreeSet<&str>, ctx: &Context) -> [BTreeSet<String>; 2] {
+    [0, 1].map(|at| {
+        let arms = pass.reads.get(pass.sides[at]).into_iter().flatten();
+        let own = arms.filter(|(id, taken)| {
+            workloads.contains(taken.arm.workload())
+                && is_control(id, &taken.arm, &ctx.control_arms[at])
+        });
+        own.map(|(id, _)| id.clone()).collect()
+    })
+}
+
+/// Why the pass's controls can't vouch for its other rows, `None` when they can. Both sides must
+/// have the same ones, and each one's own row must settle, inside its noise floor.
+fn untrusted(
+    pass: &Pass<'_>,
+    [before, after]: &[BTreeSet<String>; 2],
+    ctx: &Context,
+) -> Option<String> {
+    if let Some(id) = before.symmetric_difference(after).next() {
+        let side = pass.sides[usize::from(after.contains(id))];
+        return Some(format!("{id} is a control on {side} alone"));
     }
-    let mut rows = rows.iter().filter(|row| controls.contains(&row.id));
-    rows.find_map(|row| match (&row.deltas, row.floors) {
-        (Some(deltas), Some(floors)) if deltas.median.abs() <= floors.noise => None,
-        (Some(deltas), _) => Some(format!("control {} moved {:+.3}%", row.id, deltas.median)),
-        (None, _) => {
-            let why = row.outcome();
-            Some(format!("control {} has no change: {why}", row.id))
+    before.iter().find_map(|id| {
+        let row = compare_arm(id, pass, ctx)?;
+        let (Some(Verdict::Judged { holds, .. }), Some(deltas), Some(floors)) =
+            (&row.verdict, &row.deltas, row.floors)
+        else {
+            return Some(format!("control {id} has no change: {}", row.outcome()));
+        };
+        if holds.iter().any(|hold| matches!(hold, Hold::Noisy(_))) {
+            return Some(format!("control {id} is {}", row.outcome()));
         }
+        let moved = deltas.median.abs() > floors.noise;
+        moved.then(|| format!("control {id} moved {:+.3}%", deltas.median))
     })
 }
 
 /// Settles a row near its build floor from the reads of one more rebuild of both revisions.
-fn recheck_row(row: &mut Row, first: &Reads, again: &Reads, ctx: &Context) -> Result<(), String> {
+fn recheck_row(
+    row: &mut Row,
+    first: &Pass<'_>,
+    again: &Pass<'_>,
+    ctx: &Context,
+) -> Result<(), String> {
     let (Some(deltas), Some(floors), Some(verdict)) = (&row.deltas, row.floors, &row.verdict)
     else {
         return Ok(());
     };
-    let [before, after] = RECHECK_SIDES.map(|side| whole(again, side, &row.id, ctx));
+    let [before, after] = again.sides.map(|side| whole(again, side, &row.id, ctx));
     let (before, after) = (before?, after?);
-    for (side, rebuilt) in SIDES.into_iter().zip([before, after]) {
+    for (side, rebuilt) in first.sides.into_iter().zip([before, after]) {
         let differ = changed(&whole(first, side, &row.id, ctx)?.arm, &rebuilt.arm);
         if !differ.is_empty() {
             return Err(format!("{} differs from {side}", differ.join(", ")));
         }
     }
-    let sides = [(RECHECK_SIDES[0], before), (RECHECK_SIDES[1], after)];
+    let noise = noise(&row.metric, [before, after])?;
+    if noise > NOISY_OVER {
+        return Err(Hold::Noisy(noise).to_string());
+    }
+    let sides = [(again.sides[0], before), (again.sides[1], after)];
     let (first, verdict) = (deltas.median, verdict.clone());
     let settled = |again: &Deltas| settle(verdict, first, again, floors.larger());
     let (again, verdict, _) = reading(sides, Vec::new(), settled)?;
@@ -493,6 +538,11 @@ pub fn compare(
 ) -> Outcome {
     let mut outcome = Outcome::default();
     let arms = arms(reads);
+    let first = Pass {
+        reads,
+        sides: SIDES,
+        floors: &ctx.floors,
+    };
     for id in &selection.measured {
         let Some(arm) = arms.get(id) else { continue };
         let mut row = if plan.below_floor.contains(id) {
@@ -504,7 +554,7 @@ pub fn compare(
                 notes: vec![why],
                 ..Row::new(id, arm)
             }
-        } else if let Some(row) = compare_arm(id, reads, ctx) {
+        } else if let Some(row) = compare_arm(id, &first, ctx) {
             row
         } else {
             continue;
@@ -514,15 +564,27 @@ pub fn compare(
         }
         outcome.rows.push(row);
     }
-    let controls: Vec<String> = arms
-        .iter()
-        .filter(|(id, arm)| is_control(id, arm, &ctx.control_arm) && in_common(reads, id))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let void = voided(&outcome.rows, &controls, proof);
+    // A workload one side alone has gets no verdict, so its control has nothing to vouch for.
+    let judged = selection.shown.iter().filter(|id| in_common(reads, id));
+    let workloads = judged.map(|id| arms[id].workload()).collect();
+    let marked = controls(&first, &workloads, ctx);
+    let void = if let Proof::Unconfirmed { note } = proof {
+        Some(format!("unconfirmed: {note}"))
+    } else {
+        untrusted(&first, &marked, ctx)
+    };
     if let Some(why) = &void {
         outcome.warnings.push(format!("no row is judged, {why}"));
     }
+    let again = recheck.map(|reads| {
+        let pass = Pass {
+            reads,
+            sides: RECHECK_SIDES,
+            floors: &[],
+        };
+        let doubt = untrusted(&pass, &controls(&pass, &workloads, ctx), ctx);
+        (pass, doubt)
+    });
     for row in &mut outcome.rows {
         if !matches!(row.verdict, Some(Verdict::Judged { .. })) {
             continue;
@@ -533,8 +595,9 @@ pub fn compare(
         }
         let floors = row.floors.zip(row.deltas.as_ref());
         if floors.is_some_and(|(floors, deltas)| floors.near(deltas.median)) {
-            if let Some(again) = recheck {
-                if let Err(why) = recheck_row(row, reads, again, ctx) {
+            if let Some((again, doubt)) = &again {
+                let settle = || recheck_row(row, &first, again, ctx);
+                if let Err(why) = doubt.clone().map_or_else(settle, Err) {
                     row.verdict = Some(Verdict::Inconclusive(format!("recheck: {why}")));
                 }
             } else if let Some(verdict) = &mut row.verdict {
@@ -549,20 +612,15 @@ pub fn compare(
             row.builds = ctx.builds.get(source).cloned().unwrap_or_default();
         }
     }
-    let of_workload: BTreeMap<String, Control> = outcome
-        .rows
-        .iter()
-        .filter(|row| controls.contains(&row.id))
-        .map(|row| {
-            let control = Control {
-                id: row.id.clone(),
-                change: row.deltas.as_ref().map(|deltas| deltas.median),
-            };
-            (row.workload.clone(), control)
-        })
-        .collect();
+    let change = |row: &Row| Some((row.id.clone(), row.deltas.as_ref()?.median));
+    let changes: BTreeMap<String, f64> = outcome.rows.iter().filter_map(change).collect();
     for row in &mut outcome.rows {
-        row.control = of_workload.get(&row.workload).cloned();
+        let mut marked = marked.iter().flatten();
+        let own = marked.find(|id| arms[*id].workload() == row.workload);
+        row.control = own.map(|id| Control {
+            id: id.clone(),
+            change: changes.get(id).copied(),
+        });
         if row.control.is_none() {
             row.notes.push("no control to check for drift".to_owned());
         }

@@ -9,9 +9,10 @@
 //! The directories a run makes for itself, each under a name nothing else has, and removed when it
 //! ends. A run deletes nothing outside them.
 //!
-//! [`fresh`] makes the one that holds a run's source trees, builds and copied fixtures. It's in the
-//! system's temporary directory, outside the repo, so cargo reads no config from the checkout above
-//! it. [`beside`] makes one in the same filesystem as `--out`, for a bundle to be renamed from.
+//! [`fresh`] makes the ones that hold a run's source trees and builds, and the copy each side runs
+//! from. They're in the system's temporary directory, outside the repo, so cargo reads no config from
+//! the checkout above them. [`beside`] makes one in the same filesystem as `--out`, for a bundle to
+//! be renamed from.
 
 use std::path::Path;
 

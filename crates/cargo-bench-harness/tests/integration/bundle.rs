@@ -10,12 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cargo_bench_harness::block::Source;
 use cargo_bench_harness::bundle::open::{self, FIXTURES_ENV};
-use cargo_bench_harness::bundle::sums::check_sums;
+use cargo_bench_harness::bundle::sums::{check_sums, copy, write_sums};
 use cargo_bench_harness::bundle::{
     self, FLOOR_SIDES, MANIFEST, Manifest, ORIGINAL_LOCK, Origin, RECHECK_SIDES, Request, SIDES,
     Side, Tools,
@@ -56,7 +57,9 @@ fn manifest(side: &Path) -> Manifest {
 fn both_sides_build_into_one_bundle_and_a_changed_file_fails_its_sums() {
     let scratch = Scratch::new("both-sides");
     let repo = init_repo(&scratch.join("repo"));
-    let config = command_block(MARKER_BUILD);
+    // A link the build leaves is copied as the file it leads to.
+    let linked = format!("{MARKER_BUILD}; ln -s rows \"$BENCH_OUT/link\"");
+    let config = command_block(&linked);
     let before = side_commit(&repo, "one", Some(&config));
     let after = side_commit(&repo, "two", Some(&config));
     let out = scratch.join("bundle");
@@ -65,10 +68,10 @@ fn both_sides_build_into_one_bundle_and_a_changed_file_fails_its_sums() {
     assert_eq!(names(&out), ["after", "before"]);
     for (side, marker, commit) in [("before", "one", &before), ("after", "two", &after)] {
         let root = out.join(side);
-        assert_eq!(
-            fs::read_to_string(root.join("cmd/rows/rows")).unwrap(),
-            marker
-        );
+        for name in ["rows", "link"] {
+            let text = fs::read_to_string(root.join("cmd/rows").join(name));
+            assert_eq!(text.unwrap(), marker, "{side} {name}");
+        }
         assert!(root.join(".hyperi-ci.yaml").is_file());
         let found = manifest(&root);
         assert_eq!(
@@ -351,8 +354,8 @@ fn a_gungraun_source_needs_gungraun_and_records_its_features() {
     assert_eq!(manifest(&out.join("after")).features, want);
 }
 
-/// What a bench resolves names each package with its features, whatever its version, and a feature
-/// it doesn't have fails.
+/// What a bench resolves names each package with its features, one with no library included, whatever
+/// its version, and a feature it doesn't have fails.
 #[test]
 fn a_bench_resolves_packages_and_features_and_no_versions() {
     let scratch = Scratch::new("features");
@@ -367,19 +370,19 @@ fn a_bench_resolves_packages_and_features_and_no_versions() {
     );
     let one = "[features]\nfast = []\n";
     let two = "[dependencies]\npart-one = { path = \"../one\" }\n";
-    let first = &["demo base,default", "part_one ", "two "][..];
+    let first = &["demo base,default", "part-one ", "two "][..];
     for (version, flags, want) in [
         ("1.0.0", &[][..], Ok(first)),
         ("2.0.0", &[], Ok(first)),
         (
             "1.0.0",
             &["--features", "extra"],
-            Ok(&["demo base,default,extra", "part_one fast", "two "]),
+            Ok(&["demo base,default,extra", "part-one fast", "two "]),
         ),
         (
             "1.0.0",
             &["--no-default-features"],
-            Ok(&["demo ", "part_one ", "two "]),
+            Ok(&["demo ", "part-one ", "two "]),
         ),
         ("1.0.0", &["--features", "gone"], Err("cargo tree failed")),
     ] {
@@ -388,7 +391,7 @@ fn a_bench_resolves_packages_and_features_and_no_versions() {
             ("Cargo.toml", &demo),
             ("one/Cargo.toml", &package("part-one", version, one)),
             ("two/Cargo.toml", &package("two", "0.1.0", two)),
-            ("src/lib.rs", &String::new()),
+            ("src/main.rs", &String::from("fn main() {}\n")),
             ("one/src/lib.rs", &String::new()),
             ("two/src/lib.rs", &String::new()),
         ];
@@ -547,17 +550,106 @@ fn a_moved_bundle_opens_and_runs_every_side() {
             .get_envs()
             .find(|(name, _)| *name == FIXTURES_ENV)
             .and_then(|(_, value)| value.map(Path::new).map(Path::to_path_buf));
-        assert_eq!(fixtures.as_ref(), Some(&side.fixtures), "{name}");
-        assert!(side.fixtures.starts_with(&work), "{name}");
+        let own = side.root.join("fixtures");
+        assert_eq!(fixtures.as_ref(), Some(&own), "{name}");
+        assert!(side.root.starts_with(&work), "{name}");
         let ran = command.output().unwrap();
         assert_eq!(String::from_utf8_lossy(&ran.stdout), marker, "{name}");
-        let fixture = fs::read_to_string(side.fixtures.join("input.txt")).unwrap();
+        let fixture = fs::read_to_string(own.join("input.txt")).unwrap();
         assert_eq!(fixture, format!("fixture {marker}"), "{name}");
-        assert_eq!(side.proof, None, "{name}");
+        assert_eq!(side.proof(), None, "{name}");
     }
-    fs::write(moved.join("floor-3/cmd/rows/rows"), "tampered").unwrap();
-    let message = open::open(&moved, &work).unwrap_err().to_string();
-    assert_eq!(message, "floor-3: fails its MD5SUMS: cmd/rows/rows");
-    fs::remove_dir_all(moved.join("after")).unwrap();
-    assert!(matches!(open::open(&moved, &work), Err(Error::NotFound(_))));
+}
+
+/// A bundle opens with every side its one build made, each under its own name and from the commit it
+/// rebuilds, or it doesn't open.
+#[test]
+fn a_bundle_opens_whole_or_not_at_all() {
+    let scratch = Scratch::new("whole-bundle");
+    let repo = init_repo(&scratch.join("repo"));
+    let config = command_block(MARKER_BUILD);
+    let before = side_commit(&repo, "one", Some(&config));
+    let after = side_commit(&repo, "two", Some(&config));
+    let tools = tools(None, &scratch.join("h"));
+    let made = |name: &str, rebuilds: bool| {
+        let out = scratch.join(name);
+        let mut asked = request(&repo, &before, &after, &out);
+        (asked.build_floor, asked.recheck) = (rebuilds, rebuilds);
+        build(&tools, &asked).expect("a bundle");
+        out
+    };
+    // Two builds of the same two revisions, and one with no rebuilds.
+    let [first, second] = ["first", "second"].map(|name| made(name, true));
+    let plain = made("plain", false);
+    let recommitted = |side: &Path| {
+        let mut manifest = manifest(side);
+        manifest.commit = "0".repeat(40);
+        fs::write(
+            side.join(MANIFEST),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        write_sums(side).unwrap();
+    };
+    let other = "is no part of the bundle before is from";
+    let (old, new) = (
+        "isn't built from before's commit",
+        "isn't built from after's commit",
+    );
+    // Each case is a bundle, a side of it, and the bundle and the side that take that one's place:
+    // none, or itself under another commit.
+    let cases: [(&PathBuf, &str, Option<(&PathBuf, &str)>, &str); 9] = [
+        (
+            &plain,
+            "after",
+            Some((&plain, "before")),
+            "holds the before side",
+        ),
+        (&first, "after", Some((&second, "after")), other),
+        (&first, "floor-2", Some((&second, "floor-2")), other),
+        // Left behind by an earlier copy of a bundle that had rebuilds.
+        (&plain, "floor-2", Some((&first, "floor-2")), other),
+        (&first, "floor-3", Some((&first, "floor-3")), old),
+        (
+            &first,
+            "recheck-after",
+            Some((&first, "recheck-after")),
+            new,
+        ),
+        (&first, "floor-3", None, ""),
+        (&first, "before", None, ""),
+        (&plain, "after", None, ""),
+    ];
+    let bundle = scratch.join("bundle");
+    for (from, side, placed, why) in cases {
+        copy(from, &bundle).unwrap();
+        fs::remove_dir_all(bundle.join(side)).ok();
+        let dir = bundle.display();
+        let want = if let Some((of, other)) = placed {
+            copy(&of.join(other), &bundle.join(side)).unwrap();
+            if (of, other) == (from, side) {
+                recommitted(&bundle.join(side));
+            }
+            Error::Failed(format!("{dir} isn't one whole bundle: {side} {why}"))
+        } else {
+            Error::NotFound(format!(
+                "{dir} has no {side} side: build it with `ab build`"
+            ))
+        };
+        let got = open::open(&bundle, &scratch.join("work"));
+        assert_eq!(got.expect_err("not whole"), want);
+        fs::remove_dir_all(&bundle).unwrap();
+    }
+    write(&first, &[("floor-3/cmd/rows/rows", "tampered")]);
+    symlink("rows", second.join("after/cmd/rows/link")).unwrap();
+    for (bundle, want) in [
+        (&first, "floor-3: fails its MD5SUMS: cmd/rows/rows"),
+        (
+            &second,
+            "after: fails its MD5SUMS: cmd/rows/link is a link or a special file",
+        ),
+    ] {
+        let why = open::open(bundle, &scratch.join("work")).unwrap_err();
+        assert_eq!(why.to_string(), want);
+    }
 }

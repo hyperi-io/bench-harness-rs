@@ -179,8 +179,12 @@ pub struct Observed {
     pub work: Work,
     /// The selected records.
     pub fingerprint: Print,
+    /// The records the run completed.
+    pub count: u64,
     /// One iteration's committed digest, `None` on a pending arm.
     pub expect: Option<Print>,
+    /// Whether teardown checked the run against it.
+    pub digest_checked: bool,
     /// The workload's state when counting starts.
     pub state_digest: Option<Print>,
     /// And when it ends.
@@ -315,6 +319,25 @@ fn miscounted(row: &Declared) -> Option<String> {
     }
 }
 
+/// Why what teardown saw is no measured run of the arm.
+fn unchecked(row: &Observed) -> Option<String> {
+    let (n, b, count) = (row.work.n, row.work.b, row.count);
+    let halved = |cpu: &Cpu| cpu.sibling_cpu.is_some() != cpu.sibling_busy_ticks.is_some();
+    if row.cpus.iter().any(halved) {
+        Some("has a sibling CPU or its ticks, not both".to_owned())
+    } else if n.checked_mul(b).is_none_or(|want| want.get() != count) {
+        Some(format!("completed {count} records, not N x B, {n} x {b}"))
+    } else if row.digest_checked != row.expect.is_some() {
+        let checked = row.digest_checked;
+        let expect = row.expect.as_ref().map(Print::to_string);
+        Some(format!(
+            "has digest_checked {checked} with the digest {expect:?} to check"
+        ))
+    } else {
+        None
+    }
+}
+
 /// `run`'s arm `id`, of a record that a `BENCH_N` run didn't write.
 fn arm<'a>(
     run: &'a mut SideRun,
@@ -340,18 +363,18 @@ fn fill<T>(slot: &mut Option<T>, row: T, id: &str, kind: &str) -> Result<(), Str
     }
 }
 
-/// The arms `source`'s `BENCH_ROW` lines in `text` name. Every other line is skipped.
+/// The arms `source`'s `BENCH_ROW` lines name, in each of `texts` apart, so a file with no last
+/// newline never hides the next one's first row. Every other line is skipped.
 ///
 /// # Errors
 ///
 /// A record doesn't parse, repeats another of its kind, is from a run whose `BENCH_N` replaced the
-/// declared N, or is an inventory row whose arm can't be counted.
-pub fn collect(source: &str, text: &str) -> Result<SideRun, String> {
+/// declared N, is an inventory row whose arm can't be counted, or is an observed row of a run that
+/// completed other than N x B records or left its digest unchecked.
+pub fn collect(source: &str, texts: &[String]) -> Result<SideRun, String> {
     let mut run = SideRun::new();
-    for text in text
-        .lines()
-        .filter_map(|line| line.strip_prefix(ROW_PREFIX))
-    {
+    let lines = texts.iter().flat_map(|text| text.lines());
+    for text in lines.filter_map(|line| line.strip_prefix(ROW_PREFIX)) {
         match read::<Tag>(text)?.record {
             Kind::Inventory => {
                 let row: Declared = read(text)?;
@@ -365,10 +388,8 @@ pub fn collect(source: &str, text: &str) -> Result<SideRun, String> {
             Kind::Observed => {
                 let row: Observed = read(text)?;
                 let id = row.id.to_string();
-                let halved =
-                    |cpu: &Cpu| cpu.sibling_cpu.is_some() != cpu.sibling_busy_ticks.is_some();
-                if row.cpus.iter().any(halved) {
-                    return Err(format!("{id} has a sibling CPU or its ticks, not both"));
+                if let Some(why) = unchecked(&row) {
+                    return Err(format!("{id} {why}"));
                 }
                 let arm = arm(&mut run, source, &id, row.diagnosis_n)?;
                 fill(&mut arm.observed, row, &id, "observed")?;
@@ -389,9 +410,12 @@ pub fn collect(source: &str, text: &str) -> Result<SideRun, String> {
 ///
 /// # Errors
 ///
-/// As [`collect`], or an arm has no result, or one that isn't a number over 0.
-pub fn measured(source: &str, text: &str) -> Result<SideRun, String> {
-    let run = collect(source, text)?;
+/// As [`collect`], or there's no row, or an arm has no result, or one that isn't a number over 0.
+pub fn measured(source: &str, text: String) -> Result<SideRun, String> {
+    let run = collect(source, &[text])?;
+    if run.is_empty() {
+        return Err(format!("it printed no {ROW_PREFIX}line"));
+    }
     for (id, arm) in &run {
         match arm.value {
             None => return Err(format!("{id} is in the inventory and has no result")),
@@ -468,8 +492,8 @@ mod tests {
     fn observed_row(extra: &Value) -> Value {
         merged(
             json!({"record": "observed", "id": "W1/a", "tool": "gungraun", "build_class": "bench",
-                   "n": 1000, "b": 2, "unit": "record", "fingerprint": 7, "expect": 9,
-                   "warm_count": 10, "state_digest": 0,
+                   "n": 1000, "b": 2, "unit": "record", "fingerprint": 7, "count": 2000, "expect": 9,
+                   "digest_checked": true, "warm_count": 10, "state_digest": 0,
                    "cpus": [{"cpu": 0, "sibling_cpu": 1, "interval_ticks": 400, "sibling_busy_ticks": 2}],
                    "host": {"hostname": "h", "cpu_model": "m", "kernel": ""}}),
             extra,
@@ -494,16 +518,15 @@ mod tests {
 
     #[test]
     fn an_arm_is_its_records_and_a_command_sources_arm_its_result() {
-        let run = collect(
-            "app",
-            &printed(&[
-                inventory_row(&json!({"cold": true, "n": 1, "note": "a newer harness's field"})),
-                observed_row(&json!({"fingerprint": "text"})),
-                inventory_row(&json!({"id": "vs/crate"})),
-                result_row(&json!({"id": "vs/crate", "metric": "cycles", "fingerprint": 3})),
-            ]),
-        )
-        .expect("good rows");
+        // A text a file, and no newline ends one.
+        let files = [
+            inventory_row(&json!({"cold": true, "n": 1, "note": "a newer harness's field"})),
+            observed_row(&json!({"fingerprint": "text"})),
+            inventory_row(&json!({"id": "vs/crate"})),
+            result_row(&json!({"id": "vs/crate", "metric": "cycles", "fingerprint": 3})),
+        ]
+        .map(|row| format!("{ROW_PREFIX}{row}"));
+        let run = collect("app", &files).expect("good rows");
         let arm = &run["W1/a"];
         assert_eq!(
             (arm.source.as_str(), arm.is_cold(), arm.metric()),
@@ -529,7 +552,7 @@ mod tests {
     fn the_divisor_is_what_the_unit_counts() {
         for (unit, operations) in [("record", 2000), ("batch", 1000), ("prepare", 1000)] {
             let text = printed(&[inventory_row(&json!({ "unit": unit }))]);
-            let run = collect("app", &text).expect("a row");
+            let run = collect("app", &[text]).expect("a row");
             let work = run["W1/a"].work().expect("its work");
             assert_eq!(work.operations(), Some(operations), "{unit}");
         }
@@ -600,6 +623,22 @@ mod tests {
             ),
             (vec![observed_row(&half)], "a sibling CPU or its ticks, not"),
             (
+                vec![observed_row(&json!({"count": 1999}))],
+                "W1/a completed 1999 records, not N x B, 1000 x 2",
+            ),
+            (
+                vec![observed_row(&json!({"count": "gone"}))],
+                "missing field `count`",
+            ),
+            (
+                vec![observed_row(&json!({"digest_checked": false}))],
+                "W1/a has digest_checked false with the digest Some(\"9\") to check",
+            ),
+            (
+                vec![observed_row(&json!({"expect": null}))],
+                "W1/a has digest_checked true with the digest None to check",
+            ),
+            (
                 vec![observed_row(
                     &json!({"host": {"hostname": "h", "cpu_model": "m"}}),
                 )],
@@ -615,10 +654,11 @@ mod tests {
             ),
         ];
         for (rows, want) in cases {
-            let why = collect("app", &printed(&rows)).expect_err("a bad row");
+            let why = collect("app", &[printed(&rows)]).expect_err("a bad row");
             assert!(why.contains(want), "{rows:?}: {why}");
         }
-        let why = collect("app", "BENCH_ROW {not json").expect_err("not JSON");
+        let torn = "BENCH_ROW {not json".to_owned();
+        let why = collect("app", &[torn]).expect_err("not JSON");
         assert!(why.ends_with("in the BENCH_ROW {not json"), "{why}");
     }
 
@@ -628,7 +668,7 @@ mod tests {
             let row = result_row(&json!({ "value": "VALUE" })).to_string();
             format!("{ROW_PREFIX}{}\n", row.replace("\"VALUE\"", value))
         };
-        let run = measured("rows", &result("0.5")).expect("a value");
+        let run = measured("rows", result("0.5")).expect("a value");
         assert_eq!(run["W1/a"].value, Some(0.5));
         for (text, want) in [
             (result("0"), "W1/a measured 0, which is no reading"),
@@ -638,16 +678,17 @@ mod tests {
                 printed(&[inventory_row(&json!({}))]),
                 "W1/a is in the inventory and has no result",
             ),
+            (printed(&[]), "it printed no BENCH_ROW line"),
         ] {
-            let why = measured("rows", &text).expect_err("no reading");
-            assert!(why.contains(want), "{text}: {why}");
+            let why = measured("rows", text).expect_err("no reading");
+            assert!(why.contains(want), "{want}: {why}");
         }
     }
 
     #[test]
     fn an_arm_is_counted_once_a_read_by_one_source() {
         let arm = |source: &str, extra: &Value, value: Option<f64>| {
-            let mut run = collect(source, &printed(&[inventory_row(extra)])).expect("a row");
+            let mut run = collect(source, &[printed(&[inventory_row(extra)])]).expect("a row");
             run.get_mut("W1/a").expect("the arm").value = value;
             run
         };

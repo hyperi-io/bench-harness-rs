@@ -1,27 +1,27 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/bundle/open.rs
-// Purpose:   A bundle read back for a run, each side checked and its benches started from its own files
+// Purpose:   A whole bundle read back for a run, and each side's benches started from its own copy
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! A bundle read back for a run, wherever it now sits, each side checked against its MD5SUMS.
+//! A bundle read back for a run, wherever it now sits: every side one build made, each checked
+//! against its MD5SUMS, or none of it.
 //!
-//! A side's benches start with its own runner first on PATH and a copy of its own fixtures as
-//! `BENCH_FIXTURES`, so nothing from the host that built it is needed and nothing is written into
-//! the bundle.
+//! A side runs from a copy of its files in the run's own directory, with its own runner first on
+//! PATH and its own fixtures as `BENCH_FIXTURES`, so nothing from the host that built it is needed
+//! and nothing is written into the bundle.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use bench_harness::internal::CLASS_VAR;
 
-use super::sums::{check_sums, copy_tree};
+use super::sums::{check_sums, copy};
 use super::{MANIFEST, Manifest, PROOF, RECHECK_SIDES, SIDES, all_sides, manifest};
-use crate::block::{self, Block, Source};
+use crate::block::{self, Block};
 use crate::error::{Error, at};
 use crate::runner::{RUNNER, RUNNER_ENV};
 
@@ -30,24 +30,20 @@ pub const FIXTURES_ENV: &str = "BENCH_FIXTURES";
 /// The longest side name, which every side's directory in a run is padded to.
 const SIDE_WIDTH: usize = RECHECK_SIDES[0].len();
 
-/// A side's gungraun homes and its copy of `fixtures`, empty for none, in the run's own directory
-/// `work`. Every side's paths are of one length.
+/// Copies each of `files` to its place in the directory `side` runs from, in the run's own directory
+/// `work`, and returns that directory. Every side's has a path of one length.
 ///
-/// The counted process puts the paths of its fixtures and its rows file on the heap, so a path one
-/// byte longer moves its later allocations. One build read up to 2.2% apart as `before` and as
-/// `after`, and the same under two names of one length.
-pub(crate) fn place(
-    work: &Path,
-    side: &str,
-    fixtures: Option<&Path>,
-) -> Result<(PathBuf, PathBuf), Error> {
-    let dir = work.join("sides").join(format!("{side:-<SIDE_WIDTH$}"));
-    let (home, copy) = (dir.join("home"), dir.join("fixtures"));
-    fs::create_dir_all(&copy).map_err(at(&copy))?;
-    if let Some(fixtures) = fixtures {
-        copy_tree(fixtures, &copy).map_err(at(fixtures))?;
+/// The counted process has the paths it runs from on its stack and its heap, so a path one byte
+/// longer moves its later allocations. One build read up to 2.2% apart as `before` and as `after`,
+/// and the same under two names of one length.
+pub(crate) fn place(work: &Path, side: &str, files: &[(&Path, &str)]) -> Result<PathBuf, Error> {
+    let root = work.join("sides").join(format!("{side:-<SIDE_WIDTH$}"));
+    let fixtures = root.join("fixtures");
+    fs::create_dir_all(&fixtures).map_err(at(&fixtures))?;
+    for (from, to) in files {
+        copy(from, &root.join(to))?;
     }
-    Ok((home, copy))
+    Ok(root)
 }
 
 /// One side a comparison reads: a bundle side, or a prebuilt bench.
@@ -59,79 +55,26 @@ pub struct Target {
     pub block: Block,
     /// What built it, `None` for a prebuilt bench.
     pub manifest: Option<Manifest>,
-    /// Each gungraun source's executable.
-    pub bins: BTreeMap<String, PathBuf>,
-    /// The harness's proof bench.
-    pub proof: Option<PathBuf>,
-    /// The gungraun-runner its benches run under.
-    pub runner: PathBuf,
-    /// Its copy of its fixtures.
-    pub fixtures: PathBuf,
-    /// The workspace root gungraun is told, a bundle side's own directory.
+    /// The revision its rows came from: a bundle side's commit, else the executable given.
+    pub revision: String,
+    /// Its own copy of its files, laid out as a bundle side, which every path it runs with is in.
     pub root: PathBuf,
-    /// Where its gungraun homes go.
-    pub home: PathBuf,
 }
 
 impl Target {
-    /// Opens the bundle side at `dir` for a run in `work`.
-    fn open(side: &str, dir: &Path, work: &Path) -> Result<Self, Error> {
-        let bad = check_sums(dir);
-        if !bad.is_empty() {
-            return Err(Error::Failed(format!(
-                "fails its MD5SUMS: {}",
-                bad.join(", ")
-            )));
-        }
-        let manifest = manifest(dir).ok_or_else(|| format!("no readable {MANIFEST}"))?;
-        let block = block::load(dir)?.ok_or_else(|| "no bench: block".to_owned())?;
-        let bins = block
-            .sources
-            .iter()
-            .filter(|source| matches!(source, Source::Gungraun { .. }))
-            .map(|source| {
-                (
-                    source.name().to_owned(),
-                    dir.join("bin").join(source.name()),
-                )
-            })
-            .collect();
-        let own = Some(dir.join("fixtures")).filter(|own| own.is_dir());
-        let (home, fixtures) = place(work, side, own.as_deref())?;
-        Ok(Self {
-            side: side.to_owned(),
-            block,
-            manifest: Some(manifest),
-            bins,
-            proof: Some(dir.join(PROOF).join(PROOF)).filter(|proof| proof.is_file()),
-            runner: dir.join("runner").join(RUNNER),
-            fixtures,
-            root: dir.to_path_buf(),
-            home,
-        })
-    }
-
-    /// The revision its rows came from: a bundle side's commit, else its executable.
+    /// The harness's proof bench, `None` where none was built.
     #[must_use]
-    pub fn revision(&self) -> String {
-        let Some(manifest) = &self.manifest else {
-            let exe = self.bins.values().next();
-            return exe.map_or_default(|exe| exe.display().to_string());
-        };
-        manifest.commit.chars().take(12).collect()
+    pub fn proof(&self) -> Option<PathBuf> {
+        Some(self.root.join(PROOF).join(PROOF)).filter(|proof| proof.is_file())
     }
 
     /// [`Target::gungraun`] on the gungraun source `name`.
     ///
     /// # Errors
     ///
-    /// As [`Target::gungraun`], or the side has no such source.
+    /// As [`Target::gungraun`].
     pub fn bench(&self, name: &str) -> Result<(Command, PathBuf), Error> {
-        let exe = self
-            .bins
-            .get(name)
-            .ok_or_else(|| format!("{}: no executable for {name}", self.side))?;
-        self.gungraun(exe, name)
+        self.gungraun(&self.root.join("bin").join(name), name)
     }
 
     /// The command that runs the saved gungraun bench `exe` under perf, reporting JSON, and its
@@ -141,12 +84,10 @@ impl Target {
     ///
     /// The home can't be made, or PATH can't take the runner's directory.
     pub fn gungraun(&self, exe: &Path, name: &str) -> Result<(Command, PathBuf), Error> {
-        let home = self.home.join(name);
+        let (home, runner) = (self.root.join("home").join(name), self.root.join("runner"));
         fs::create_dir_all(&home).map_err(at(&home))?;
-        let mut path = vec![self.runner.parent().unwrap_or(&self.root).to_path_buf()];
-        path.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::iter::once(runner.clone()).chain(std::env::split_paths(&path));
         let path = std::env::join_paths(path).map_err(|why| Error::Failed(why.to_string()))?;
         let mut command = Command::new(exe);
         command
@@ -155,9 +96,9 @@ impl Target {
             .arg(&home)
             .arg("--workspace-root")
             .arg(&self.root)
-            .env(FIXTURES_ENV, &self.fixtures)
+            .env(FIXTURES_ENV, self.root.join("fixtures"))
             .env("PATH", path)
-            .env(RUNNER_ENV, &self.runner);
+            .env(RUNNER_ENV, runner.join(RUNNER));
         // A prebuilt pair's profile isn't known, so its rows say what the caller's environment does.
         if !self.block.profile.is_empty() {
             command.env(CLASS_VAR, &self.block.profile);
@@ -178,27 +119,84 @@ impl Target {
         command
             .args(args)
             .current_dir(self.root.join("cmd").join(name))
-            .env(FIXTURES_ENV, &self.fixtures);
+            .env(FIXTURES_ENV, self.root.join("fixtures"));
         Ok(command)
     }
 }
 
-/// Every side of the bundle at `dir`, in build order, for a run in its own directory `work`:
-/// `before` and `after`, then whichever floor and recheck rebuilds it holds.
+/// The manifest of the bundle side at `dir`, once its files are as its MD5SUMS has them.
+fn checked(dir: &Path) -> Result<Manifest, String> {
+    let bad = check_sums(dir);
+    if !bad.is_empty() {
+        return Err(format!("fails its MD5SUMS: {}", bad.join(", ")));
+    }
+    manifest(dir).ok_or_else(|| format!("no readable {MANIFEST}"))
+}
+
+/// Refuses sides that aren't every one a single build made, each under its own name and from the
+/// commit it rebuilds.
+fn whole(dir: &Path, held: &[(&str, Manifest)]) -> Result<(), Error> {
+    let of = |name: &str| {
+        let found = held.iter().find(|(side, _)| *side == name);
+        found.map(|(_, manifest)| manifest).ok_or_else(|| {
+            let dir = dir.display();
+            Error::NotFound(format!(
+                "{dir} has no {name} side: build it with `ab build`"
+            ))
+        })
+    };
+    let before = of(SIDES[0])?;
+    of(SIDES[1])?;
+    for planned in &before.bundle.sides {
+        of(planned)?;
+    }
+    for (side, manifest) in held {
+        let rebuilds = SIDES[usize::from(side.ends_with(SIDES[1]))];
+        let why = if manifest.side != *side {
+            format!("holds the {} side", manifest.side)
+        } else if manifest.bundle != before.bundle || !before.bundle.sides.contains(&manifest.side)
+        {
+            "is no part of the bundle before is from".to_owned()
+        } else if manifest.commit != of(rebuilds)?.commit {
+            format!("isn't built from {rebuilds}'s commit")
+        } else {
+            continue;
+        };
+        let dir = dir.display();
+        return Err(Error::Failed(format!(
+            "{dir} isn't one whole bundle: {side} {why}"
+        )));
+    }
+    Ok(())
+}
+
+/// Every side of the bundle at `dir`, in build order, each copied into the run's own directory
+/// `work`.
 ///
 /// # Errors
 ///
-/// `before` or `after` is missing, or a side fails its MD5SUMS or has no manifest or `bench:` block.
+/// A side fails its MD5SUMS or has no manifest or `bench:` block, or the sides there aren't every
+/// one a single build made.
 pub fn open(dir: &Path, work: &Path) -> Result<Vec<Target>, Error> {
-    if let Some(missing) = SIDES.iter().find(|side| !dir.join(side).is_dir()) {
-        return Err(Error::NotFound(format!(
-            "{} has no {missing} side: build one with `ab build`",
-            dir.display()
-        )));
+    let mut held = Vec::new();
+    for side in all_sides().filter(|side| dir.join(side).is_dir()) {
+        let manifest = checked(&dir.join(side)).map_err(|why| Error::Failed(why).context(side))?;
+        held.push((side, manifest));
     }
-    all_sides()
-        .map(|side| (side, dir.join(side)))
-        .filter(|(_, path)| path.is_dir())
-        .map(|(side, path)| Target::open(side, &path, work).map_err(|why| why.context(side)))
+    whole(dir, &held)?;
+    held.into_iter()
+        .map(|(side, manifest)| {
+            let root = place(work, side, &[(&dir.join(side), "")])?;
+            let block = block::load(&root)
+                .and_then(|found| found.ok_or_else(|| "no bench: block".to_owned()))
+                .map_err(|why| Error::Failed(why).context(side))?;
+            Ok(Target {
+                side: side.to_owned(),
+                block,
+                revision: manifest.commit.chars().take(12).collect(),
+                manifest: Some(manifest),
+                root,
+            })
+        })
         .collect()
 }

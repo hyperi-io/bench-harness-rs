@@ -1,5 +1,11 @@
 # Running it
 
+Install `gungraun-runner` at the version of `gungraun` in your `Cargo.lock`. A bench refuses any other version.
+
+```sh
+cargo install --locked gungraun-runner --version "$(cargo pkgid gungraun | cut -d@ -f2)"
+```
+
 Run a bench with `cargo bench --bench instr -- --default-tool=perf`, inside `taskset -c <cpus>` to pick the CPUs. An arm with worker threads needs two physical cores left after the cut to one logical CPU a core.
 
 It runs on Linux only, because it reads affinity, `/proc`, `/sys` and perf events.
@@ -16,7 +22,7 @@ It runs on Linux only, because it reads affinity, `/proc`, `/sys` and perf event
 
 With no `BENCH_FIXTURES`, the corpus is a `corpus` directory beside the executable, else the checkout under cargo. With no `BENCH_HARNESS_MEM_MB`, the slice cap is a quarter of the cgroup's `memory.max`, else of `MemAvailable`. With `BENCH_ROWS_FILE` set, a run that can't pin or read `/proc/stat` fails. Rows from a `BENCH_N` run are marked, and are never a gate result.
 
-`cargo bench-harness` reads two more. It builds in a new directory under `TMPDIR`, `/tmp` by default, and removes that directory when it ends. Set `TMPDIR` to a disk with room for a few release builds where `/tmp` is small or can't run programs. `BENCH_HARNESS_LOCK` is the file every run on the host takes turns on, `/run/lock/bench-harness.lock` by default.
+`cargo bench-harness` installs its own runner, and reads two more variables. It builds in new directories under `TMPDIR`, `/tmp` by default, runs each side from a copy there, and removes them when it ends. Set `TMPDIR` to a disk with room for a few release builds where `/tmp` is small or can't run programs. `BENCH_HARNESS_LOCK` is the file every run on the host takes turns on, `/run/lock/bench-harness.lock` by default.
 
 Under glibc malloc the counted process runs with `glibc.malloc.tcache_count=4096` and checks it did. `Allocator::Glibc { tcache }` sets another count.
 
@@ -26,10 +32,12 @@ A desktop is rarely quiet enough to time on. Build here, then copy the bundle an
 
 ```sh
 cargo bench-harness ab build --before main --out target/bundle
-rsync -a target/bundle ~/.cargo/bin/cargo-bench-harness quiet:bench/
+rsync -a --delete --exclude=/bundle/runs target/bundle ~/.cargo/bin/cargo-bench-harness quiet:bench/
 ssh quiet bench/cargo-bench-harness ab run bench/bundle
 rsync -a quiet:bench/bundle/runs target/bundle/
 ```
+
+`--delete` takes away the sides of the last bundle you copied, because a bundle with sides of two builds doesn't open. The runs on the host stay.
 
 The host needs `perf` and the same CPU architecture, and no Rust.
 

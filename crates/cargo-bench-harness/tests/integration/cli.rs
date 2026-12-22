@@ -11,6 +11,7 @@
 //! leaves the next one free to run, and a signal ends the build.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -130,7 +131,8 @@ fn a_failed_build_never_stops_the_next_one() {
     fs::remove_file(repo.join("broken")).unwrap();
     // The stand-in source prints no arm, which only a run that got past the build says.
     let measured = json_of(&exploratory());
-    assert_eq!(measured["message"], "the two sides list no arm in common");
+    let want = "before/rows: it printed no BENCH_ROW line";
+    assert_eq!(measured["message"], want);
 }
 
 /// SIGTERM during a build kills what the build started, a source's command and cargo alike, and
@@ -197,17 +199,18 @@ fn a_gungraun_build_never_bakes_in_the_build_hosts_runner() {
         .unwrap();
     assert_eq!(succeeded(&out)["sides"].as_array().map(Vec::len), Some(2));
     for side in open::open(&scratch.join("bundle"), &scratch.join("work")).unwrap() {
-        let baked = fs::read_to_string(&side.bins["app"]).unwrap();
+        let baked = fs::read_to_string(side.root.join("bin/app")).unwrap();
         assert_eq!(baked, "unset", "{}", side.side);
-        assert!(side.runner.is_file(), "{}", side.side);
+        let runner = side.root.join("runner/gungraun-runner");
+        assert!(runner.is_file(), "{}", side.side);
         let version = side.manifest.and_then(|manifest| manifest.gungraun);
         assert_eq!(version.map(|v| v.to_string()).as_deref(), Some("0.20.1"));
     }
 }
 
 /// `--out` holding anything this command didn't make is a conflict, exit 5, `--force` or not, and
-/// stays as it was: a project's own directory, a file beside a bundle, and a side changed since it
-/// was built.
+/// stays as it was: a project's own directory, a file beside a bundle, a side changed since it was
+/// built, and a link or a special file at any depth.
 #[test]
 fn an_out_this_command_did_not_make_is_never_touched() {
     let scratch = Scratch::new("cli-foreign-out");
@@ -246,6 +249,29 @@ fn an_out_this_command_did_not_make_is_never_touched() {
     holds("../bundle", "holds after");
     let kept = fs::read_to_string(bundle.join("after/notes.txt")).unwrap();
     assert_eq!(kept, "keep me");
+    fs::remove_file(bundle.join("after/notes.txt")).unwrap();
+    let nested = bundle.join("after/cmd/rows/link");
+    for leads_to in ["rows", "nowhere", "../../../before"] {
+        symlink(leads_to, &nested).unwrap();
+        holds("../bundle", "holds after");
+        fs::remove_file(&nested).unwrap();
+    }
+    let made = Command::new("mkfifo").arg(&nested).status().unwrap();
+    assert!(made.success());
+    holds("../bundle", "holds after");
+    fs::remove_file(&nested).unwrap();
+    let elsewhere = scratch.join("elsewhere");
+    for name in ["after", "runs"] {
+        let path = bundle.join(name);
+        fs::rename(&path, &elsewhere)
+            .or_else(|_| fs::create_dir_all(&elsewhere))
+            .unwrap();
+        symlink(&elsewhere, &path).unwrap();
+        holds("../bundle", &format!("holds {name}"));
+        assert!(path.is_symlink(), "{name}");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir_all(&elsewhere).unwrap();
+    }
 }
 
 /// Another bundle in `--out` is a conflict until `--force`, which keeps the runs measured from it.
@@ -292,6 +318,20 @@ fn a_dry_run_builds_nothing_and_no_repository_fails() {
     assert_eq!(plan["sides"][0]["commit"], head.as_str());
     assert_eq!(plan["sides"][1]["rev"], "worktree");
     assert!(!scratch.join("bundle").exists());
+    // The parent of a link is the parent of what it leads to, as every other program has it.
+    fs::create_dir_all(scratch.join("real/deep")).unwrap();
+    symlink("real/deep", scratch.join("link")).unwrap();
+    let out = |given: &str| {
+        let args = ["ab", "build", "--before", "HEAD", "-n", "--out", given];
+        succeeded(&binary(&repo, &args).output().unwrap())["out"].clone()
+    };
+    for (given, want) in [
+        ("../link/../b", "real/b"),
+        ("../gone/../b", "b"),
+        ("../link/b", "link/b"),
+    ] {
+        assert_eq!(out(given), scratch.join(want).to_str().unwrap(), "{given}");
+    }
     let outside = scratch.join("not-a-repo");
     fs::create_dir_all(&outside).unwrap();
     let failed = ab_build(&outside, &[])
@@ -337,10 +377,10 @@ fn a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere() {
     let harness = manifest.harness.as_ref().map(ToString::to_string);
     assert_eq!(harness.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(manifest.proof_error, None);
-    let proof = after.proof.as_ref().expect("a proof bench");
+    let proof = after.proof().expect("a proof bench");
     for (what, bench) in [
         ("bench", after.bench("own-proof")),
-        ("proof", after.gungraun(proof, "proof")),
+        ("proof", after.gungraun(&proof, "proof")),
     ] {
         let (mut command, _) = bench.unwrap();
         command

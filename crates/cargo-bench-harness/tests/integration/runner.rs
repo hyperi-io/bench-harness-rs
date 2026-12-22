@@ -9,8 +9,9 @@
 //! The runner install, locked and keyed by version, and the real `cargo`'s own output read.
 
 use std::fs;
+use std::process::Command;
 
-use cargo_bench_harness::cargo::Version;
+use cargo_bench_harness::cargo::{Bench, Version};
 use cargo_bench_harness::runner::{RUNNER, install, runner_path};
 
 use crate::common::{Scratch, fake_cargo, script, tools, write};
@@ -48,7 +49,7 @@ fn a_runner_installs_once_a_version_and_is_copied() {
         let calls = fs::read_to_string(control.join("calls")).unwrap_or_default();
         let root = cargo_home.join(RUNNER).join("0.20.1");
         let want = format!(
-            "install gungraun-runner --version 0.20.1 --locked --root {}",
+            "install gungraun-runner --version 0.20.1 --locked --force --root {}",
             root.display()
         );
         assert_eq!(
@@ -63,28 +64,44 @@ fn a_runner_installs_once_a_version_and_is_copied() {
     }
 }
 
-/// The real `cargo` builds an example where it's told and names the executable.
+/// The real `cargo` builds an example or a bench where it's told, and of a bench and a program of
+/// one name the bench is the one run. An example locks to the lockfile when the tree has one.
 #[test]
-fn an_example_is_built_by_the_real_cargo() {
+fn an_example_and_a_bench_are_built_by_the_real_cargo() {
     let scratch = Scratch::new("real-example");
     let tree = scratch.join("tree");
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                    [[bench]]\nname = \"demo\"\nharness = false\n";
     write(
         &tree,
         &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            ("src/lib.rs", ""),
+            ("Cargo.toml", manifest),
+            ("src/main.rs", "fn main() { print!(\"program\"); }\n"),
+            ("benches/demo.rs", "fn main() { print!(\"bench\"); }\n"),
             ("examples/instr_demo.rs", "fn main() {}\n"),
         ],
     );
     let (tools, target) = (tools(None, &scratch.join("h")), scratch.join("target"));
     let cargo = tools.cargo_in(&tree, Some(&target));
-    let exe = cargo
-        .example_build(Some("demo"), "instr_demo", None)
-        .expect("an example");
+    let example = || cargo.example_build(Some("demo"), "instr_demo", None);
+    let exe = example().expect("an example");
     assert!(exe.is_file(), "{}", exe.display());
     assert!(exe.starts_with(&target), "{}", exe.display());
     assert!(!tree.join("target").exists());
+    let bench = Bench {
+        package: "demo",
+        target: "demo",
+        profile: "bench",
+        features: &[],
+    };
+    // The build above wrote the lockfile this one locks to.
+    let exe = cargo.bench_build(bench).expect("a bench");
+    let ran = Command::new(exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "bench");
+    write(
+        &tree,
+        &[("Cargo.toml", &manifest.replace("0.1.0", "0.2.0"))],
+    );
+    let why = example().expect_err("a stale lockfile").to_string();
+    assert!(why.contains("--locked"), "{why}");
 }

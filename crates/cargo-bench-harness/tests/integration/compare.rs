@@ -27,8 +27,9 @@ type Given<'a> = (&'a str, &'a [f64], Value);
 fn read(id: &str, value: f64, extra: &Value) -> Arm {
     let mut row = json!({
         "id": id, "unit": "record", "n": 1000, "b": 1, "workload": "W1", "resettable": true,
-        "tool": "gungraun", "build_class": "bench", "fingerprint": "fp", "expect": 7,
-        "state_digest": "s", "end_state_digest": "e", "warm_count": 10,
+        "tool": "gungraun", "build_class": "bench", "fingerprint": "fp", "count": 1000,
+        "expect": 7, "digest_checked": true, "state_digest": "s", "end_state_digest": "e",
+        "warm_count": 10,
         "host": {"hostname": "h", "cpu_model": "m", "kernel": "k"},
         "cpus": [{"cpu": 0, "sibling_cpu": 1, "interval_ticks": 500, "sibling_busy_ticks": 5}],
         "metric": null, "value": value,
@@ -152,6 +153,16 @@ fn owned(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 const SAME: [f64; 2] = [1000.0, 1000.0];
+
+/// A side's `W1/control`, its reads and its fields, `None` for a side without it.
+type Beside<'a> = Option<(&'a [f64], &'a Value)>;
+
+/// `W1/a` read as `values`, and `control` beside it.
+fn beside<'a>(values: &'a [f64], control: Beside<'a>) -> Vec<Given<'a>> {
+    let control = control.map(|(reads, extra)| ("W1/control", reads, extra.clone()));
+    let own = ("W1/a", values, json!({}));
+    std::iter::once(own).chain(control).collect()
+}
 
 #[test]
 fn an_arm_is_judged_on_what_both_sides_report() {
@@ -587,6 +598,136 @@ fn an_unconfirmed_run_and_a_moved_control_leave_nothing_judged() {
         let text = table(&outcome.rows);
         assert!(text.contains(&format!("| W1/a | {want} |")), "{text}");
         assert!(text.contains("no verdict here gates a change"), "{text}");
+    }
+}
+
+/// A win stands only beside a control that's the same arm on both sides, by its flag or by the
+/// block's `control_arm`, and whose own row settles inside its floor.
+#[test]
+fn a_control_is_trusted_or_nothing_is_judged() {
+    let (is, isnt) = (json!({"control": true}), json!({}));
+    let unpinned = json!({"control": true, "cpus": []});
+    let spread: &[f64] = &[1000.0, 1020.0];
+    let (flagged, plain): (Beside<'_>, Beside<'_>) = (Some((&SAME, &is)), Some((&SAME, &isnt)));
+    let (neither, both) = ([""; 2], ["W1/control"; 2]);
+    let on_before = "W1/control is a control on before alone";
+    let on_after = "W1/control is a control on after alone";
+    // The control on each side, each block's `control_arm`, and why nothing is judged.
+    let cases = [
+        (flagged, flagged, neither, ""),
+        (plain, plain, both, ""),
+        // Its inventory names it on one side and the block on the other.
+        (flagged, plain, ["", "W1/control"], ""),
+        // No arm is a control, which a note says.
+        (plain, plain, neither, ""),
+        (flagged, plain, neither, on_before),
+        (flagged, None, neither, on_before),
+        (plain, flagged, neither, on_after),
+        (None, flagged, neither, on_after),
+        (plain, plain, ["W1/control", ""], on_before),
+        (
+            plain,
+            plain,
+            ["W1/control", "W1/a"],
+            "W1/a is a control on after alone",
+        ),
+        (
+            flagged,
+            Some((&SAME[..1], &is)),
+            neither,
+            "control W1/control has no change: failed: 1 of 2 reads on after",
+        ),
+        (
+            flagged,
+            Some((spread, &is)),
+            neither,
+            "control W1/control has no change: inconclusive (halves split, rerun)",
+        ),
+        (
+            flagged,
+            Some((&SAME, &unpinned)),
+            neither,
+            "control W1/control has no change: inconclusive (no pinned CPU recorded on after)",
+        ),
+        (
+            Some((spread, &is)),
+            Some((spread, &is)),
+            neither,
+            "control W1/control is unsettled pass (a floor of 1.980% is over 1%)",
+        ),
+    ];
+    for (before, after, control_arms, why) in cases {
+        let mut run = Run::new(&beside(&SAME, before), &beside(&[900.0; 2], after));
+        run.ctx.control_arms = control_arms.map(str::to_owned);
+        let outcome = run.compare();
+        let want = if why.is_empty() {
+            "pass, win unproven (no build floor)".to_owned()
+        } else {
+            assert_eq!(outcome.warnings, [format!("no row is judged, {why}")]);
+            format!("inconclusive ({why})")
+        };
+        assert_eq!(outcome.rows[0].outcome(), want);
+    }
+    // One side alone has all of the second workload, so its control has nothing to vouch for.
+    let before = beside(&SAME, flagged);
+    let mut after = beside(&[900.0; 2], flagged);
+    for (id, control) in [("W2/a", false), ("W2/control", true)] {
+        after.push((id, &SAME, json!({"workload": "W2", "control": control})));
+    }
+    let outcome = Run::new(&before, &after).compare();
+    let want = [
+        ("W1/a", "pass, win unproven (no build floor)"),
+        ("W1/control", "pass"),
+        ("W2/a", "no verdict"),
+        ("W2/control", "no verdict"),
+    ];
+    assert_eq!(outcomes(&outcome), owned(&want));
+}
+
+/// A recheck confirms a win only with a control of its own to trust, whole reads, and a spread and
+/// halves of its own that settle.
+#[test]
+fn a_recheck_settles_a_row_by_the_rules_of_the_first_reads() {
+    let is = json!({"control": true});
+    let steady: Beside<'_> = Some((&SAME, &is));
+    let floors = [&[1002.0][..], &[1005.0]].map(|reads| beside(reads, Some((&SAME[..1], &is))));
+    for (before, after, control, want) in [
+        (&SAME[..], &[990.0; 2][..], steady, "win"),
+        (
+            &SAME,
+            &[990.0; 2],
+            Some((&[1050.0; 2], &is)),
+            "inconclusive (recheck: control W1/control moved +5.000%)",
+        ),
+        (
+            &SAME,
+            &[990.0; 2],
+            None,
+            "inconclusive (recheck: W1/control is a control on recheck-before alone)",
+        ),
+        (
+            &SAME,
+            &[990.0],
+            steady,
+            "inconclusive (recheck: 1 of 2 reads on recheck-after)",
+        ),
+        (
+            &[1000.0, 1020.0],
+            &[990.0, 1009.8],
+            steady,
+            "inconclusive (recheck: a floor of 1.980% is over 1%)",
+        ),
+        (
+            &SAME,
+            &[990.0, 996.0],
+            steady,
+            "inconclusive (recheck halves split, rerun)",
+        ),
+    ] {
+        let run = Run::new(&beside(&SAME, steady), &beside(&[993.0; 2], steady))
+            .floors(floors.each_ref().map(Vec::as_slice))
+            .recheck([&beside(before, steady), &beside(after, control)]);
+        assert_eq!(run.compare().rows[0].outcome(), want);
     }
 }
 

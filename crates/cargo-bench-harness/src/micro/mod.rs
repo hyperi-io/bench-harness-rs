@@ -100,7 +100,10 @@ pub fn run_out(command: &mut Command, interrupt: &Interrupt) -> Result<String, E
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let line = shown(command);
-        return Err(Error::Failed(format!("{line} failed:\n{stderr}")));
+        return Err(Error::of_program(
+            format!("{line} failed:\n{stderr}"),
+            &stderr,
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

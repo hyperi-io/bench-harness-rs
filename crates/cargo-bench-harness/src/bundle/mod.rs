@@ -11,7 +11,8 @@
 //! Each revision is extracted in turn into one directory of the run's own, so both build at one path
 //! and differ only in their source, and every build runs `--locked`. A side holds what a run needs
 //! on a host with no checkout: executables, the gungraun-runner its lockfile resolves, the fixtures,
-//! a manifest and MD5SUMS, and [`open`] reads it back.
+//! a manifest and MD5SUMS. Every manifest names the one [`Bundle`] its side is from, and [`open`]
+//! reads back that bundle whole.
 //!
 //! Where the two lockfiles resolve different gungraun versions, the older side builds with an
 //! overlay that moves only the gungraun crates to the newer version. A build floor rebuilds the
@@ -36,7 +37,7 @@ use crate::git::{Git, Snapshot};
 use crate::group::{Interrupt, output_group};
 use crate::runner::{self, BAKED};
 use crate::work::{self, TARGET};
-use sums::{copy_tree, write_sums};
+use sums::{copy, write_sums};
 
 /// The two revisions compared.
 pub const SIDES: [&str; 2] = ["before", "after"];
@@ -155,9 +156,20 @@ pub struct Side {
     pub overlay_to: Option<Version>,
 }
 
+/// The bundle a side belongs to, the same in every side's manifest.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Bundle {
+    /// The one build that made it.
+    pub id: String,
+    /// Every side that build made.
+    pub sides: Vec<String>,
+}
+
 /// What a side was built from, and by what.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Manifest {
+    /// Its bundle.
+    pub bundle: Bundle,
     /// The side.
     pub side: String,
     /// The repo's directory name.
@@ -282,16 +294,6 @@ pub fn plan(tools: &Tools, request: &Request<'_>, work: &Path) -> Result<Vec<Sid
     Ok(sides)
 }
 
-/// Builds a bench and copies its executable to `exe`.
-fn build_bench(cargo: Cargo<'_>, bench: Bench<'_>, exe: &Path) -> Result<(), Error> {
-    let built = cargo.bench_build(bench)?;
-    if let Some(dir) = exe.parent() {
-        fs::create_dir_all(dir).map_err(at(dir))?;
-    }
-    fs::copy(&built, exe).map_err(at(&built))?;
-    Ok(())
-}
-
 /// Runs a command source's build in `tree` with `BENCH_OUT` set to `dest`.
 fn build_command(tools: &Tools, tree: &Path, build: &[String], dest: &Path) -> Result<(), Error> {
     fs::create_dir_all(dest).map_err(at(dest))?;
@@ -317,18 +319,18 @@ fn build_command(tools: &Tools, tree: &Path, build: &[String], dest: &Path) -> R
     Ok(())
 }
 
-/// Builds every bench source of one side into a new directory, `into/<side>`, from its tree in the
-/// run's own directory `work`.
+/// Builds every bench source of one side of `bundle` into a new directory, `into/<side>`, from its
+/// tree in the scratch directory `work`.
 fn build_side(
     tools: &Tools,
     repo: &Path,
-    side: &Side,
+    (bundle, side): (&Bundle, &Side),
     (work, into): (&Path, &Path),
     progress: &dyn Fn(&str),
 ) -> Result<(), Error> {
-    let (tree, target) = (work.join(side.src_dir), work.join(TARGET));
-    if tree.exists() {
-        fs::remove_dir_all(&tree).map_err(at(&tree))?;
+    let (tree, target, out) = (work.join(side.src_dir), work.join(TARGET), work.join("out"));
+    for old in [&tree, &out].into_iter().filter(|old| old.exists()) {
+        fs::remove_dir_all(old).map_err(at(old))?;
     }
     Git::new(&tools.git, repo).extract(&side.commit, &tree)?;
     let cargo = tools.cargo_in(&tree, Some(&target));
@@ -344,6 +346,7 @@ fn build_side(
         }
     }
     let mut manifest = Manifest {
+        bundle: bundle.clone(),
         side: side.name.to_owned(),
         repo: name_of(repo),
         rev: side.rev.clone(),
@@ -397,14 +400,17 @@ fn build_side(
                     features: &flags,
                 };
                 let exe = dest.join("bin").join(source.name());
-                build_bench(cargo, bench, &exe).and_then(|()| {
+                let built = cargo.bench_build(bench);
+                built.and_then(|built| copy(&built, &exe)).and_then(|()| {
                     let features = cargo.features(bench)?;
                     manifest.features.insert(source.name().to_owned(), features);
                     Ok(())
                 })
             }
             Source::Command { name, build, .. } => {
-                build_command(tools, &tree, build, &dest.join("cmd").join(&**name))
+                let out = out.join(&**name);
+                build_command(tools, &tree, build, &out)
+                    .and_then(|()| copy(&out, &dest.join("cmd").join(&**name)))
             }
         }
         .map_err(|why| why.context(source.name()))?;
@@ -427,7 +433,7 @@ fn build_side(
     }
     let fixtures = tree.join(&block.fixtures);
     if !block.fixtures.is_empty() && fixtures.is_dir() {
-        copy_tree(&fixtures, &dest.join("fixtures")).map_err(at(&fixtures))?;
+        copy(&fixtures, &dest.join("fixtures"))?;
     }
     manifest.rustc = Command::new(&tools.rustc)
         .arg("-vV")
@@ -449,7 +455,7 @@ fn build_proof(cargo: Cargo<'_>, lock: &str, profile: &str, dest: &Path) -> Resu
         profile,
         features: &[],
     };
-    build_bench(cargo, bench, &dest.join(PROOF).join(PROOF))
+    copy(&cargo.bench_build(bench)?, &dest.join(PROOF).join(PROOF))
 }
 
 /// Moves the gungraun crates of the tree `cargo` works in to `version`.
@@ -481,7 +487,8 @@ fn apply_overlay(cargo: Cargo<'_>, original: &str, version: &Version) -> Result<
 }
 
 /// Builds both revisions, and the floor and recheck rebuilds asked for, into a new directory
-/// `into`, their trees and cargo's output in the run's own directory `work`. Returns the sides.
+/// `into`, their trees and cargo's output in a scratch directory made here and removed. Returns the
+/// sides.
 ///
 /// # Errors
 ///
@@ -490,7 +497,7 @@ fn apply_overlay(cargo: Cargo<'_>, original: &str, version: &Version) -> Result<
 pub fn build_into(
     tools: &Tools,
     request: &Request<'_>,
-    (work, into): (&Path, &Path),
+    into: &Path,
     progress: &dyn Fn(&str),
 ) -> Result<Vec<Side>, Error> {
     if request.recheck && !request.build_floor {
@@ -498,9 +505,15 @@ pub fn build_into(
             "--recheck needs --build-floor, its label reads that floor".to_owned(),
         ));
     }
+    let scratch = work::fresh()?;
+    let work = scratch.path();
     let sides = plan(tools, request, work)?;
+    let bundle = Bundle {
+        id: format!("{}-{}", jiff::Timestamp::now(), name_of(work)),
+        sides: sides.iter().map(|side| side.name.to_owned()).collect(),
+    };
     for side in &sides {
-        build_side(tools, request.repo, side, (work, into), progress)?;
+        build_side(tools, request.repo, (&bundle, side), (work, into), progress)?;
     }
     Ok(sides)
 }
@@ -515,9 +528,9 @@ pub fn build(
     request: &Request<'_>,
     progress: &dyn Fn(&str),
 ) -> Result<Vec<Side>, Error> {
-    let (work, stage) = (work::fresh()?, work::beside(request.out)?);
+    let stage = work::beside(request.out)?;
     let whole = stage.path().join("bundle");
-    let sides = build_into(tools, request, (work.path(), &whole), progress)?;
+    let sides = build_into(tools, request, &whole, progress)?;
     out::swap(&whole, request.out)?;
     progress(&format!(
         "{} side(s) built into {}",

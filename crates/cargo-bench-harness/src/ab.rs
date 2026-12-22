@@ -28,7 +28,7 @@ use crate::record::Name;
 use crate::run::compare::{self, Context, Outcome, Row};
 use crate::run::output::{self, run_dir};
 use crate::run::proof::{Proof, proof};
-use crate::run::{ColdPlan, Invocations, Reads, read_all, read_log, select};
+use crate::run::{ColdPlan, Invocations, Reads, is_control, read_all, read_log, select};
 use crate::runner::RUNNER;
 use crate::verdict::ABBA;
 
@@ -56,39 +56,47 @@ pub struct Report {
     pub record: Value,
 }
 
-/// What each source's two builds differ in besides their source, and a line for each with both
-/// values. A prebuilt pair has no manifest to read them from.
+/// What each source's two builds differ in besides their source, and a line for each with what one
+/// side has and the other lacks. A prebuilt pair has no manifest to read them from.
 fn build_differences(
     sides: &BTreeMap<String, Target>,
 ) -> (BTreeMap<String, Vec<&'static str>>, Vec<String>) {
-    fn rustc(manifest: &Manifest) -> &str {
-        manifest.rustc.lines().next().unwrap_or("")
-    }
     let (mut shared, mut builds, mut lines) = (Vec::new(), BTreeMap::new(), Vec::new());
     let [Some(before), Some(after)] = SIDES.map(|side| sides.get(side)?.manifest.as_ref()) else {
         return (builds, lines);
     };
-    for (name, old, new) in [
-        ("rustc", rustc(before), rustc(after)),
-        ("RUSTFLAGS", &before.rustflags, &after.rustflags),
-        ("profile", &before.profile, &after.profile),
-    ] {
+    // Each side's lines the other side lacks.
+    let mut differ = |name: &str, [old, new]: [BTreeSet<&str>; 2]| {
+        let only = |one: &BTreeSet<&str>, other| {
+            let only: Vec<&str> = one.difference(other).copied().collect();
+            only.join("; ")
+        };
         if old != new {
+            let (old, new) = (only(&old, &new), only(&new, &old));
             lines.push(format!("{name}: before {old:?}, after {new:?}"));
+        }
+        old != new
+    };
+    let version = |side: &Manifest| side.gungraun.as_ref().map_or_default(ToString::to_string);
+    let facts: [(&str, fn(&Manifest) -> String); 4] = [
+        ("rustc", |side| side.rustc.clone()),
+        ("RUSTFLAGS", |side| side.rustflags.clone()),
+        ("profile", |side| side.profile.clone()),
+        ("gungraun", version),
+    ];
+    for (name, fact) in facts {
+        let texts = [before, after].map(fact);
+        if differ(name, texts.each_ref().map(|text| text.lines().collect())) {
             shared.push(name);
         }
     }
-    let none = BTreeSet::new();
-    let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
-        let only: Vec<&str> = one.difference(other).map(String::as_str).collect();
-        only.join("; ")
-    };
     for source in &sides[SIDES[1]].block.sources {
         let (name, mut facts) = (source.name(), shared.clone());
-        let [old, new] = [before, after].map(|side| side.features.get(name).unwrap_or(&none));
-        if old != new {
-            let (old, new) = (only(old, new), only(new, old));
-            lines.push(format!("{name} features: before {old:?}, after {new:?}"));
+        let resolved = [before, after].map(|side| {
+            let found = side.features.get(name).into_iter().flatten();
+            found.map(String::as_str).collect()
+        });
+        if differ(&format!("{name} features"), resolved) {
             facts.push("features");
         }
         builds.insert(name.to_owned(), facts);
@@ -101,8 +109,8 @@ fn build_differences(
 ///
 /// # Errors
 ///
-/// The host lock is held, a run fails, the sides have no shown arm in common, neither has the
-/// block's `control_arm`, or a signal arrives.
+/// The host lock is held, a run fails, the sides have no shown arm in common, a block's
+/// `control_arm` names no arm and no inventory has a control, or a signal arrives.
 pub fn measure(
     targets: Vec<Target>,
     out: &Path,
@@ -136,13 +144,19 @@ pub fn measure(
     let reads = read_all(&sides, &order, turns, &mut plan, pattern, &mut log)?;
     let proof = proof(&after, &mut log)?;
     let arms = compare::arms(&reads);
-    let control_arm = after.block.control_arm.clone();
-    if !control_arm.is_empty() && !arms.contains_key(&control_arm) {
-        return Err(Error::Failed(format!(
-            "the bench: block's control_arm {control_arm:?} names no arm of either side"
-        )));
+    let control_arms = SIDES.map(|side| sides[side].block.control_arm.clone());
+    let unlisted = |id: &&String| !id.is_empty() && !arms.contains_key(*id);
+    let unlisted = control_arms
+        .iter()
+        .find(unlisted)
+        .map(|id| format!("the bench: block's control_arm {id:?} names no arm of either side"));
+    // The inventory's own controls check for drift without it, and nothing does where it has none.
+    if let Some(why) = &unlisted
+        && !arms.iter().any(|(id, arm)| is_control(id, arm, ""))
+    {
+        return Err(Error::Failed(why.clone()));
     }
-    let selection = select(&arms, pattern, &control_arm);
+    let selection = select(&arms, pattern, &control_arms[1]);
     let mut shown = selection.shown.iter();
     if !shown.any(|id| compare::in_common(&reads, id)) {
         return Err(Error::Failed(pattern.map_or_else(
@@ -154,7 +168,7 @@ pub fn measure(
     let ctx = Context {
         floors,
         blocks: how.blocks,
-        control_arm,
+        control_arms,
         builds,
     };
     let judge = |recheck: Option<&Reads>, plan: &ColdPlan| {
@@ -170,11 +184,13 @@ pub fn measure(
         recheck = read_all(&sides, &order, turns, &mut plan, pattern, &mut log)?;
         outcome = judge(Some(&recheck), &plan);
     }
-    outcome.warnings.extend(differences);
+    outcome
+        .warnings
+        .extend(unlisted.into_iter().chain(differences));
     let host = session.close();
     let revisions: BTreeMap<String, String> = sides
         .iter()
-        .map(|(side, target)| (side.clone(), target.revision()))
+        .map(|(side, target)| (side.clone(), target.revision.clone()))
         .collect();
     let mut log_reads = read_log(&reads, &revisions);
     log_reads.extend(read_log(&recheck, &revisions));
@@ -243,7 +259,7 @@ pub struct Prebuilt {
     pub proof: Option<PathBuf>,
     /// The bench target's name, the source its rows come from.
     pub source: FileName,
-    /// The repo the pair was built from, its workspace root.
+    /// The repo the pair was built from, whose `bench:` block it reads.
     pub repo: PathBuf,
 }
 
@@ -252,7 +268,7 @@ impl Prebuilt {
     ///
     /// # Errors
     ///
-    /// No runner, a `bench:` block that doesn't parse, or fixtures that can't be copied.
+    /// No runner, a `bench:` block that doesn't parse, or a file that can't be copied.
     pub fn targets(&self, work: &Path) -> Result<Vec<Target>, Error> {
         let on_path = || {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -284,21 +300,21 @@ impl Prebuilt {
                 default_features: true,
             }],
         };
+        let bin = format!("bin/{}", &*self.source);
         SIDES
             .into_iter()
             .zip([&self.exe, &self.against])
             .map(|(side, exe)| {
-                let (home, fixtures) = place(work, side, fixtures.as_deref())?;
+                // As a bundle side has them.
+                let mut files = vec![(&**exe, &*bin), (&runner, "runner/gungraun-runner")];
+                files.extend(self.proof.as_deref().map(|proof| (proof, "proof/proof")));
+                files.extend(fixtures.as_deref().map(|dir| (dir, "fixtures")));
                 Ok(Target {
                     side: side.to_owned(),
                     block: block.clone(),
                     manifest: None,
-                    bins: BTreeMap::from([(self.source.to_string(), exe.clone())]),
-                    proof: self.proof.clone(),
-                    runner: runner.clone(),
-                    fixtures,
-                    root: self.repo.clone(),
-                    home,
+                    revision: exe.display().to_string(),
+                    root: place(work, side, &files)?,
                 })
             })
             .collect()

@@ -114,6 +114,26 @@ fn a_count_reads_as_bench_optimised_reads_it() {
     for (events, times, want) in cases {
         assert_eq!(read(events, &one.repeat(times)), Err(want.to_owned()));
     }
+    // A run is pinned to `cpu_core`, so its count never comes from the other core type alone.
+    let atom = "900,,cpu_atom/instructions/u,9,100.00,,\n";
+    let uncounted = "perf gave no instructions:u count:";
+    for (lines, want) in [
+        (
+            "<not counted>,,cpu_core/instructions/u,0,0.00,,\n",
+            uncounted,
+        ),
+        ("0,,cpu_core/instructions/u,9,100.00,,\n", uncounted),
+        ("<not counted>,,instructions:u,0,0.00,,\n", uncounted),
+        (
+            "5,,instructions:u,9,nan,,\n",
+            "perf printed a share that isn't a number:",
+        ),
+    ] {
+        for lines in [lines.to_owned(), format!("{lines}{atom}")] {
+            let got = read(&["instructions:u"], &lines);
+            assert_eq!(got, Err(want.to_owned()), "{lines}");
+        }
+    }
 }
 
 /// N is sized from the same timed runs to the same value, the runs asked for in the same order,
@@ -276,7 +296,15 @@ fn micro_count_counts_each_n_in_one_session() {
     let faked = |how| bench.run(&here, &four, &[("FAKE_PERF", how)]);
     let timing = ["ab", "x", "--exe", exe, "--elapsed"];
     let shared = bench.run(&here, &timing, &[("HYPERI_AI_BENCH_CPU", &bench.pin)]);
+    let past = "10000000000000000000";
+    let long = ["ab", "x", "--exe", exe, "--n", past, "--pin", &bench.pin];
     let cases = [
+        (
+            "a slope whose 2N is past 64 bits",
+            bench.run(&here, &long, &[]),
+            2,
+            "a slope needs 10 to 9223372036854775807",
+        ),
         ("held", held, 5, "conflict"),
         ("denied", faked("denied"), 4, "perf_event_paranoid"),
         (
@@ -306,7 +334,7 @@ fn micro_count_counts_each_n_in_one_session() {
 fn micro_ab_reads_two_builds_in_abba_blocks_and_one_build_raw() {
     let bench = Bench::new("micro-ab");
     let here = bench.scratch.join(".");
-    let [a, b] = [("a", "fast:10:1000"), ("b", "fast:12:1000")]
+    let [a, b] = [("a", "fast:10:1000"), ("candidate", "fast:12:1000")]
         .map(|(name, slopes)| example(&bench.scratch.join(name), slopes));
     let (a, b) = (a.to_str().unwrap(), b.to_str().unwrap());
     let common = [
@@ -327,12 +355,17 @@ fn micro_ab_reads_two_builds_in_abba_blocks_and_one_build_raw() {
         arm["reread"],
         json!({"n": 2000, "slope": 10.0, "agrees": true})
     );
-    let order: String = bench
-        .logged()
-        .iter()
-        .map(|line| if line.starts_with(a) { 'A' } else { 'B' })
-        .collect();
+    assert_eq!(done["builds"], json!([a, b]));
+    // Each ran from a copy in the run's own directory, at paths of one length.
+    let tmp = temporary(&bench.scratch.join("lock"));
+    let logged = bench.logged();
+    let copy_of = |line: &String| {
+        let exe = Path::new(line.split(' ').next().unwrap());
+        assert!(exe.starts_with(&tmp), "{line}");
+        exe.file_name().unwrap().to_str().unwrap().to_owned()
+    };
     // A slope reads M then N.
+    let order: String = logged.iter().map(copy_of).collect();
     assert_eq!(order, "AABBBBAA".repeat(2) + "AA");
     let raw = [&common[..], &["--repeats", "3", "--raw"]].concat();
     let done = succeeded(&bench.run(&here, &raw, &[]));

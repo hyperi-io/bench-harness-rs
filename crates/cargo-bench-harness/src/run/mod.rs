@@ -126,10 +126,9 @@ impl<'a> Invocations<'a> {
             return fs::read_to_string(&out).map_err(at(&out));
         }
         let stderr = fs::read(&err).unwrap_or_default();
-        Err(Error::Failed(format!(
-            "{side}/{source}: {status}\n{}",
-            tail(&String::from_utf8_lossy(&stderr), 2000)
-        )))
+        let stderr = String::from_utf8_lossy(&stderr);
+        let why = format!("{side}/{source}: {status}\n{}", tail(&stderr, 2000));
+        Err(Error::of_program(why, &stderr))
     }
 }
 
@@ -320,7 +319,7 @@ pub fn run_side(
                 .command(name, argv)
                 .map_err(|why| why.context(&context))?;
             let stdout = log.run(&target.side, name, None, &mut command)?;
-            measured(name, &stdout).map_err(failed)?
+            measured(name, stdout).map_err(failed)?
         } else {
             read_bench(target, name, plan, pattern, log)?
         };

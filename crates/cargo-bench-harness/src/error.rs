@@ -53,6 +53,17 @@ impl Error {
         Self::Failed(why.to_string())
     }
 
+    /// A measured program's failure, for want of permission where its `stderr` names the setting that
+    /// stops perf counting.
+    #[must_use]
+    pub fn of_program(why: String, stderr: &str) -> Self {
+        if stderr.contains("perf_event_paranoid") {
+            Self::Permission(why)
+        } else {
+            Self::Failed(why)
+        }
+    }
+
     /// The name `-o json` reports it under.
     #[must_use]
     pub const fn error_type(&self) -> &'static str {
