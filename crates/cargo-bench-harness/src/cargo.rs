@@ -195,6 +195,20 @@ impl Cargo<'_> {
         self.build(&args, bench.target)
     }
 
+    /// Every package `bench` resolves, each as its library's name and the features it builds with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cargo::run`].
+    pub fn features(&self, bench: Bench<'_>) -> Result<BTreeSet<String>, Error> {
+        let mut args = vec!["tree", "-p", bench.package];
+        args.extend(bench.features.iter().map(String::as_str));
+        args.extend(["--locked", "--prefix", "none", "--format", "{lib} {f}"]);
+        let tree = self.run(&args)?;
+        let packages = tree.lines().map(|line| line.trim_end_matches(" (*)"));
+        Ok(packages.map(str::to_owned).collect())
+    }
+
     /// Builds example `name` under the release profile and returns its executable.
     ///
     /// # Errors

@@ -59,8 +59,9 @@ pub fn verdict_line(row: &Row) -> Value {
         "build_floor": row.floors.and_then(|floors| floors.build),
         "control_id": control.map(|control| &control.id),
         "control_delta_pct": control.and_then(|control| control.change),
-        "exploratory": true, "verdict": row.verdict.as_ref().map(Verdict::to_string),
-        "win": row.failed.is_none() && row.verdict.as_ref().is_some_and(Verdict::is_win),
+        "exploratory": true, "verdict": row.verdict_text(),
+        "win": row.failed.is_none() && row.builds.is_empty()
+            && row.verdict.as_ref().is_some_and(Verdict::is_win),
         "notes": row.notes, "failed": row.failed,
     })
 }

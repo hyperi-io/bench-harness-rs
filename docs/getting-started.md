@@ -254,6 +254,8 @@ A run reads the two sides in pairs, and the verdict comes from every pair, never
 | `incomparable` | did different work | Compare sides with the same bench |
 | `failed` | a required arm or a read is missing | Put it back |
 
+A verdict ending `(rustc differs, owner's disposition)` compares two sides that were built differently, so you decide if your change explains it. The same goes for `RUSTFLAGS`, the profile's name and the features each package builds with, and a warning gives both values. The settings inside a profile and the flags in `.cargo/config.toml` aren't compared, so keep them the same on both sides.
+
 Under the table a line says the run is exploratory. Its noise floor comes from its own reads, so use a verdict to decide what to keep, and don't fail a CI build on one.
 
 ### Exit codes

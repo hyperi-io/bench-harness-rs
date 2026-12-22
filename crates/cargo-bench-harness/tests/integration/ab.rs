@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cargo_bench_harness::bundle::MANIFEST;
+use cargo_bench_harness::bundle::sums::write_sums;
 use serde_json::{Value, json};
 
 use crate::common::{
@@ -234,6 +236,60 @@ fn every_side_reads_its_fixtures_at_a_path_of_one_length() {
     let tmp = temporary(&scratch.join("lock"));
     assert!(paths.iter().all(|path| Path::new(path).starts_with(&tmp)));
     assert_eq!(names(&tmp), Vec::<String>::new());
+}
+
+/// What a bundle's manifests say built its sides differently is named on each judged row, with both
+/// values in a warning. A manifest that says nothing of what it resolves can't be read.
+#[test]
+fn a_bundle_names_what_built_its_sides_differently() {
+    let scratch = Scratch::new("ab-builds");
+    let repo = init_repo(&scratch.join("repo"));
+    let row = json!({"id": "W1/a", "tool": "perf", "build_class": "release", "n": 1, "b": 1,
+                     "unit": "record", "metric": "instructions:u", "value": 5.0});
+    let block = command_block(&format!("echo 'BENCH_ROW {row}' > \"$BENCH_OUT/rows\""));
+    side_commit(&repo, "one", Some(&block));
+    let (lock, out) = (scratch.join("lock"), scratch.join("bundle"));
+    let dir = out.to_str().unwrap();
+    let build = [
+        "ab", "build", "--before", "HEAD", "--after", "HEAD", "--out", dir,
+    ];
+    let mut build = binary(&repo, &lock, &build);
+    succeeded(&build.env_remove("RUSTFLAGS").output().unwrap());
+    let after = out.join("after");
+    let original = fs::read(after.join(MANIFEST)).unwrap();
+    let measured = |change: &Value| {
+        let manifest = merged(serde_json::from_slice(&original).unwrap(), change);
+        fs::write(after.join(MANIFEST), manifest.to_string()).unwrap();
+        write_sums(&after).unwrap();
+        let args = ["ab", "run", dir, "--blocks", "1", "--no-host-check"];
+        binary(&repo, &lock, &args).output().unwrap()
+    };
+    let unchecked = "unsettled pass (no committed digest on either side)";
+    let native = json!({"rustflags": "-Ctarget-cpu=native", "profile": "bench"});
+    for (change, label, warnings) in [
+        (json!({}), "", &[][..]),
+        (
+            json!({"features": {"rows": ["serde std", "zmij "]}}),
+            " (features differ, owner's disposition)",
+            &["rows features: before \"\", after \"serde std; zmij \""],
+        ),
+        (
+            native,
+            " (RUSTFLAGS and profile differ, owner's disposition)",
+            &[
+                "RUSTFLAGS: before \"\", after \"-Ctarget-cpu=native\"",
+                "profile: before \"release\", after \"bench\"",
+            ],
+        ),
+    ] {
+        let report = succeeded(&measured(&change));
+        let want = format!("{unchecked}{label}");
+        assert_eq!(column(&report, "verdict"), owned(&[("W1/a", &want)]));
+        assert_eq!(report["run"]["warnings"], json!(warnings));
+    }
+    let failure = json_of(&measured(&json!({"features": null})));
+    let message = &failure["message"];
+    assert_eq!(message, "after: no readable manifest.json");
 }
 
 /// A prebuilt pair, `--exe` the base and `--against` the head as `w_ab.py` takes them, reads

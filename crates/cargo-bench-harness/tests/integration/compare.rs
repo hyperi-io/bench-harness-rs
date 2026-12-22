@@ -31,16 +31,18 @@ fn read(id: &str, value: f64, extra: &Value) -> Arm {
         "state_digest": "s", "end_state_digest": "e", "warm_count": 10,
         "host": {"hostname": "h", "cpu_model": "m", "kernel": "k"},
         "cpus": [{"cpu": 0, "sibling_cpu": 1, "interval_ticks": 500, "sibling_busy_ticks": 5}],
+        "metric": null, "value": value,
     });
     for (key, value) in extra.as_object().unwrap() {
         row[key.as_str()] = value.clone();
     }
+    let measured = || serde_json::from_value(row.clone()).expect("a result row");
     Arm {
         source: "instr".to_owned(),
+        measured: row["metric"].is_string().then(measured),
         declared: Some(serde_json::from_value(row.clone()).expect("an inventory row")),
         observed: Some(serde_json::from_value(row).expect("an observed row")),
         value: Some(value),
-        ..Arm::default()
     }
 }
 
@@ -200,10 +202,6 @@ fn a_side_that_did_other_work_is_a_new_baseline() {
         (json!({"b": 4}), "B 1 -> 4"),
         (json!({"unit": "batch"}), "unit record -> batch"),
         (json!({"tool": "perf"}), "tool gungraun -> perf"),
-        (
-            json!({"build_class": "release"}),
-            "build class bench -> release",
-        ),
         (json!({"fingerprint": "gp"}), "input fingerprint fp -> gp"),
         (json!({"expect": 8}), "expected digest 7 -> 8"),
         (json!({"state_digest": "t"}), "start state s -> t"),
@@ -226,9 +224,12 @@ fn a_side_that_did_other_work_is_a_new_baseline() {
     // A command source's rows name no digest, and their metric is their own.
     let arm = [("W1/a", &SAME[..], json!({}))];
     let mut run = Run::new(&arm, &arm);
-    for (side, metric) in [("before", "instructions"), ("after", "cycles")] {
+    for (side, class, metric) in [
+        ("before", "release", "instructions"),
+        ("after", "pgo", "cycles"),
+    ] {
         let row = json!({"id": "W1/a", "unit": "record", "n": 1, "b": 1, "tool": "perf",
-                         "build_class": "release", "metric": metric, "value": 5.0});
+                         "build_class": class, "metric": metric, "value": 5.0});
         let measured = Some(serde_json::from_value(row).expect("a result row"));
         let mut taken = Taken::default();
         for seq in [1, 2] {
@@ -247,21 +248,89 @@ fn a_side_that_did_other_work_is_a_new_baseline() {
             BTreeMap::from([("W1/a".to_owned(), taken)]),
         );
     }
-    let want = "incomparable, a new baseline (differs in metric instructions -> cycles)";
+    let want = "incomparable, a new baseline (differs in build class release -> pgo, metric \
+                instructions -> cycles)";
     assert_eq!(outcomes(&run.compare()), owned(&[("W1/a", want)]));
     let before = run.reads["before"].clone();
     run.reads.insert("after".to_owned(), before);
     let want = "unsettled pass (no committed digest on either side)";
     assert_eq!(outcomes(&run.compare()), owned(&[("W1/a", want)]));
-    // Two builds that differ in more than their source, which their manifests say.
-    let mut run = Run::new(&arm, &arm);
-    run.ctx.builds = vec!["profile bench -> release".to_owned()];
-    let want = "incomparable, a new baseline (differs in profile bench -> release)";
+}
+
+/// A verdict on two builds that differ in more than their source goes to the owner with each fact
+/// named, and is no win. A row of another source, or with no verdict, names none.
+#[test]
+fn a_build_that_differs_sends_its_verdict_to_the_owner() {
+    let arm = |values: &'static [f64], extra: &Value| [("W1/a", values, extra.clone())];
+    let (none, longer, warmer) = (json!({}), json!({"n": 2000}), json!({"warm_count": 5011}));
+    let (faster, slower, split): (&[f64], &[f64], &[f64]) =
+        (&[900.0; 2], &[1100.0; 2], &[1000.0, 1100.0]);
+    for (source, facts, after, extra, want) in [
+        ("instr", &[][..], faster, &none, "win"),
+        ("other", &["rustc"], faster, &none, "win"),
+        (
+            "instr",
+            &["rustc"],
+            faster,
+            &none,
+            "win (rustc differs, owner's disposition)",
+        ),
+        (
+            "instr",
+            &["RUSTFLAGS"],
+            &SAME,
+            &none,
+            "pass (RUSTFLAGS differ, owner's disposition)",
+        ),
+        (
+            "instr",
+            &["profile"],
+            slower,
+            &none,
+            "rework (profile differs, owner's disposition)",
+        ),
+        (
+            "instr",
+            &["rustc", "features"],
+            faster,
+            &warmer,
+            "unsettled win (the warm iteration rose by 5001, over 5% of the 100000 saved, owner's \
+             call) (rustc and features differ, owner's disposition)",
+        ),
+        (
+            "instr",
+            &["features"],
+            split,
+            &none,
+            "inconclusive (halves split, rerun)",
+        ),
+        (
+            "instr",
+            &["features"],
+            faster,
+            &longer,
+            "incomparable, a new baseline (differs in N 1000 -> 2000)",
+        ),
+    ] {
+        let floor = arm(&SAME[..1], &none);
+        let mut run = Run::new(&arm(&SAME, &none), &arm(after, extra)).floors([&floor, &floor]);
+        run.ctx.builds = BTreeMap::from([(source.to_owned(), facts.to_vec())]);
+        let line = verdict_line(&run.compare().rows[0]);
+        assert_eq!(line["verdict"], want, "{source} {facts:?}");
+        assert_eq!(line["win"], want == "win", "{source} {facts:?}");
+    }
+    // A row its recheck left neutral was judged as well.
+    let mut run = Run::new(&arm(&SAME, &none), &arm(&[993.0; 2], &none))
+        .floors([&arm(&[1002.0], &none), &arm(&[1005.0], &none)])
+        .recheck([&arm(&SAME, &none), &arm(&SAME, &none)]);
+    run.ctx.builds = BTreeMap::from([("instr".to_owned(), vec!["features"])]);
+    let want = "neutral (the recheck is inside the larger floor) (features differ, owner's \
+                disposition)";
     assert_eq!(outcomes(&run.compare()), owned(&[("W1/a", want)]));
 }
 
-/// A read the host may have disturbed leaves its row inconclusive, unless both sides declare that
-/// interference can't move the count.
+/// A read the host may have disturbed leaves its row inconclusive. An instruction count that both
+/// sides declare interference can't move stands, and its CPU time is void.
 #[test]
 fn a_disturbed_read_settles_nothing() {
     let on = |ticks: u64, sibling: Value, busy: Value| {
@@ -275,7 +344,7 @@ fn a_disturbed_read_settles_nothing() {
         (on(200, json!(1), json!(2)), quiet),
         (on(200, Value::Null, Value::Null), quiet),
         (
-            short.clone(),
+            short,
             "inconclusive (a read under 200 ticks on after, raise N)",
         ),
         (
@@ -290,15 +359,25 @@ fn a_disturbed_read_settles_nothing() {
     let unread = json!({"host": {"hostname": "h", "cpu_model": "", "kernel": "k"}});
     let row = one((&SAME, json!({})), (&SAME, unread));
     assert_eq!(row.outcome(), "inconclusive (host unknown on after)");
-    for (before, after, judged) in [
-        (json!(false), json!(false), true),
-        (Value::Null, json!(false), false),
-        (json!(false), Value::Null, false),
-        (json!(true), json!(false), false),
+    let (free, unsaid, time) = (json!(false), Value::Null, json!("task-clock"));
+    let both = on(199, json!(1), json!(6));
+    for (before, after, metric, judged) in [
+        (&free, &free, &unsaid, true),
+        (&free, &free, &json!("instructions:u"), true),
+        (&unsaid, &free, &unsaid, false),
+        (&free, &unsaid, &unsaid, false),
+        (&json!(true), &free, &unsaid, false),
+        (&free, &free, &time, false),
     ] {
-        let given = |sensitive| json!({"interference_sensitive": sensitive, "cpus": short});
+        let given = |sensitive: &Value| {
+            let mut extra = json!({"cpus": both, "metric": metric});
+            extra["interference_sensitive"] = sensitive.clone();
+            extra
+        };
         let row = one((&SAME, given(before)), (&SAME, given(after)));
-        assert_eq!(row.outcome() == "pass", judged, "{}", row.outcome());
+        let void = row.notes.contains(&"short read: CPU-time void".to_owned());
+        assert_eq!(row.outcome() == "pass", judged, "{metric} {row:?}");
+        assert_eq!(void, judged, "{metric} {row:?}");
     }
 }
 

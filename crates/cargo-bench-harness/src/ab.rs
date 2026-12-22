@@ -12,7 +12,7 @@
 //! Exploratory mode never writes `performance.tsv` and never reads a committed baseline. Each run
 //! writes a new directory of its own, `runs/<run_id>/`, in `--out` or the bundle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,24 +56,44 @@ pub struct Report {
     pub record: Value,
 }
 
-/// What differs between the two sides' builds besides their source. A prebuilt pair has no manifest
-/// to read it from.
-fn build_differences(sides: &BTreeMap<String, Target>) -> Vec<String> {
+/// What each source's two builds differ in besides their source, and a line for each with both
+/// values. A prebuilt pair has no manifest to read them from.
+fn build_differences(
+    sides: &BTreeMap<String, Target>,
+) -> (BTreeMap<String, Vec<&'static str>>, Vec<String>) {
     fn rustc(manifest: &Manifest) -> &str {
         manifest.rustc.lines().next().unwrap_or("")
     }
+    let (mut shared, mut builds, mut lines) = (Vec::new(), BTreeMap::new(), Vec::new());
     let [Some(before), Some(after)] = SIDES.map(|side| sides.get(side)?.manifest.as_ref()) else {
-        return Vec::new();
+        return (builds, lines);
     };
-    [
+    for (name, old, new) in [
         ("rustc", rustc(before), rustc(after)),
-        ("profile", &before.profile, &after.profile),
         ("RUSTFLAGS", &before.rustflags, &after.rustflags),
-    ]
-    .into_iter()
-    .filter(|(_, before, after)| before != after)
-    .map(|(name, before, after)| format!("{name} {before} -> {after}"))
-    .collect()
+        ("profile", &before.profile, &after.profile),
+    ] {
+        if old != new {
+            lines.push(format!("{name}: before {old:?}, after {new:?}"));
+            shared.push(name);
+        }
+    }
+    let none = BTreeSet::new();
+    let only = |one: &BTreeSet<String>, other: &BTreeSet<String>| {
+        let only: Vec<&str> = one.difference(other).map(String::as_str).collect();
+        only.join("; ")
+    };
+    for source in &sides[SIDES[1]].block.sources {
+        let (name, mut facts) = (source.name(), shared.clone());
+        let [old, new] = [before, after].map(|side| side.features.get(name).unwrap_or(&none));
+        if old != new {
+            let (old, new) = (only(old, new), only(new, old));
+            lines.push(format!("{name} features: before {old:?}, after {new:?}"));
+            facts.push("features");
+        }
+        builds.insert(name.to_owned(), facts);
+    }
+    (builds, lines)
 }
 
 /// Measures `targets` under the host lock and writes the run under `out/runs/`, telling `progress`
@@ -130,11 +150,12 @@ pub fn measure(
             |pattern| format!("--filter {pattern:?} matches no arm both sides list"),
         )));
     }
+    let (builds, differences) = build_differences(&sides);
     let ctx = Context {
         floors,
         blocks: how.blocks,
         control_arm,
-        builds: build_differences(&sides),
+        builds,
     };
     let judge = |recheck: Option<&Reads>, plan: &ColdPlan| {
         compare::compare(&reads, recheck, &ctx, &selection, (plan, &proof))
@@ -149,6 +170,7 @@ pub fn measure(
         recheck = read_all(&sides, &order, turns, &mut plan, pattern, &mut log)?;
         outcome = judge(Some(&recheck), &plan);
     }
+    outcome.warnings.extend(differences);
     let host = session.close();
     let revisions: BTreeMap<String, String> = sides
         .iter()

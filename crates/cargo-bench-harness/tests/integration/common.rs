@@ -239,6 +239,7 @@ case "$1" in
     done
     printf '%s' "${{GUNGRAUN_RUNNER-unset}}" > "$PWD/bench-exe"
     artifact "$target" "$PWD/bench-exe" ;;
+  tree) printf 'p default\nq \np default (*)\n' ;;
   build)
     while [ $# -gt 0 ]; do
       case "$1" in --example) example=$2 ;; esac

@@ -11,7 +11,7 @@
 //! No committed baseline is read: the noise floor is the wider spread of this run's own reads, and
 //! the build floor needs floor rebuilds. Two reads compare only when their facts agree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::proof::Proof;
 use super::{COLD_TICKS, ColdPlan, MAX_PROCESSES, Reads, Selection, Taken, is_control};
@@ -28,24 +28,33 @@ pub const MIN_TICKS: u64 = 200;
 pub const SIBLING_SHARE: u64 = 100;
 /// The busy ticks a sibling is always allowed.
 pub const SIBLING_TICKS: u64 = 2;
-/// The fact two sides may both leave unknown, which holds the row's verdict.
-const DIGEST: &str = "expected digest";
+/// What the name of a metric that counts instructions holds.
+const INSTRUCTIONS: &str = "instructions";
+/// The facts two sides may both leave unknown: a digest nobody committed, which holds the row's
+/// verdict, and the build class of a harness arm.
+const UNSAID: [&str; 2] = ["expected digest", "build class"];
 
 /// What two reads must agree on to compare, by name, `None` where the arm doesn't report it. A
-/// command source's row has none of what the harness adds.
+/// command source's row has none of what the harness adds, and a harness arm's build class is its
+/// profile, which [`Context::builds`] compares.
 fn facts(arm: &Arm) -> [(&'static str, Option<String>); 13] {
     let text = |print: Option<&Print>| print.map(Print::to_string);
     let (work, seen, declared) = (arm.work(), arm.observed.as_ref(), arm.declared.as_ref());
     let host = seen.and_then(|seen| seen.host.as_ref());
+    let measured = arm.measured.as_ref();
+    let class = measured.map(|row| row.work.build_class.to_string());
     [
         ("input fingerprint", text(arm.fingerprint())),
         ("N", work.map(|work| work.n.to_string())),
         ("B", work.map(|work| work.b.to_string())),
         ("unit", work.map(|work| work.unit.to_string())),
         ("tool", work.map(|work| work.tool.to_string())),
-        ("build class", work.map(|work| work.build_class.to_string())),
+        ("build class", class),
         ("metric", Some(arm.metric().to_owned())),
-        (DIGEST, text(seen.and_then(|seen| seen.expect.as_ref()))),
+        (
+            "expected digest",
+            text(seen.and_then(|seen| seen.expect.as_ref())),
+        ),
         (
             "start state",
             text(seen.and_then(|seen| seen.state_digest.as_ref())),
@@ -77,7 +86,7 @@ pub(super) fn changed(one: &Arm, other: &Arm) -> Vec<&'static str> {
 }
 
 /// The facts that differ between the sides, each with both values, and those one side leaves unknown.
-/// Both sides may leave the expected digest unknown, and a command source's row any fact.
+/// Both sides may leave an [`UNSAID`] fact unknown, and a command source's row any fact.
 fn disagreements(before: &Arm, after: &Arm) -> (Vec<String>, Vec<String>) {
     let harness = before.observed.is_some() || after.observed.is_some();
     let (mut differ, mut unknown) = (Vec::new(), Vec::new());
@@ -85,7 +94,7 @@ fn disagreements(before: &Arm, after: &Arm) -> (Vec<String>, Vec<String>) {
         match (old, new) {
             (Some(old), Some(new)) if old == new => {}
             (Some(old), Some(new)) => differ.push(format!("{name} {old} -> {new}")),
-            (None, None) if name == DIGEST || !harness => {}
+            (None, None) if UNSAID.contains(&name) || !harness => {}
             (old, new) => {
                 let sides = [(SIDES[0], old), (SIDES[1], new)];
                 let missing = sides.into_iter().filter(|(_, fact)| fact.is_none());
@@ -135,6 +144,8 @@ pub struct Row {
     pub floors: Option<Floors>,
     /// The verdict, `None` for a row with nothing to judge.
     pub verdict: Option<Verdict>,
+    /// What its builds differ in besides their source, which sends the verdict to the owner.
+    pub builds: Vec<&'static str>,
     /// The workload's control.
     pub control: Option<Control>,
     /// What a reader should know beside the verdict.
@@ -164,14 +175,25 @@ impl Row {
         matches!(&self.verdict, Some(Verdict::Judged { holds, .. }) if holds.contains(&Hold::NearFloor))
     }
 
+    /// The verdict as text, with what its builds differ in.
+    #[must_use]
+    pub fn verdict_text(&self) -> Option<String> {
+        let verdict = self.verdict.as_ref()?;
+        let verb = match self.builds[..] {
+            [] => return Some(verdict.to_string()),
+            ["rustc" | "profile"] => "differs",
+            _ => "differ",
+        };
+        let facts = self.builds.join(" and ");
+        Some(format!("{verdict} ({facts} {verb}, owner's disposition)"))
+    }
+
     /// The verdict or the failure as text.
     #[must_use]
     pub fn outcome(&self) -> String {
-        match (&self.failed, &self.verdict) {
-            (Some(why), _) => format!("failed: {why}"),
-            (None, Some(verdict)) => verdict.to_string(),
-            (None, None) => "no verdict".to_owned(),
-        }
+        let failed = self.failed.as_ref().map(|why| format!("failed: {why}"));
+        let text = failed.or_else(|| self.verdict_text());
+        text.unwrap_or_else(|| "no verdict".to_owned())
     }
 }
 
@@ -184,8 +206,8 @@ pub struct Context {
     pub blocks: usize,
     /// The block's `control_arm`, empty for none.
     pub control_arm: String,
-    /// What differs between the two builds besides their source.
-    pub builds: Vec<String>,
+    /// What each bench source's two builds differ in besides their source, by its name.
+    pub builds: BTreeMap<String, Vec<&'static str>>,
 }
 
 /// `id`'s reads on `side`, every one the run asked for and all of one bench.
@@ -206,55 +228,62 @@ fn whole<'a>(reads: &'a Reads, side: &str, id: &str, ctx: &Context) -> Result<&'
     Ok(taken)
 }
 
-/// Why the CPUs a side's reads ran on leave its count in doubt, and whether one has no SMT sibling.
-/// A command source's reads record none.
-fn doubts(side: &str, taken: &Taken) -> (Vec<String>, bool) {
+/// Why the CPUs a side's reads ran on leave its value in doubt, and what to note of them. A command
+/// source's reads record none. An `insensitive` arm's instruction count stands through a short read
+/// or a busy sibling.
+fn doubts(side: &str, taken: &Taken, insensitive: bool) -> (Vec<String>, Vec<&'static str>) {
     let seen = || taken.reads.iter().filter_map(|read| read.observed.as_ref());
     let any = |test: fn(&Cpu) -> bool| seen().flat_map(|seen| &seen.cpus).any(test);
     let busy = |cpu: &Cpu| {
         let allowed = (cpu.interval_ticks / SIBLING_SHARE).max(SIBLING_TICKS);
         cpu.sibling_busy_ticks.is_some_and(|busy| busy > allowed)
     };
-    let mut doubts = Vec::new();
+    let (mut doubts, mut notes) = (Vec::new(), Vec::new());
     if seen().any(|seen| seen.cpus.is_empty()) {
         doubts.push(format!("no pinned CPU recorded on {side}"));
     }
     if any(|cpu| cpu.interval_ticks < MIN_TICKS) {
-        doubts.push(format!("a read under {MIN_TICKS} ticks on {side}, raise N"));
+        if insensitive {
+            notes.push("short read: CPU-time void");
+        } else {
+            doubts.push(format!("a read under {MIN_TICKS} ticks on {side}, raise N"));
+        }
     }
-    if any(busy) {
+    if any(busy) && !insensitive {
         doubts.push(format!("an SMT sibling was busy on {side}, rerun"));
     }
-    (doubts, any(|cpu| cpu.sibling_cpu.is_none()))
+    if any(|cpu| cpu.sibling_cpu.is_none()) {
+        notes.push("no SMT sibling to check");
+    }
+    (doubts, notes)
 }
 
 /// The verdict of `before` against `after`'s reads as the CPUs they ran on allow it, with the
-/// changes. `verdict` gets the changes when nothing puts them in doubt.
+/// changes and what to note. `verdict` gets the changes when nothing puts them in doubt.
 fn reading(
     sides: [(&str, &Taken); 2],
     mut unknown: Vec<String>,
     verdict: impl FnOnce(&Deltas) -> Verdict,
-) -> Result<(Deltas, Verdict, bool), String> {
+) -> Result<(Deltas, Verdict, BTreeSet<&'static str>), String> {
     let [before, after] = sides.map(|(_, taken)| taken.values());
     let deltas = Deltas::new(&before, &after).ok_or("its reads give no change")?;
-    let exempt = |taken: &Taken| {
+    let insensitive = sides.iter().all(|(_, taken)| {
         let declared = taken.arm.declared.as_ref();
         declared.is_some_and(|row| row.interference_sensitive == Some(false))
-    };
-    let mut lone = false;
-    if !sides.iter().all(|(_, taken)| exempt(taken)) {
-        for (side, taken) in sides {
-            let (doubts, no_sibling) = doubts(side, taken);
-            unknown.extend(doubts);
-            lone |= no_sibling;
-        }
+            && taken.arm.metric().contains(INSTRUCTIONS)
+    });
+    let mut notes = BTreeSet::new();
+    for (side, taken) in sides {
+        let (doubts, unchecked) = doubts(side, taken, insensitive);
+        unknown.extend(doubts);
+        notes.extend(unchecked);
     }
     let verdict = if unknown.is_empty() {
         verdict(&deltas)
     } else {
         Verdict::Inconclusive(unknown.join("; "))
     };
-    Ok((deltas, verdict, lone))
+    Ok((deltas, verdict, notes))
 }
 
 /// Judges `row` from both sides' reads, or says why it fails the run.
@@ -273,14 +302,13 @@ fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> 
         builds.push(median(&floor.values()));
     }
     (row.before, row.after) = (median(&old), median(&new));
-    let (mut differ, unknown) = disagreements(&before.arm, &after.arm);
-    differ.extend(ctx.builds.iter().cloned());
+    let (differ, unknown) = disagreements(&before.arm, &after.arm);
     if !differ.is_empty() {
         row.verdict = Some(Verdict::Incomparable(differ));
         return Ok(());
     }
     let builds: Vec<f64> = builds.into_iter().flatten().collect();
-    let least = if row.metric.contains("instructions") {
+    let least = if row.metric.contains(INSTRUCTIONS) {
         COUNT_FLOOR
     } else {
         0.0
@@ -293,7 +321,7 @@ fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> 
         build: spread_pct(&builds),
     };
     let sides = [(SIDES[0], before), (SIDES[1], after)];
-    let (deltas, mut verdict, lone) = reading(sides, unknown, |deltas| judge(deltas, floors))?;
+    let (deltas, mut verdict, notes) = reading(sides, unknown, |deltas| judge(deltas, floors))?;
     let declared = after.arm.declared.as_ref();
     if declared.and_then(|row| row.resettable) == Some(false)
         && deltas.median >= NON_RESETTABLE_FROM
@@ -307,9 +335,7 @@ fn judge_row(row: &mut Row, reads: &Reads, ctx: &Context) -> Result<(), String> 
     if !digest(after) {
         verdict.hold(Hold::NoDigest);
     }
-    if lone {
-        row.notes.push("no SMT sibling to check".to_owned());
-    }
+    row.notes.extend(notes.into_iter().map(str::to_owned));
     (row.deltas, row.floors, row.verdict) = (Some(deltas), Some(floors), Some(verdict));
     Ok(())
 }
@@ -517,6 +543,10 @@ pub fn compare(
         }
         if !row.cold {
             check_warm(row, reads);
+        }
+        if let Some(Verdict::Judged { .. } | Verdict::Neutral) = row.verdict {
+            let source = arms.get(&row.id).map_or("", |arm| &arm.source);
+            row.builds = ctx.builds.get(source).cloned().unwrap_or_default();
         }
     }
     let of_workload: BTreeMap<String, Control> = outcome

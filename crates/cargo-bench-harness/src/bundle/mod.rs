@@ -22,6 +22,7 @@ pub mod open;
 pub mod out;
 pub mod sums;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -183,6 +184,8 @@ pub struct Manifest {
     pub rustflags: String,
     /// The cargo profile.
     pub profile: String,
+    /// What each gungraun source [resolves](Cargo::features).
+    pub features: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// The last part of `path`, empty for none.
@@ -393,7 +396,12 @@ fn build_side(
                     profile: &block.profile,
                     features: &flags,
                 };
-                build_bench(cargo, bench, &dest.join("bin").join(source.name()))
+                let exe = dest.join("bin").join(source.name());
+                build_bench(cargo, bench, &exe).and_then(|()| {
+                    let features = cargo.features(bench)?;
+                    manifest.features.insert(source.name().to_owned(), features);
+                    Ok(())
+                })
             }
             Source::Command { name, build, .. } => {
                 build_command(tools, &tree, build, &dest.join("cmd").join(&**name))

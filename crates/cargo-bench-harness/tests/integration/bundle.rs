@@ -8,6 +8,7 @@
 
 //! Both revisions build into one checksummed bundle, a bad side fails, and a moved bundle runs.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -19,6 +20,7 @@ use cargo_bench_harness::bundle::{
     self, FLOOR_SIDES, MANIFEST, Manifest, ORIGINAL_LOCK, Origin, RECHECK_SIDES, Request, SIDES,
     Side, Tools,
 };
+use cargo_bench_harness::cargo::Bench;
 use cargo_bench_harness::error::Error;
 
 use crate::common::{
@@ -329,18 +331,91 @@ fn a_lockfile_cargo_cannot_generate_fails_the_build() {
     assert!(message.starts_with(&want), "{message}");
 }
 
-/// A gungraun source in a tree whose lockfile resolves no gungraun can't be run.
+/// A gungraun source in a tree whose lockfile resolves no gungraun can't be run. One that can is
+/// built with what it resolves in its side's manifest.
 #[test]
-fn a_gungraun_source_without_gungraun_fails() {
+fn a_gungraun_source_needs_gungraun_and_records_its_features() {
     let scratch = Scratch::new("no-gungraun");
     let cargo = crate::common::fake_cargo(&scratch.join("cargo"));
     let repo = init_repo(&scratch.join("repo"));
     write(&repo, &[("Cargo.lock", &lock(&[("serde", "1.0.0")]))]);
     side_commit(&repo, "one", Some(&gungraun_block("app", "p", "app")));
-    let tools = tools(Some(cargo), &scratch.join("h"));
-    let got = build(&tools, &request(&repo, "HEAD", "HEAD", &scratch.join("b")));
+    let (tools, out) = (tools(Some(cargo), &scratch.join("h")), scratch.join("b"));
+    let got = build(&tools, &request(&repo, "HEAD", "HEAD", &out));
     let want = "HEAD: its Cargo.lock resolves no gungraun";
     assert_eq!(got, Err(Error::Failed(want.to_owned())));
+    commit(&repo, &[("Cargo.lock", &lock(&[("gungraun", "0.20.1")]))]);
+    build(&tools, &request(&repo, "HEAD", "HEAD", &out)).expect("a bundle");
+    let resolved = BTreeSet::from(["p default".to_owned(), "q ".to_owned()]);
+    let want = BTreeMap::from([("app".to_owned(), resolved)]);
+    assert_eq!(manifest(&out.join("after")).features, want);
+}
+
+/// What a bench resolves names each package with its features, whatever its version, and a feature
+/// it doesn't have fails.
+#[test]
+fn a_bench_resolves_packages_and_features_and_no_versions() {
+    let scratch = Scratch::new("features");
+    let package = |name: &str, version: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2024\"\n{rest}")
+    };
+    let demo = package(
+        "demo",
+        "0.1.0",
+        "[features]\ndefault = [\"base\"]\nbase = []\nextra = [\"part-one/fast\"]\n\
+         [dependencies]\npart-one = { path = \"one\" }\ntwo = { path = \"two\" }\n[workspace]\n",
+    );
+    let one = "[features]\nfast = []\n";
+    let two = "[dependencies]\npart-one = { path = \"../one\" }\n";
+    let first = &["demo base,default", "part_one ", "two "][..];
+    for (version, flags, want) in [
+        ("1.0.0", &[][..], Ok(first)),
+        ("2.0.0", &[], Ok(first)),
+        (
+            "1.0.0",
+            &["--features", "extra"],
+            Ok(&["demo base,default,extra", "part_one fast", "two "]),
+        ),
+        (
+            "1.0.0",
+            &["--no-default-features"],
+            Ok(&["demo ", "part_one ", "two "]),
+        ),
+        ("1.0.0", &["--features", "gone"], Err("cargo tree failed")),
+    ] {
+        let root = scratch.join(&format!("{version}-{}", flags.concat()));
+        let files = [
+            ("Cargo.toml", &demo),
+            ("one/Cargo.toml", &package("part-one", version, one)),
+            ("two/Cargo.toml", &package("two", "0.1.0", two)),
+            ("src/lib.rs", &String::new()),
+            ("one/src/lib.rs", &String::new()),
+            ("two/src/lib.rs", &String::new()),
+        ];
+        write(&root, &files.map(|(path, text)| (path, text.as_str())));
+        let tools = tools(None, &scratch.join("h"));
+        let cargo = tools.cargo_in(&root, None);
+        let locked = cargo.run(&["generate-lockfile", "--offline"]);
+        locked.expect("a lockfile");
+        let flags: Vec<String> = flags.iter().map(|flag| (*flag).to_owned()).collect();
+        let bench = Bench {
+            package: "demo",
+            target: "app",
+            profile: "bench",
+            features: &flags,
+        };
+        let got = cargo.features(bench).map_err(|why| why.to_string());
+        match want {
+            Ok(want) => {
+                let want = want.iter().map(|name| (*name).to_owned()).collect();
+                assert_eq!(got, Ok(want), "{version} {flags:?}");
+            }
+            Err(want) => {
+                let why = got.expect_err("refused");
+                assert!(why.starts_with(want), "{why}");
+            }
+        }
+    }
 }
 
 /// Two revisions committed long before the build extract in turn into one path, with their
