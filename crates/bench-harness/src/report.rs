@@ -525,9 +525,13 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
     let mut notes: Vec<String> = controls
         .iter()
         .filter_map(|&(workload, row, base)| {
-            let floor = row.floor?;
-            let drifted =
-                verdict::control_drifted(&verdict::pct(Some(base.median)), &verdict::pct(Some(floor)));
+            let counts = verdict::counts_instructions(Some(&row.metric));
+            let floor = verdict::judged_noise(row.floor?, counts);
+            let drifted = verdict::control_drifted(
+                &verdict::pct(Some(base.median)),
+                &verdict::pct(Some(floor)),
+                counts,
+            );
             drifted.then(|| {
                 let moved = pct(base.median);
                 format!(

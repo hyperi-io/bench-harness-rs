@@ -403,6 +403,7 @@ pub fn compare_arm(
         ..Extra::default()
     };
     let mut whole = Line::new(id, kind, &status);
+    whole.counts = instructions;
     whole.n = text(after_meta.get("n"));
     whole.noise_floor = pct(floors.gate);
     whole.build_floor = pct(floors.build);

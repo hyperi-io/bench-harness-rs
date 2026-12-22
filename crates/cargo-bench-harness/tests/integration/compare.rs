@@ -320,16 +320,19 @@ fn an_unconfirmed_run_and_a_drifted_control_leave_nothing_judged() {
             "{id}"
         );
     }
-    let moved = side(&[
-        ("W1/a", &same, json!({})),
-        ("W1/control", &[1050.0, 1050.0], json!({"control": true})),
-    ]);
-    let outcome = judged(before, moved, &ColdPlan::default(), &stands());
-    let got = rows(&outcome);
-    assert_eq!(
-        got[0].2, "inconclusive (control W1/control drifted)",
-        "{got:?}"
-    );
-    assert_eq!(outcome.extras[0].control_id, "W1/control");
-    assert_eq!(outcome.extras[0].control_delta_pct, "5.000");
+    for (control, change, verdict) in [
+        (1050.0, "5.000", "inconclusive (control W1/control drifted)"),
+        // Two builds of one tree, which move a count this little.
+        (1000.02, "0.002", "pass"),
+    ] {
+        let moved = side(&[
+            ("W1/a", &same, json!({})),
+            ("W1/control", &[control; 2], json!({"control": true})),
+        ]);
+        let outcome = judged(before.clone(), moved, &ColdPlan::default(), &stands());
+        let got = rows(&outcome);
+        assert_eq!(got[0].2, verdict, "{got:?}");
+        assert_eq!(outcome.extras[0].control_id, "W1/control");
+        assert_eq!(outcome.extras[0].control_delta_pct, change);
+    }
 }

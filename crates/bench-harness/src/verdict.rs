@@ -1009,6 +1009,9 @@ pub struct Line {
     pub status: String,
     /// The verdict.
     pub verdict: String,
+    /// The row counts instructions, so a whole or sink row's noise floor reads as at least
+    /// [`COUNT_FLOOR`] wherever a rule compares with it.
+    pub counts: bool,
     /// The arm's iterations.
     pub n: String,
     /// The before reads' median, to one place.
@@ -1175,16 +1178,16 @@ impl Line {
         {
             return None;
         }
-        let (floor, build) = if self.kind == RowKind::Net {
-            (&self.net_floor, &self.net_floor)
+        let (floor, build, counts) = if self.kind == RowKind::Net {
+            (&self.net_floor, &self.net_floor, false)
         } else {
-            (&self.noise_floor, &self.build_floor)
+            (&self.noise_floor, &self.build_floor, self.counts)
         };
         if floor.is_empty() {
             return None;
         }
         let build = printed(build);
-        let larger = printed(floor).max(build);
+        let larger = judged_noise(printed(floor), counts).max(build);
         let median = printed(&self.delta_pct).abs();
         (larger < median && median < 2.0 * build).then_some(larger)
     }
@@ -1388,14 +1391,17 @@ pub fn floor_raises(
 }
 
 /// Whether a control's printed change moved past its printed noise floor, an empty floor read as 0.
+///
+/// A count's floor is read as [`judged_noise`] reads it, because two builds of one tree move a
+/// count a little while each build's own reads agree exactly.
 #[must_use]
-pub fn control_drifted(delta_pct: &str, noise_floor: &str) -> bool {
+pub fn control_drifted(delta_pct: &str, noise_floor: &str, counts: bool) -> bool {
     let floor = if noise_floor.is_empty() {
         0.0
     } else {
         printed(noise_floor)
     };
-    !delta_pct.is_empty() && printed(delta_pct).abs() > floor
+    !delta_pct.is_empty() && printed(delta_pct).abs() > judged_noise(floor, counts)
 }
 
 /// Make every judged verdict but a new baseline's inconclusive when a control row drifted, and
@@ -1407,7 +1413,7 @@ pub fn control_drift(lines: &mut [Line], controls: &[&str]) -> Option<String> {
         .iter()
         .find(|line| {
             controls.contains(&line.id.as_str())
-                && control_drifted(&line.delta_pct, &line.noise_floor)
+                && control_drifted(&line.delta_pct, &line.noise_floor, line.counts)
         })?
         .id
         .clone();
@@ -2280,6 +2286,14 @@ mod tests {
         for (line, want) in cases {
             assert_eq!(line.near_floor(), want, "{line:?}");
         }
+        // A count inside its 0.01% floor is never near a build floor smaller than that.
+        for (counts, want) in [(false, Some(0.006)), (true, None)] {
+            let line = Line {
+                counts,
+                ..line(RowKind::Whole, "0.008", "0.000", "0.006", "", "pass")
+            };
+            assert_eq!(line.near_floor(), want, "{counts}");
+        }
     }
 
     #[test]
@@ -2491,14 +2505,23 @@ mod tests {
         assert_eq!(lines[0].verdict, "inconclusive (control W1/ctl drifted)");
         assert_eq!(lines[1].verdict, "inconclusive (control W1/ctl drifted)");
         assert_eq!((&lines[2], &lines[3]), (&fresh, &unjudged));
-        for (delta, floor, want) in [
-            ("0.100", "0.100", false),
-            (&pct(Some(0.1004))[..], &pct(Some(0.1003))[..], false),
-            ("-0.101", "0.100", true),
-            ("0.001", "", true),
-            ("", "0.100", false),
+        for (delta, floor, counts, want) in [
+            ("0.100", "0.100", false, false),
+            (&pct(Some(0.1004))[..], &pct(Some(0.1003))[..], false, false),
+            ("-0.101", "0.100", false, true),
+            ("-0.101", "0.100", true, true),
+            ("0.001", "", false, true),
+            ("", "0.100", false, false),
+            // A live control's change between two builds of identical code, each side's reads equal.
+            ("0.002", "0.000", false, true),
+            ("0.002", "0.000", true, false),
+            ("0.011", "0.000", true, true),
         ] {
-            assert_eq!(control_drifted(delta, floor), want, "{delta} {floor}");
+            assert_eq!(
+                control_drifted(delta, floor, counts),
+                want,
+                "{delta} {floor} {counts}"
+            );
         }
     }
 
