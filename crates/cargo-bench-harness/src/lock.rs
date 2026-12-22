@@ -1,16 +1,18 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/lock.rs
-// Purpose:   The one host-wide lock a command holds while it warms or measures
+// Purpose:   The host-wide lock a command measures under, and the checkout's it builds under
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The one host-wide lock a command holds while it warms or measures.
+//! The two locks a command holds: the host's while it warms or measures, and its checkout's from its
+//! first build until it ends.
 //!
-//! Every client takes an exclusive lock on one fixed file, so two ssh aliases of one host, and a
-//! direct and a remote client, all meet on it. The kernel drops the lock when the process ends,
-//! however it ends.
+//! Every client of a host takes an exclusive lock on one fixed file, so two ssh aliases of one host,
+//! and a direct and a remote client, all meet on it. The checkout's lock file sits in its git
+//! directory, because two commands building there would swap sources and benches under each other.
+//! The kernel drops a lock when the process ends, however it ends.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -24,6 +26,8 @@ use serde_json::{Value, json};
 pub const LOCK_PATH: &str = "/run/lock/bench-harness.lock";
 /// Another lock file, for a host with no `/run/lock` and for tests.
 pub const LOCK_ENV: &str = "BENCH_HARNESS_LOCK";
+/// The checkout's lock file, in its git directory.
+pub const CHECKOUT_LOCK: &str = "bench-harness.lock";
 /// How often a waiting client tries the lock again.
 const POLL: Duration = Duration::from_millis(200);
 
@@ -124,15 +128,15 @@ fn open(path: &Path) -> Result<File, LockError> {
     }
 }
 
-/// The host lock, held until it drops.
+/// An exclusive lock on one file, held until it drops.
 #[derive(Debug)]
-pub struct HostLock {
+pub struct FileLock {
     file: File,
     path: PathBuf,
     acquired_at: String,
 }
 
-impl HostLock {
+impl FileLock {
     /// Takes the lock at `path`, trying again every 200 ms for up to `wait`. `sleep` waits between
     /// tries and stops the wait with a signal.
     ///

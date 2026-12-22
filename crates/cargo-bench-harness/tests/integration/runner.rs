@@ -10,6 +10,7 @@
 
 use std::fs;
 
+use cargo_bench_harness::group::Interrupt;
 use cargo_bench_harness::runner::{Install, RUNNER, runner_path};
 
 use crate::common::{Scratch, fake_cargo, metadata, script};
@@ -93,6 +94,7 @@ fn the_runner_installs_only_the_one_version_the_tree_resolves() {
             cargo: &cargo,
             cargo_home: &cargo_home,
             home: &here,
+            interrupt: &Interrupt::default(),
         };
         let got = install.runner(&here, &[], None);
         assert_eq!(got.is_ok(), case.ok, "{}: {got:?}", case.name);
@@ -128,6 +130,7 @@ fn the_install_is_locked_keyed_by_version_and_copied() {
         cargo: &cargo,
         cargo_home: &cargo_home,
         home: &home,
+        interrupt: &Interrupt::default(),
     };
     let features = ["--features".to_owned(), "bench".to_owned()];
     let beside = scratch.join("beside");

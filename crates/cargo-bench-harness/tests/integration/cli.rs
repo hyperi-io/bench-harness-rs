@@ -7,27 +7,196 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! `ab build` through the built binary: its output, its exit codes, and the environment it builds
-//! benches in.
+//! benches in. And what every command that builds shares: one at a time in a checkout, a failure
+//! that leaves the next one free to run, and a signal that ends the build.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
+use cargo_bench_harness::lock::{CHECKOUT_LOCK, LOCK_ENV};
 use serde_json::Value;
 
 use crate::common::{
-    MARKER_BUILD, Scratch, command_block, commit, fake_cargo, init_repo, json_of, lock, metadata,
-    side_commit,
+    MARK, MARKER_BUILD, Scratch, command_block, commit, fake_cargo, init_repo, interrupt, json_of,
+    leftovers, lock, marked, metadata, side_commit, take, until, write,
 };
 
-fn ab_build(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_cargo-bench-harness"))
-        .current_dir(cwd)
-        .args(["bench-harness", "-o", "json", "ab", "build"])
+/// The binary in `repo` with `args`, the host lock beside the repo.
+fn binary(repo: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-bench-harness"));
+    command
+        .current_dir(repo)
+        .args(["bench-harness", "-o", "json"])
         .args(args)
+        .env(LOCK_ENV, repo.with_extension("lock"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn ab_build(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    binary(cwd, &[&["ab", "build"], args].concat())
         .envs(env.iter().copied())
         .output()
         .expect("run the binary")
+}
+
+/// A second command that builds in a held checkout waits, saying so, and past its wait exits 5 with
+/// nothing built, so none swaps the first one's sources or benches.
+#[test]
+fn one_command_at_a_time_builds_in_a_checkout() {
+    let scratch = Scratch::new("cli-held-checkout");
+    let repo = init_repo(&scratch.join("repo"));
+    side_commit(&repo, "one", Some(&command_block(MARKER_BUILD)));
+    let holder = take(&repo.join(".git").join(CHECKOUT_LOCK), Duration::ZERO).unwrap();
+    let cases: [&[&str]; 5] = [
+        &["ab", "--base", "HEAD"],
+        &["callgrind"],
+        &["callgrind", "--base", "HEAD"],
+        &["micro", "ab", "example", "--base", "HEAD"],
+        &["micro", "ab", "example", "--control"],
+    ];
+    for args in cases {
+        let refused = binary(&repo, &[args, &["--lock-wait", "0"]].concat())
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(5), "{args:?}");
+        assert_eq!(json_of(&refused)["error_type"], "conflict", "{args:?}");
+        assert!(!repo.join("target").exists(), "{args:?} built");
+    }
+    let build = [
+        "ab",
+        "build",
+        "--before",
+        "HEAD",
+        "--after",
+        "HEAD",
+        "--out",
+        "../bundle",
+    ];
+    let mut waiting = binary(&repo, &build).spawn().unwrap();
+    let mut said = String::new();
+    BufReader::new(waiting.stderr.as_mut().unwrap())
+        .read_line(&mut said)
+        .unwrap();
+    assert!(said.contains("another run holds"), "{said}");
+    assert!(!scratch.join("bundle").exists());
+    drop(holder);
+    let ended = waiting.wait_with_output().unwrap();
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+}
+
+/// A build that fails on either side leaves its `--out` and the default directory free for the next
+/// one, with no `--force`.
+#[test]
+fn a_failed_build_never_stops_the_next_one() {
+    let scratch = Scratch::new("cli-failed-build");
+    let repo = init_repo(&scratch.join("repo"));
+    let recipe = format!("[ ! -f broken ] && {MARKER_BUILD}");
+    write(&repo, &[("broken", "")]);
+    side_commit(&repo, "one", Some(&command_block(&recipe)));
+    let bundle = |out: &str| {
+        let sides = ["--before", "HEAD", "--after", "worktree", "--out", out];
+        ab_build(&repo, &sides, &[])
+    };
+    let exploratory = || {
+        let args = [
+            "ab",
+            "--base",
+            "HEAD",
+            "--no-host-check",
+            "--blocks",
+            "1",
+            "--lock-wait",
+            "0",
+        ];
+        binary(&repo, &args).output().unwrap()
+    };
+    let failed = |out: &Output| {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let message = json_of(out)["message"].to_string();
+        assert!(message.contains("rows: build failed"), "{message}");
+    };
+    // The base fails, so neither side is there.
+    failed(&bundle("../base"));
+    failed(&exploratory());
+    fs::remove_file(repo.join("broken")).unwrap();
+    commit(&repo, &[]);
+    // The head fails, so the base is there alone.
+    write(&repo, &[("broken", "")]);
+    failed(&bundle("../head"));
+    fs::remove_file(repo.join("broken")).unwrap();
+    for out in ["../base", "../head"] {
+        let built = bundle(out);
+        assert!(
+            built.status.success(),
+            "{out}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
+    // The stand-in source prints no arm, which only a run that got past the build says.
+    let measured = json_of(&exploratory());
+    assert_eq!(measured["message"], "the two sides list no arm in common");
+}
+
+/// SIGTERM during a build kills what the build started, a source's command and cargo alike, and
+/// exits 128 + 15 with the build directories gone and the checkout free.
+#[test]
+fn a_signal_ends_a_build_and_what_it_started() {
+    let scratch = Scratch::new("cli-interrupted-build");
+    let cargo = fake_cargo(&scratch.join("cargo"));
+    fs::write(scratch.join("cargo/hangs"), "").unwrap();
+    let path = format!(
+        "{}:{}",
+        cargo.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let repo = init_repo(&scratch.join("repo"));
+    side_commit(&repo, "one", Some(&command_block("sleep 97")));
+    let cases: [&[&str]; 2] = [
+        &[
+            "ab",
+            "build",
+            "--before",
+            "HEAD",
+            "--after",
+            "HEAD",
+            "--out",
+            "../bundle",
+        ],
+        &["micro", "ab", "example", "-p", "pkg", "--base", "HEAD"],
+    ];
+    for args in cases {
+        let mark = format!("{}-{}", args[0], std::process::id());
+        let child = binary(&repo, args)
+            .env("PATH", &path)
+            .env(MARK, &mark)
+            .spawn()
+            .unwrap();
+        let sleeping = |pid: &u32| {
+            fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name == "sleep\n")
+        };
+        assert!(
+            until(10, || marked(&mark).iter().any(sleeping)),
+            "{args:?}: the build never started"
+        );
+        interrupt(child);
+        assert!(
+            until(10, || marked(&mark).is_empty()),
+            "{args:?} left running: {:?}",
+            marked(&mark)
+        );
+        assert_eq!(leftovers(&repo), Vec::<String>::new(), "{args:?}");
+        take(&repo.join(".git").join(CHECKOUT_LOCK), Duration::ZERO).unwrap();
+    }
+    assert!(!scratch.join("bundle/before").exists());
 }
 
 /// A build host's `GUNGRAUN_RUNNER` never reaches a bench's compile, because gungraun bakes it in
@@ -229,7 +398,7 @@ fn a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere() {
     let after = &sides[1];
     assert_eq!(
         (&after.manifest["proof"], &after.manifest["proof_error"]),
-        (&Value::from("0.1.0"), &Value::from(""))
+        (&Value::from(env!("CARGO_PKG_VERSION")), &Value::from(""))
     );
     let filter = ("GUNGRAUN_FILTER", "*::setup_only::*");
     for (what, command) in [

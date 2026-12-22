@@ -240,7 +240,8 @@ fn build(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<Built, AbE
         }
         Builds::Tree => {
             progress(&format!("building {}", ask.example));
-            let exe = Cargo::new(&tools.cargo, repo)
+            let exe = tools
+                .cargo_in(repo)
                 .example_build(
                     ask.package.as_deref(),
                     &ask.example,
@@ -274,7 +275,7 @@ fn build(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<Built, AbE
         &base[..12.min(base.len())]
     ));
     bundle::extract(&git, &base, &tree).map_err(failed)?;
-    let cargo = Cargo::new(&tools.cargo, &tree);
+    let cargo = tools.cargo_in(&tree);
     let a = build_into(cargo, ask, &held_dir.join(format!("{}.base", ask.example)))?;
     if rev.is_none() {
         let package = match &ask.package {

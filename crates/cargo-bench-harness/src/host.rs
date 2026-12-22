@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::bundle::{MANIFEST, SIDES};
 use crate::group::{Ended, Interrupt, run_group};
-use crate::lock::{HostLock, LockError};
+use crate::lock::{FileLock, LockError};
 
 /// The 1-minute load a run waits under.
 pub const LOAD_CEILING: f64 = 0.1;
@@ -48,7 +48,7 @@ const WARM_SCRIPT: &str = "rc=0; pids=; for c in \"$@\"; do taskset -c \"$c\" ti
 /// Why a host check stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
-    /// Another run held the host lock past the wait.
+    /// Another run held the lock past the wait.
     Held(String),
     /// The check failed.
     Failed(String),
@@ -253,17 +253,17 @@ fn told(
     }
 }
 
-/// Takes the host lock at `path`, waiting up to `wait` and telling `say` when it waits.
+/// Takes the lock at `path`, waiting up to `wait` and telling `say` when it waits.
 ///
 /// # Errors
 ///
-/// As [`HostLock::acquire`].
+/// As [`FileLock::acquire`].
 pub fn take_lock(
     path: &Path,
     wait: Duration,
     interrupt: &Interrupt,
     say: &dyn Fn(&str),
-) -> Result<HostLock, HostError> {
+) -> Result<FileLock, HostError> {
     let waiting = || {
         format!(
             "another run holds {}, waiting up to {}",
@@ -272,7 +272,7 @@ pub fn take_lock(
         )
     };
     let sleep = told(interrupt, say, waiting);
-    Ok(HostLock::acquire(path, wait, sleep)?)
+    Ok(FileLock::acquire(path, wait, sleep)?)
 }
 
 /// The first 1-minute load under `ceiling`, read every [`POLL`].
@@ -545,7 +545,7 @@ pub fn check(
 /// The host lock and one host check, held across every step of a run.
 #[derive(Debug)]
 pub struct Session {
-    lock: HostLock,
+    lock: FileLock,
     check: HostCheck,
 }
 

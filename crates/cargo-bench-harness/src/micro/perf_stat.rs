@@ -24,6 +24,13 @@ pub const INSTRUCTIONS: &str = "instructions:u";
 /// The events `--side` reads beside the instructions.
 pub const SIDE_EVENTS: [&str; 2] = ["cycles:u", "branch-misses:u"];
 
+/// Whether perf's line for `name` counts `event`: the event as asked, or its name without the
+/// modifiers as one whole part of `name`, so `instructions` never takes in `branch-instructions`.
+fn counts(name: &str, event: &str) -> bool {
+    let stem = event.split(':').next().unwrap_or_default();
+    name == event || name.split(['/', ':']).any(|part| part == stem)
+}
+
 /// Each of `events`' count in perf stat's `-x,` output, in the order asked.
 ///
 /// A hybrid CPU prints a line a core type, such as `cpu_core/instructions/u`, and the type the run
@@ -70,8 +77,7 @@ pub fn parse_perf(stderr: &str, events: &[String]) -> Result<Vec<(String, u64)>,
             .parse()
             .map_err(|_| format!("perf printed a count past 2^64:\n{line}"))?;
         for (event, total) in &mut totals {
-            let stem = event.split(':').next().unwrap_or_default();
-            if name.contains(stem) {
+            if counts(name, event) {
                 *total += count;
             }
         }

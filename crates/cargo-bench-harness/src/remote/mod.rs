@@ -373,7 +373,7 @@ fn plan(host: HostConfig, argv: &[OsString], input: &Value) -> Result<Job, Failu
             "build on a build host with `ab build`, then measure the bundle or a prebuilt pair here",
         ));
     }
-    let tools = Tools::from_env();
+    let tools = Tools::from_env(&Interrupt::default());
     let here = std::env::current_dir().map_err(|why| {
         failure(
             Exit::Failed,
@@ -795,7 +795,7 @@ fn stage(
     let faulted = |fault: Fault| fault_failure(fault, input);
     let mut script = format!("set -e\ncd {}\n", quote(root));
     if let Some(repo) = &job.repo {
-        let tools = Tools::from_env();
+        let tools = Tools::from_env(interrupt);
         let git = Git::new(&tools.git, repo);
         let snapshot = git
             .snapshot(&bundle::snapshot_excludes(&git, repo, repo))
@@ -894,10 +894,6 @@ fn run(
     ];
     if global.quiet {
         words.push("-q".to_owned());
-    }
-    words.extend((0..global.verbose).map(|_| "-v".to_owned()));
-    if global.debug {
-        words.push("-d".to_owned());
     }
     words.extend(job.remote_argv(root));
     let shell = format!(

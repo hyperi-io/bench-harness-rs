@@ -16,6 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::bundle::sums::hex;
+use crate::group::{Interrupt, output_group};
 use crate::runner::BAKED;
 
 /// The lockfile every build locks to.
@@ -89,20 +90,6 @@ pub fn example_package(packages: &[Value], name: &str) -> Option<String> {
             })
         })
         .and_then(|package| package["name"].as_str().map(str::to_owned))
-}
-
-/// A finished cargo run's output, or the last `chars` characters of its stderr.
-fn finished(
-    output: std::io::Result<Output>,
-    program: &Path,
-    chars: usize,
-) -> Result<Output, String> {
-    let out = output.map_err(|why| format!("{}: {why}", program.display()))?;
-    if out.status.success() {
-        Ok(out)
-    } else {
-        Err(tail(&String::from_utf8_lossy(&out.stderr), chars).to_owned())
-    }
 }
 
 /// Every package a `Cargo.lock` lists.
@@ -380,13 +367,19 @@ pub fn feature_args(features: &[String], default_features: bool) -> Vec<String> 
 pub struct Cargo<'a> {
     program: &'a Path,
     dir: &'a Path,
+    interrupt: &'a Interrupt,
 }
 
 impl<'a> Cargo<'a> {
-    /// `program` working in `dir`.
+    /// `program` working in `dir`, each run and what it started killed when `interrupt` records a
+    /// signal.
     #[must_use]
-    pub const fn new(program: &'a Path, dir: &'a Path) -> Self {
-        Self { program, dir }
+    pub const fn new(program: &'a Path, dir: &'a Path, interrupt: &'a Interrupt) -> Self {
+        Self {
+            program,
+            dir,
+            interrupt,
+        }
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -401,7 +394,18 @@ impl<'a> Cargo<'a> {
 
     /// Runs cargo, and on failure gives the last `chars` characters of its stderr.
     fn run(&self, args: &[&str], chars: usize) -> Result<Output, String> {
-        finished(self.command(args).output(), self.program, chars)
+        self.finish(&mut self.command(args), chars)
+    }
+
+    /// Runs `command`, and on failure gives the last `chars` characters of its stderr.
+    fn finish(&self, command: &mut Command, chars: usize) -> Result<Output, String> {
+        let out = output_group(command, self.interrupt)
+            .map_err(|why| format!("{}: {why}", self.program.display()))?;
+        if out.status.success() {
+            Ok(out)
+        } else {
+            Err(tail(&String::from_utf8_lossy(&out.stderr), chars).to_owned())
+        }
     }
 
     /// `cargo generate-lockfile`.
@@ -449,7 +453,7 @@ impl<'a> Cargo<'a> {
         if let Some(debug) = debug {
             command.env(profile_env(profile, "debug"), debug);
         }
-        let out = finished(command.output(), self.program, 2000)?;
+        let out = self.finish(&mut command, 2000)?;
         built_executable(&String::from_utf8_lossy(&out.stdout), target)
             .ok_or_else(|| format!("no executable for bench target {target}"))
     }

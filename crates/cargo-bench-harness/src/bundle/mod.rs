@@ -34,6 +34,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cargo::{self, Cargo, LOCK};
 use crate::git::{Git, Snapshot};
+use crate::group::{Interrupt, output_group};
 use crate::parse::{self, Block, Source};
 use crate::runner::{BAKED, Install, RUNNER, installed_version};
 use sums::{copy_tree, fingerprint, hex, write_sums};
@@ -104,12 +105,14 @@ pub struct Tools {
     pub cargo_home: PathBuf,
     /// The directory `cargo install` runs from.
     pub home: PathBuf,
+    /// The signal that stops a build.
+    pub interrupt: Interrupt,
 }
 
 impl Tools {
-    /// The programs on PATH, and `$CARGO_HOME` else `~/.cargo`.
+    /// The programs on PATH, and `$CARGO_HOME` else `~/.cargo`, stopped by `interrupt`.
     #[must_use]
-    pub fn from_env() -> Self {
+    pub fn from_env(interrupt: &Interrupt) -> Self {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let cargo_home = std::env::var_os("CARGO_HOME")
             .filter(|value| !value.is_empty())
@@ -120,7 +123,14 @@ impl Tools {
             rustc: "rustc".into(),
             cargo_home,
             home,
+            interrupt: interrupt.clone(),
         }
+    }
+
+    /// `cargo` working in `dir`.
+    #[must_use]
+    pub fn cargo_in<'a>(&'a self, dir: &'a Path) -> Cargo<'a> {
+        Cargo::new(&self.cargo, dir, &self.interrupt)
     }
 
     fn install(&self) -> Install<'_> {
@@ -128,6 +138,7 @@ impl Tools {
             cargo: self.cargo.as_path(),
             cargo_home: self.cargo_home.as_path(),
             home: self.home.as_path(),
+            interrupt: &self.interrupt,
         }
     }
 }
@@ -208,13 +219,11 @@ fn generate_lock(
     }
     let tree = repo.join(".bench-src-lock");
     let generated = extract(&git, commit, &tree).and_then(|()| {
-        Cargo::new(&tools.cargo, &tree)
-            .generate_lockfile()
-            .map_err(|why| {
-                BundleError(format!(
-                    "{rev} commits no {LOCK} and cargo can't generate one\n{why}"
-                ))
-            })?;
+        tools.cargo_in(&tree).generate_lockfile().map_err(|why| {
+            BundleError(format!(
+                "{rev} commits no {LOCK} and cargo can't generate one\n{why}"
+            ))
+        })?;
         fs::read_to_string(tree.join(LOCK)).map_err(io_error(&tree))
     });
     fs::remove_dir_all(&tree).ok();
@@ -395,7 +404,8 @@ fn build_gungraun(
     profile: (&str, Option<&str>),
     dest: &Path,
 ) -> Result<(), BundleError> {
-    let exe = Cargo::new(&tools.cargo, tree)
+    let exe = tools
+        .cargo_in(tree)
         .bench_build(source.package, source.target, &source.features, profile)
         .map_err(|why| {
             BundleError(format!(
@@ -465,6 +475,7 @@ pub fn build_proof(tools: &Tools, tree: &Path, profile: &str, dest: &Path) -> (S
 
 /// Runs a command source's build in `tree` with `BENCH_OUT` set to `dest`.
 fn build_command(
+    tools: &Tools,
     tree: &Path,
     name: &str,
     build: &[String],
@@ -479,8 +490,7 @@ fn build_command(
     for baked in BAKED {
         command.env_remove(baked);
     }
-    let out = command
-        .output()
+    let out = output_group(&mut command, &tools.interrupt)
         .map_err(|why| BundleError(format!("{name}: build failed\n{program}: {why}")))?;
     if !out.status.success() {
         return Err(BundleError(format!(
@@ -533,7 +543,7 @@ fn selection_trees(tools: &Tools, repo: &Path, commit: &str, tree: &Path, block:
     {
         return Value::Object(trees);
     }
-    let Some(metadata) = Cargo::new(&tools.cargo, tree).metadata(&["--no-deps".to_owned()]) else {
+    let Some(metadata) = tools.cargo_in(tree).metadata(&["--no-deps".to_owned()]) else {
         return Value::Object(trees);
     };
     let packages = metadata["packages"].as_array().cloned().unwrap_or_default();
@@ -644,7 +654,8 @@ pub fn build_side(
                     features: features.clone(),
                 };
                 build_gungraun(tools, &tree, &bench, profile, &dest.join("bin"))?;
-                let digest = Cargo::new(&tools.cargo, &tree)
+                let digest = tools
+                    .cargo_in(&tree)
                     .feature_tree(package, &features)
                     .map_or_default(|text| cargo::feature_set_digest(&text));
                 feature_digests.insert(name.clone(), Value::from(digest));
@@ -663,7 +674,7 @@ pub fn build_side(
                 }
             }
             Source::Command { name, build, .. } => {
-                build_command(&tree, name, build, &dest.join("cmd").join(name))?;
+                build_command(tools, &tree, name, build, &dest.join("cmd").join(name))?;
             }
         }
     }
@@ -672,6 +683,9 @@ pub fn build_side(
     } else {
         (String::new(), String::new())
     };
+    if let Some(signal) = tools.interrupt.signal() {
+        return Err(BundleError(format!("stopped by signal {signal}")));
+    }
     let fixtures = if !block.fixtures.is_empty() && tree.join(&block.fixtures).is_dir() {
         let to = dest.join("fixtures");
         copy_tree(&tree.join(&block.fixtures), &to).map_err(io_error(&to))?;
@@ -734,7 +748,8 @@ fn apply_overlay(
         if found.is_empty() || (found.len() == 1 && found.contains(version)) {
             continue;
         }
-        Cargo::new(&tools.cargo, tree)
+        tools
+            .cargo_in(tree)
             .update_precise(krate, version)
             .map_err(|why| {
                 BundleError(format!(
@@ -764,7 +779,7 @@ fn clean(repo: &Path) {
 ///
 /// # Errors
 ///
-/// Any [`build_side`] failure, the directories removed all the same.
+/// Any [`build_side`] failure, the directories and what that side had built removed all the same.
 pub fn build_sides(
     tools: &Tools,
     repo: &Path,
@@ -772,9 +787,15 @@ pub fn build_sides(
     out: &Path,
     progress: &dyn Fn(&str),
 ) -> Result<(), BundleError> {
-    let built = sides
-        .iter()
-        .try_for_each(|side| build_side(tools, repo, side, out, progress));
+    let built = sides.iter().try_for_each(|side| {
+        build_side(tools, repo, side, out, progress).inspect_err(|_| {
+            // The manifest is written last, so a side with one is an earlier build's.
+            let dest = out.join(side.name);
+            if !dest.join(MANIFEST).is_file() {
+                fs::remove_dir_all(dest).ok();
+            }
+        })
+    });
     clean(repo);
     built
 }
@@ -818,26 +839,34 @@ pub fn build(
     Ok(sides)
 }
 
+/// Whether `out` holds files and neither side of a bundle.
+#[must_use]
+pub fn foreign(out: &Path) -> bool {
+    fs::read_dir(out).is_ok_and(|mut entries| entries.next().is_some())
+        && SIDES
+            .iter()
+            .all(|side| !out.join(side).join(MANIFEST).is_file())
+}
+
 /// Why `out` can't take this build without `--force`: it's a file, or holds something other than
-/// a bundle of the same repo and revisions. `None` when it's absent, empty or that bundle.
+/// a bundle of the same repo and revisions.
+///
+/// `None` when it's absent, empty, that bundle, or the side of it a failed build left.
 #[must_use]
 pub fn holds_another(out: &Path, repo: &str, before: &str, after: &str) -> Option<String> {
     if out.exists() && !out.is_dir() {
         return Some(format!("{} is a file", out.display()));
     }
-    // Absent or empty, so nothing to replace.
-    fs::read_dir(out).ok()?.next()?.ok()?;
-    for (side, rev) in [(SIDES[0], before), (SIDES[1], after)] {
-        let manifest: Value = fs::read(out.join(side).join(MANIFEST))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        if manifest["repo"] != repo || manifest["rev"] != rev {
-            return Some(format!(
-                "{} holds something other than a bundle of {repo} {before} against {after}",
-                out.display()
-            ));
-        }
-    }
-    None
+    let another = |side: &str, rev: &str| {
+        fs::read(out.join(side).join(MANIFEST)).is_ok_and(|bytes| {
+            let manifest: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            manifest["repo"] != repo || manifest["rev"] != rev
+        })
+    };
+    (foreign(out) || another(SIDES[0], before) || another(SIDES[1], after)).then(|| {
+        format!(
+            "{} holds something other than a bundle of {repo} {before} against {after}",
+            out.display()
+        )
+    })
 }

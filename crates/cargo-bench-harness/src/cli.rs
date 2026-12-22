@@ -13,13 +13,12 @@
 //! prompts.
 
 use std::ffi::OsString;
-use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::ab::{self, AbError, Measure, Prebuilt, Report};
@@ -28,7 +27,7 @@ use crate::callgrind;
 use crate::git::Git;
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
-use crate::lock::{lock_path, parse_duration};
+use crate::lock::{CHECKOUT_LOCK, FileLock, lock_path, parse_duration};
 use crate::micro::{self, count, perf_stat};
 use crate::remote;
 use crate::run::output;
@@ -40,7 +39,8 @@ Exit codes:
   2  usage
   3  not found: a bundle, side, run directory or host name
   4  permission: perf counters or /proc/stat unreadable
-  5  conflict: the host lock held past --lock-wait, or --out holds another bundle
+  5  conflict: another run held the host or the checkout past --lock-wait, or --out holds
+     another bundle
   128+n  stopped by signal n, after its children's process groups were killed
 remote exits with its subcommand's code.
 
@@ -69,9 +69,6 @@ pub struct Cli {
 /// The flags every subcommand takes.
 #[derive(Debug, Args)]
 pub struct Global {
-    /// More detail on stderr, repeatable
-    #[arg(short, long, action = ArgAction::Count, global = true)]
-    pub verbose: u8,
     /// Bare values only on stdout, for piping
     #[arg(short, long, global = true)]
     pub quiet: bool,
@@ -81,7 +78,7 @@ pub struct Global {
     /// The hosts file `remote` reads
     #[arg(short, long, value_name = "FILE", global = true)]
     pub config: Option<PathBuf>,
-    /// Debug-level diagnostics on stderr
+    /// When each step of `remote` ends, on stderr
     #[arg(short, long, global = true)]
     pub debug: bool,
 }
@@ -163,7 +160,7 @@ pub struct AbRun {
     #[arg(long, value_name = "REV", group = "input")]
     pub base: Option<String>,
     /// The head revision, else the working tree
-    #[arg(long, value_name = "REV", requires = "base")]
+    #[arg(long, value_name = "REV", conflicts_with = "exe")]
     pub head: Option<String>,
     /// A prebuilt bench executable, the base of the pair
     #[arg(long, value_name = "PATH", group = "input", requires = "against")]
@@ -193,7 +190,7 @@ pub struct AbRun {
     #[arg(long, value_name = "TARGET", requires = "exe")]
     pub bench: Option<String>,
     /// Rebuild the base twice more for a build floor, without which no win is claimed
-    #[arg(long)]
+    #[arg(long, conflicts_with = "exe")]
     pub build_floor: bool,
     /// Rebuild both sides once more to settle a row near its build floor
     #[arg(long, requires = "build_floor")]
@@ -206,13 +203,13 @@ pub struct AbRun {
     pub no_host_check: bool,
 }
 
-/// The CPUs a run pins to and how long it waits for the host lock.
+/// The CPUs a run pins to and how long it waits for another run.
 #[derive(Debug, Args)]
 pub struct Pinning {
     /// The CPUs to pin to, else two physical cores picked from /sys
     #[arg(long, value_name = "LIST", default_value = "auto", value_parser = host::parse_cpus)]
     pub cpus: CpuChoice,
-    /// How long to wait for the host lock, such as 15m
+    /// How long to wait while another run holds the host or this checkout, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
 }
@@ -325,7 +322,7 @@ pub struct Callgrind {
     /// The CPUs both sides run pinned to, else two physical cores picked from /sys
     #[arg(long, value_name = "LIST", default_value = "auto", value_parser = host::parse_cpus)]
     pub cpus: CpuChoice,
-    /// How long to wait for the host lock, such as 15m
+    /// How long to wait while another run holds the host or this checkout, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
 }
@@ -438,7 +435,7 @@ pub struct MicroAb {
     /// Each repeat's full-precision figures, and no verdict
     #[arg(long)]
     pub raw: bool,
-    /// How long to wait for the host lock, such as 15m
+    /// How long to wait while another run holds the host or this checkout, such as 15m
     #[arg(long, value_name = "DURATION", default_value = "15m", value_parser = duration)]
     pub lock_wait: Duration,
 }
@@ -493,7 +490,8 @@ pub enum Exit {
     NotFound,
     /// Perf counters or `/proc/stat` can't be read.
     Permission,
-    /// The host lock was held past `--lock-wait`, or `--out` holds another bundle.
+    /// Another run held the host or the checkout past `--lock-wait`, or `--out` holds another
+    /// bundle.
     Conflict,
     /// A signal stopped it after its children were killed: its number.
     Interrupted(i32),
@@ -717,6 +715,20 @@ fn ab_failure(why: &AbError, input: Value) -> Failure {
     }
 }
 
+/// Takes the lock on `repo`'s checkout, which a command that builds there holds until it ends,
+/// waiting up to `wait` for another.
+fn hold_checkout(
+    tools: &Tools,
+    repo: &Path,
+    wait: Duration,
+    say: &dyn Fn(&str),
+) -> Result<FileLock, AbError> {
+    let path = Git::new(&tools.git, repo)
+        .own_path(CHECKOUT_LOCK)
+        .ok_or_else(|| AbError::Failed(format!("git names no directory for {}", repo.display())))?;
+    Ok(host::take_lock(&path, wait, &tools.interrupt, say)?)
+}
+
 /// How a measured A/B measures: the host check unless `--no-host-check`, which exploratory mode
 /// allows and the run record names.
 fn measure_of(
@@ -806,7 +818,7 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
     let progress = progress(global, "ab");
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
-    let tools = Tools::from_env();
+    let tools = Tools::from_env(&interrupt);
     let here =
         std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
     let repo = Git::top_level(&tools.git, &here);
@@ -839,9 +851,8 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
         let repo = repo
             .ok_or_else(|| failed(format!("{} isn't inside a git repository", here.display())))?;
         let base = args.base.as_deref().unwrap_or("HEAD");
-        let foreign = fs::read_dir(&out).is_ok_and(|mut entries| entries.next().is_some())
-            && !out.join(bundle::SIDES[0]).join(bundle::MANIFEST).is_file();
-        if foreign {
+        // The default directory is this command's own, whatever an earlier run left in it.
+        if args.out.is_some() && bundle::foreign(&out) {
             return Err(ab_failure(
                 &AbError::Conflict(format!(
                     "{} holds something other than a bundle",
@@ -850,6 +861,8 @@ fn ab_exploratory(global: &Global, args: &AbRun) -> Result<Done, Failure> {
                 input,
             ));
         }
+        let _checkout = hold_checkout(&tools, &repo, how.lock_wait, &progress)
+            .map_err(|why| ab_failure(&why, input.clone()))?;
         let request = Request {
             repo: &repo,
             before: base,
@@ -876,7 +889,8 @@ fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
     let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
-    let tools = Tools::from_env();
+    let tools = Tools::from_env(&interrupt);
+    let progress = progress(global, "callgrind");
     let here =
         std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
     let repo = Git::top_level(&tools.git, &here);
@@ -906,6 +920,11 @@ fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
         Some(out) => path(out)?,
         None => root.join("target").join("bench-harness").join("callgrind"),
     };
+    let builds = !matches!(read, callgrind::Input::Prebuilt { .. });
+    let _checkout = builds
+        .then(|| hold_checkout(&tools, &root, args.lock_wait, &progress))
+        .transpose()
+        .map_err(|why| ab_failure(&why, input.clone()))?;
     let asked = callgrind::Run {
         input: read,
         repo: root,
@@ -917,9 +936,8 @@ fn callgrind(global: &Global, args: &Callgrind) -> Result<Done, Failure> {
         cpus: args.cpus.clone(),
         lock_wait: args.lock_wait,
     };
-    let (report, record) =
-        callgrind::run(&tools, &asked, &progress(global, "callgrind"), &interrupt)
-            .map_err(|why| ab_failure(&why, input.clone()))?;
+    let (report, record) = callgrind::run(&tools, &asked, &progress, &interrupt)
+        .map_err(|why| ab_failure(&why, input.clone()))?;
     for warning in &report.warnings {
         eprintln!("callgrind: {warning}");
     }
@@ -1042,7 +1060,8 @@ fn micro_ab(global: &Global, args: &MicroAb) -> Result<Done, Failure> {
     let cpus = micro_cpus(args.pin, args.elapsed, &input)?;
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
-    let tools = Tools::from_env();
+    let tools = Tools::from_env(&interrupt);
+    let progress = progress(global, "micro ab");
     let here =
         std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
     let found = Git::top_level(&tools.git, &here);
@@ -1057,13 +1076,13 @@ fn micro_ab(global: &Global, args: &MicroAb) -> Result<Done, Failure> {
         (_, _, true) => micro::ab::Builds::Control,
         _ => micro::ab::Builds::Tree,
     };
-    let needs_git = matches!(
+    let two_builds = matches!(
         builds,
         micro::ab::Builds::Base(_) | micro::ab::Builds::Control
     );
     let repo = match found {
         Some(repo) => repo,
-        None if needs_git => {
+        None if two_builds => {
             return Err(failed(format!(
                 "{} isn't inside a git repository",
                 here.display()
@@ -1071,6 +1090,10 @@ fn micro_ab(global: &Global, args: &MicroAb) -> Result<Done, Failure> {
         }
         None => here,
     };
+    let _checkout = two_builds
+        .then(|| hold_checkout(&tools, &repo, args.lock_wait, &progress))
+        .transpose()
+        .map_err(|why| ab_failure(&why, input.clone()))?;
     let measure = if args.elapsed {
         perf_stat::Measure::Elapsed
     } else if args.callgrind {
@@ -1096,7 +1119,7 @@ fn micro_ab(global: &Global, args: &MicroAb) -> Result<Done, Failure> {
         lock_wait: args.lock_wait,
         repo,
     };
-    let (report, record) = micro::ab::run(&tools, &ask, &progress(global, "micro ab"), &interrupt)
+    let (report, record) = micro::ab::run(&tools, &ask, &progress, &interrupt)
         .map_err(|why| ab_failure(&why, input.clone()))?;
     let mut json = report.json;
     json["host_check"] = record["host_check"].clone();
@@ -1124,7 +1147,7 @@ fn micro_pgo(args: &MicroPgo) -> Result<Done, Failure> {
     let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
     let interrupt =
         Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
-    let tools = Tools::from_env();
+    let tools = Tools::from_env(&interrupt);
     let here =
         std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
     let ask = micro::pgo::Ask {
@@ -1163,14 +1186,11 @@ pub(crate) fn absolute(path: &Path) -> std::io::Result<PathBuf> {
 
 /// `ab build`: the repo holding the working directory, built into `--out`.
 fn ab_build(global: &Global, build: &AbBuild) -> Result<Done, Failure> {
-    let failed = |message: String| Failure {
-        exit: Exit::Failed,
-        message,
-        input: json!({ "command": "ab build", "before": build.before, "after": build.after }),
-        suggestion: "fix what the message names, then run it again".to_owned(),
-        retryable: false,
-    };
-    let tools = Tools::from_env();
+    let input = json!({ "command": "ab build", "before": build.before, "after": build.after });
+    let failed = |why: String| ab_failure(&AbError::Failed(why), input.clone());
+    let interrupt =
+        Interrupt::install().map_err(|why| failed(format!("signal handlers: {why}")))?;
+    let tools = Tools::from_env(&interrupt);
     let here =
         std::env::current_dir().map_err(|why| failed(format!("the working directory: {why}")))?;
     let repo = Git::top_level(&tools.git, &here)
@@ -1200,9 +1220,15 @@ fn ab_build(global: &Global, build: &AbBuild) -> Result<Done, Failure> {
     let sides = if build.dry_run {
         bundle::plan(&tools, &request)
     } else {
-        bundle::build(&tools, &request, &progress(global, "ab build"))
+        let progress = progress(global, "ab build");
+        let _checkout = hold_checkout(&tools, &repo, host::WAIT, &progress)
+            .map_err(|why| ab_failure(&why, input.clone()))?;
+        bundle::build(&tools, &request, &progress)
+    };
+    if let Some(signal) = interrupt.signal() {
+        return Err(ab_failure(&AbError::Interrupted(signal), input));
     }
-    .map_err(|why| failed(why.0))?;
+    let sides = sides.map_err(|why| failed(why.0))?;
     let listed: Vec<Value> = sides
         .iter()
         .map(|side| {
@@ -1361,7 +1387,7 @@ mod tests {
 
     #[test]
     fn each_subcommand_parses_its_flags_and_refuses_a_wrong_mix() {
-        let cases: [(&str, Result<(), ErrorKind>); 38] = [
+        let cases: [(&str, Result<(), ErrorKind>); 41] = [
             (
                 "host check --cpus 0 --warm 0 --wait 90 --lock-wait 1h",
                 Ok(()),
@@ -1395,6 +1421,16 @@ mod tests {
                 Err(ErrorKind::ArgumentConflict),
             ),
             ("ab --exe a", Err(ErrorKind::MissingRequiredArgument)),
+            // A prebuilt pair has no source to rebuild for a floor, and names its own head.
+            (
+                "ab --exe a --against b --build-floor",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            (
+                "ab --exe a --against b --head v2",
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            ("ab --head v2", Err(ErrorKind::MissingRequiredArgument)),
             (
                 "ab --base v1 --recheck",
                 Err(ErrorKind::MissingRequiredArgument),
@@ -1478,7 +1514,6 @@ mod tests {
         assert_eq!(global.output, Some(Output::Json));
         assert_eq!(remote.args.len(), 5, "{:?}", remote.args);
         assert_eq!(parse("-V").map(|_| ()), Err(ErrorKind::DisplayVersion));
-        assert!(parse("-vv host check").is_ok_and(|cli| cli.global.verbose == 2));
     }
 
     /// A failure is data: its exit code, `error_type` and the command named. `remote` relays its

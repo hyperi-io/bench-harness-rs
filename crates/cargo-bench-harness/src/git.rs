@@ -74,6 +74,13 @@ impl<'a> Git<'a> {
             .map(PathBuf::from)
     }
 
+    /// Where git keeps `name` for this checkout, inside its git directory, `None` outside one.
+    #[must_use]
+    pub fn own_path(&self, name: &str) -> Option<PathBuf> {
+        self.text(&["rev-parse", "--git-path", name])
+            .map(|path| self.repo.join(path))
+    }
+
     /// The full id of the commit `rev` names, `None` when it names none.
     #[must_use]
     pub fn commit(&self, rev: &str) -> Option<String> {
@@ -153,12 +160,7 @@ impl<'a> Git<'a> {
             .commit("HEAD")
             .ok_or_else(|| "the working tree has no HEAD commit".to_owned())?;
         let index = self
-            .text(&[
-                "rev-parse",
-                "--git-path",
-                &format!("bench-harness-{}.index", std::process::id()),
-            ])
-            .map(|path| self.repo.join(path))
+            .own_path(&format!("bench-harness-{}.index", std::process::id()))
             .ok_or_else(|| "git can't name a private index".to_owned())?;
         let snapshot = self.snapshot_into(&index, excludes, parent);
         fs::remove_file(&index).ok();

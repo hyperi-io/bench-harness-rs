@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::cargo::{Cargo, GUNGRAUN};
+use crate::group::{Interrupt, output_group};
 
 /// The runner's binary and package name.
 pub const RUNNER: &str = "gungraun-runner";
@@ -32,15 +33,12 @@ pub const BAKED: [&str; 3] = [
     "CARGO_BIN_EXE_gungraun-runner",
 ];
 
-/// The gungraun versions `dir` resolves with `feature_args`, `None` when cargo fails. Only packages
-/// in the resolve graph count, so a gungraun behind a bench feature counts only with it on.
+/// The gungraun versions `cargo`'s directory resolves with `feature_args`, `None` when cargo fails.
+/// Only packages in the resolve graph count, so a gungraun behind a bench feature counts only with
+/// it on.
 #[must_use]
-pub fn resolved_versions(
-    cargo: &Path,
-    dir: &Path,
-    feature_args: &[String],
-) -> Option<BTreeSet<String>> {
-    let metadata = Cargo::new(cargo, dir).metadata(feature_args)?;
+pub fn resolved_versions(cargo: Cargo<'_>, feature_args: &[String]) -> Option<BTreeSet<String>> {
+    let metadata = cargo.metadata(feature_args)?;
     let resolved: BTreeSet<&str> = metadata["resolve"]["nodes"]
         .as_array()
         .into_iter()
@@ -98,6 +96,8 @@ pub struct Install<'a> {
     pub cargo_home: &'a Path,
     /// The directory `cargo install` runs from, so no project's toolchain file picks the toolchain.
     pub home: &'a Path,
+    /// The signal that stops it.
+    pub interrupt: &'a Interrupt,
 }
 
 impl Install<'_> {
@@ -113,7 +113,8 @@ impl Install<'_> {
         feature_args: &[String],
         copy_to: Option<&Path>,
     ) -> Result<PathBuf, String> {
-        let versions = resolved_versions(self.cargo, dir, feature_args)
+        let cargo = Cargo::new(self.cargo, dir, self.interrupt);
+        let versions = resolved_versions(cargo, feature_args)
             .ok_or_else(|| format!("{RUNNER}: cargo metadata failed in {}", dir.display()))?;
         let version = match versions.iter().collect::<Vec<_>>().as_slice() {
             [] => {
@@ -138,7 +139,8 @@ impl Install<'_> {
                 .parent()
                 .and_then(Path::parent)
                 .unwrap_or(self.cargo_home);
-            let out = Command::new(self.cargo)
+            let mut install = Command::new(self.cargo);
+            install
                 .current_dir(self.home)
                 .args([
                     "install",
@@ -148,8 +150,8 @@ impl Install<'_> {
                     "--locked",
                     "--root",
                 ])
-                .arg(root)
-                .output()
+                .arg(root);
+            let out = output_group(&mut install, self.interrupt)
                 .map_err(|why| format!("{RUNNER}: cargo install of {version} failed: {why}"))?;
             if !out.status.success() || installed_version(&binary).as_deref() != Some(&version) {
                 return Err(format!(

@@ -14,7 +14,7 @@
 
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -24,6 +24,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 
 /// How often a running child is checked.
 const POLL: Duration = Duration::from_millis(50);
+/// How long one build step may take.
+pub const BUILD_LIMIT: Duration = Duration::from_hours(24);
 /// The signals that stop a run: Ctrl-C, `kill` and a closed terminal.
 const STOPS: [Signal; 3] = [Signal::INT, Signal::TERM, Signal::HUP];
 
@@ -137,6 +139,28 @@ pub fn feed_group(
     interrupt: &Interrupt,
 ) -> io::Result<Captured> {
     captured(command, Some(input), timeout, interrupt)
+}
+
+/// [`Command::output`] in a process group of its own, killed whole when `interrupt` records a
+/// signal.
+///
+/// # Errors
+///
+/// The child can't start or be read, runs past [`BUILD_LIMIT`], or a signal stopped it.
+pub fn output_group(command: &mut Command, interrupt: &Interrupt) -> io::Result<Output> {
+    let captured = capture_group(command.stdin(Stdio::null()), BUILD_LIMIT, interrupt)?;
+    match captured.ended {
+        Ended::Exited(status) => Ok(Output {
+            status,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+        }),
+        Ended::TimedOut => Err(io::Error::other(format!(
+            "ran past {}h",
+            BUILD_LIMIT.as_secs() / 3600
+        ))),
+        Ended::Interrupted(signal) => Err(io::Error::other(format!("stopped by signal {signal}"))),
+    }
 }
 
 fn captured(

@@ -11,8 +11,9 @@
 //! Pair changes from ABBA reads, the regression and win bands, the gate, net rows and floors, and
 //! the tick, host, control, near-floor and warm-count rules that qualify a verdict. An exploratory
 //! A/B, CI's gate and [`report`](crate::report) all decide here, so one set of reads gets one
-//! answer. The verdict text is hyperi-ci's `bench table --reuse` text, so a table row reads the same
-//! whichever tool wrote it.
+//! answer. The verdict text is hyperi-ci's `bench table --reuse` text. Two rules go past that
+//! command's: an instruction count is judged on at least [`COUNT_FLOOR`], and an arm interference
+//! can't move keeps its verdict through a short read ([`TickCheck::insensitive`]).
 //!
 //! # Precision
 //!

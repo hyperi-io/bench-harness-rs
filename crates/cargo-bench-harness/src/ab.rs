@@ -24,7 +24,7 @@ use crate::bundle::open::{self, OpenSide};
 use crate::bundle::{FLOOR_SIDES, MANIFEST, RECHECK_SIDES, SIDES};
 use crate::group::Interrupt;
 use crate::host::{self, CpuChoice, HostError, Plan, Session};
-use crate::lock::{HostLock, lock_path};
+use crate::lock::{FileLock, lock_path};
 use crate::parse::{self, Block, Source};
 use crate::run::compare::{self, Context, Outcome};
 use crate::run::output::{self, run_id};
@@ -110,7 +110,7 @@ pub struct Report {
 enum Held {
     Session(Session),
     /// The lock alone, with the CPUs pinned to, empty when none were named.
-    Lock(HostLock, Vec<usize>),
+    Lock(FileLock, Vec<usize>),
 }
 
 impl Held {

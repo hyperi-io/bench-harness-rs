@@ -32,7 +32,8 @@ fn vectors() -> Value {
 }
 
 /// perf stat's lines and Callgrind's count read as `bench_optimised.py` reads them, and each it
-/// refused refused with its message.
+/// refused refused with its message. An event whose name is part of another's keeps its own count,
+/// where `bench_optimised.py` adds the two.
 #[test]
 fn a_count_reads_as_bench_optimised_reads_it() {
     let vectors = vectors();
@@ -61,6 +62,16 @@ fn a_count_reads_as_bench_optimised_reads_it() {
         let got = parse_callgrind(case["stderr"].as_str().unwrap());
         assert_eq!(got, case["count"].as_u64(), "{}", case["name"]);
     }
+    let own = [
+        ("instructions:u", 900),
+        ("branch-instructions:u", 40),
+        ("cpu_core/slots/", 7),
+    ]
+    .map(|(event, count)| (event.to_owned(), count));
+    let stderr = "900,,cpu_core/instructions/u,9,100.00,,\n40,,branch-instructions:u,9,100.00,,\n\
+                  7,,cpu_core/slots/,9,100.00,,\n";
+    let events = own.clone().map(|(event, _)| event);
+    assert_eq!(parse_perf(stderr, &events), Ok(own.to_vec()));
 }
 
 /// N is sized from the same timed runs to the same value, the runs asked for in the same order,

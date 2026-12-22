@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use bench_harness::topology;
 use cargo_bench_harness::bundle::Tools;
+use cargo_bench_harness::group::Interrupt;
 use cargo_bench_harness::host;
-use cargo_bench_harness::lock::{HostLock, LockError};
+use cargo_bench_harness::lock::{FileLock, LockError};
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
@@ -162,13 +163,14 @@ pub fn script(path: &Path, body: &str) -> PathBuf {
 /// and appends to `bench-debug` its target and every profile `debug` setting it was given. `build`
 /// makes an example from the `example.sh` template, the tree's `slopes` and the build number when
 /// `drift` exists, and appends to `build-dirs` where it ran and whether a `target` was there. `clean`
-/// and `pgo` only record their call.
+/// and `pgo` only record their call. With `hangs` there, every call runs until it's killed.
 pub fn fake_cargo(dir: &Path) -> PathBuf {
     let control = dir.display();
     script(
         &dir.join("bin").join("cargo"),
         &format!(
             r#"echo "$*" >> "{control}/calls"
+if [ -f "{control}/hangs" ]; then sleep 97; exit 1; fi
 case "$1" in
   metadata)
     [ -f "{control}/metadata.json" ] || exit 1
@@ -237,7 +239,7 @@ pub fn metadata(resolved: &[&str], unresolved: &[&str]) -> String {
 
 /// The real programs, with `cargo` replaced when given and `$CARGO_HOME` at `cargo_home`.
 pub fn tools(cargo: Option<PathBuf>, cargo_home: &Path) -> Tools {
-    let mut tools = Tools::from_env();
+    let mut tools = Tools::from_env(&Interrupt::default());
     if let Some(cargo) = cargo {
         tools.cargo = cargo;
     }
@@ -292,8 +294,8 @@ pub fn until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Takes the host lock at `path`, trying for `wait`.
-pub fn take(path: &Path, wait: Duration) -> Result<HostLock, LockError> {
-    HostLock::acquire(path, wait, |nap| {
+pub fn take(path: &Path, wait: Duration) -> Result<FileLock, LockError> {
+    FileLock::acquire(path, wait, |nap| {
         std::thread::sleep(nap);
         Ok(())
     })
