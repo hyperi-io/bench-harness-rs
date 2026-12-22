@@ -29,4 +29,4 @@ rsync -a quiet:bench/bundle/runs target/bundle/
 
 The host needs `perf` and the same CPU architecture, and no Rust.
 
-See [what a run checks](checks.md) and [reports](reports.md).
+See [what a run checks](checks.md).

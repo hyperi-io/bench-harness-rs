@@ -47,13 +47,10 @@
 //! `{cpu, sibling_cpu, interval_ticks, sibling_busy_ticks}` for each masked CPU, and every observed row adds
 //! `host`, `{hostname, cpu_model, kernel}`.
 //!
-//! # Reports and verdicts
+//! # Verdicts
 //!
-//! The [`report`] module and the `bench-report` binary turn `result` rows (each a metric's `value`
-//! for one operation) into markdown or HTML tables. They only read rows, so a run that never calls
-//! them writes the same JSON lines. The [`verdict`] module judges an A/B comparison from its reads,
-//! and the report takes its verdicts from there. [`row`] has the row prefix and id forms a reader
-//! needs, and [`topology`] the CPU topology a host check reads.
+//! The [`verdict`] module judges an A/B comparison from its reads. [`row`] has the row prefix and id
+//! forms a reader needs, and [`topology`] the CPU topology a host check reads.
 
 #![allow(
     clippy::panic,
@@ -68,7 +65,6 @@ mod fixtures;
 mod inventory;
 mod noise;
 mod pin;
-pub mod report;
 pub mod row;
 mod sink;
 mod sys;

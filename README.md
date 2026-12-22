@@ -80,16 +80,11 @@ cargo bench-harness ab --base main
 
 New to it? [Getting started](docs/getting-started.md) goes from an empty project to a first verdict.
 
-## Reports
-
-The `bench-report` command turns `result` rows, a metric's value for one operation, into Markdown or HTML tables. It prints each arm's values, an A/B against a base, or each job against what you'd otherwise use. More on [reports](docs/reports.md).
-
 ## Docs and help
 
 - [Getting started](docs/getting-started.md)
 - [What a run checks](docs/checks.md)
 - [Running it](docs/running.md)
-- [Reports](docs/reports.md)
 - Every field a row has is in the crate docs (`cargo doc -p bench-harness --open`).
 
 Questions and bugs go to [the issues](https://github.com/hyperi-io/bench-harness-rs/issues). [CONTRIBUTING.md](CONTRIBUTING.md) covers pull requests.
