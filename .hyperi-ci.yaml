@@ -40,12 +40,11 @@ build:
   rust:
     features: all
     targets: []
-    # Both binaries build for any x86-64 CPU, so neither needs a floor guard.
+    # The binary builds for any x86-64 CPU, so it needs no floor guard.
     cpu_floor:
       enabled: false
 release:
   enabled: true
   channel: alpha
   destinations:
-    # docs/getting-started.md sends people to the GitHub Release for a binary.
     binaries: github-releases

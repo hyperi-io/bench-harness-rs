@@ -12,6 +12,8 @@ It runs on Linux only, because it reads affinity, `/proc`, `/sys` and perf event
 | `BENCH_N` | you | Replaces each warm arm's iteration count, for diagnosis |
 | `BENCH_BUILD_CLASS` | you | The `build_class` rows have, `bench` by default |
 
+`cargo bench-harness ab` sets `BENCH_BUILD_CLASS` to the `bench:` block's `profile`.
+
 With no `BENCH_FIXTURES`, the corpus is a `corpus` directory beside the executable, else the checkout under cargo. With no `BENCH_HARNESS_MEM_MB`, the slice cap is a quarter of the cgroup's `memory.max`, else of `MemAvailable`. With `BENCH_ROWS_FILE` set, a run that can't pin or read `/proc/stat` fails. Rows from a `BENCH_N` run are marked, and are never a gate result.
 
 `cargo bench-harness` reads two more. It builds in a new directory under `TMPDIR`, `/tmp` by default, and removes that directory when it ends. Set `TMPDIR` to a disk with room for a few release builds where `/tmp` is small or can't run programs. `BENCH_HARNESS_LOCK` is the file every run on the host takes turns on, `/run/lock/bench-harness.lock` by default.
