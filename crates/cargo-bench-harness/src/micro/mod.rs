@@ -1,6 +1,6 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/micro/mod.rs
-// Purpose:   Micro benches: an example's arms counted, timed and compared, and a PGO bench build
+// Purpose:   Micro benches: an example's arms counted, timed and compared
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -9,33 +9,31 @@
 //! Micro benches: an example that runs `<exe> <arm> <n>`, one primitive against its alternative,
 //! counted under perf stat or Callgrind, or timed.
 //!
-//! [`count`] gives raw counts at the iterations asked, [`ab`] an estimate an iteration for each
-//! arm of one build or two, and [`pgo`] builds a bench target through PGO and BOLT. Every count
-//! and timing runs in one host session: the host lock, and this process pinned to the host
-//! check's CPUs, which every child inherits.
+//! [`count`](count()) gives raw counts at the iterations asked, and [`ab`] an estimate an iteration
+//! for each arm of one build or two. Every count and timing runs in one host session: the host
+//! lock, and this process pinned to the host check's CPUs, which every child inherits.
 
 pub mod ab;
-pub mod count;
 pub mod perf_stat;
-pub mod pgo;
 
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::ab::AbError;
-use crate::cargo::python_list;
-use crate::group::{Ended, Interrupt, capture_group};
-use crate::host::{self, CpuChoice, Plan, Session};
-use crate::lock::lock_path;
+use serde_json::{Map, Value, json};
+
+use crate::error::Error;
+use crate::group::{Interrupt, output_group, shown};
+use crate::host::{CpuChoice, Plan, Session};
+use perf_stat::Counter;
 
 /// glibc's per-thread malloc cache. Its state differs between processes and moves an instruction
 /// count by about 3%, so every measured run raises it.
 pub const TCACHE: u32 = 4096;
 /// The CPU a shared bench slot hands a job, which takes the place of `--pin`.
 pub const SHARED_CPU: &str = "HYPERI_AI_BENCH_CPU";
-/// How long one run of an example may take before its process group is killed.
-pub const RUN_LIMIT: Duration = Duration::from_hours(4);
+/// The name a Callgrind count goes by.
+pub const CALLGRIND_EVENT: &str = "Ir";
 
 /// `GLIBC_TUNABLES` for a measured run: any already set, then the malloc cache at `tcache`.
 #[must_use]
@@ -47,14 +45,11 @@ pub fn tunables(existing: Option<&str>, tcache: u32) -> String {
     }
 }
 
-/// The command that runs `exe` with `args` as a measured run, its malloc cache at `tcache`.
-#[must_use]
-pub fn measured(exe: &Path, args: &[String], tcache: u32) -> Command {
-    let mut command = Command::new(exe);
+/// `program` as a measured run, its malloc cache at `tcache`.
+fn measured(program: &Path, tcache: u32) -> Command {
+    let mut command = Command::new(program);
     let existing = std::env::var("GLIBC_TUNABLES").ok();
-    command
-        .args(args)
-        .env("GLIBC_TUNABLES", tunables(existing.as_deref(), tcache));
+    command.env("GLIBC_TUNABLES", tunables(existing.as_deref(), tcache));
     command
 }
 
@@ -81,73 +76,33 @@ pub fn cpus(shared: Option<&str>, pin: Option<usize>, elapsed: bool) -> Result<C
 }
 
 /// The host check a micro run makes. A count doesn't move with the host's load, so it waits for
-/// none. A timing waits for a quiet host, as a W bench's run does.
+/// none. A timing waits for a quiet host, as a W bench's run does, and warms its own arm.
 #[must_use]
-pub const fn plan(cpus: CpuChoice, elapsed: bool) -> Plan {
+pub fn plan(cpus: CpuChoice, elapsed: bool) -> Plan {
     if elapsed {
         Plan {
-            cpus,
-            load_ceiling: host::LOAD_CEILING,
-            wait: host::WAIT,
             warm: Duration::ZERO,
+            ..Plan::full(cpus)
         }
     } else {
         Plan::pin_only(cpus)
     }
 }
 
-/// Opens the session a micro run measures in, telling `say` of each wait.
-///
-/// # Errors
-///
-/// The lock is held past `lock_wait`, the check fails, or a signal arrives.
-pub fn session(
-    cpus: CpuChoice,
-    elapsed: bool,
-    lock_wait: Duration,
-    interrupt: &Interrupt,
-    say: &dyn Fn(&str),
-) -> Result<Session, AbError> {
-    Ok(Session::open(
-        &lock_path(),
-        lock_wait,
-        &plan(cpus, elapsed),
-        interrupt,
-        say,
-    )?)
-}
-
-/// What a run printed, once it exited 0.
+/// What a run printed, stdout then stderr, once it exited 0.
 ///
 /// # Errors
 ///
 /// The program can't start, exits non-zero (its stderr in the message), runs past its time, or a
 /// signal arrives.
-pub fn run_out(command: &mut Command, interrupt: &Interrupt) -> Result<(String, String), AbError> {
-    let argv = shown(command);
-    let captured = capture_group(command, RUN_LIMIT, interrupt)
-        .map_err(|why| AbError::Failed(format!("{argv}: {why}")))?;
-    let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&captured.stderr).into_owned();
-    match captured.ended {
-        Ended::Exited(status) if status.success() => Ok((stdout, stderr)),
-        Ended::Exited(_) => Err(AbError::Failed(format!("{argv} failed:\n{stderr}"))),
-        Ended::TimedOut => Err(AbError::Failed(format!(
-            "{argv} ran past {}h",
-            RUN_LIMIT.as_secs() / 3600
-        ))),
-        Ended::Interrupted(signal) => Err(AbError::Interrupted(signal)),
+pub fn run_out(command: &mut Command, interrupt: &Interrupt) -> Result<(String, String), Error> {
+    let out = output_group(command, interrupt)?;
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        let line = shown(command);
+        return Err(Error::Failed(format!("{line} failed:\n{stderr}")));
     }
-}
-
-/// A command as a shell line shows it.
-#[must_use]
-pub fn shown(command: &Command) -> String {
-    std::iter::once(command.get_program())
-        .chain(command.get_args())
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
+    Ok((String::from_utf8_lossy(&out.stdout).into_owned(), stderr))
 }
 
 /// The arms `exe list` prints, split on whitespace.
@@ -155,10 +110,8 @@ pub fn shown(command: &Command) -> String {
 /// # Errors
 ///
 /// `exe list` fails.
-pub fn arms(exe: &Path, interrupt: &Interrupt) -> Result<Vec<String>, AbError> {
-    let mut command = Command::new(exe);
-    command.arg("list");
-    let (stdout, _) = run_out(&mut command, interrupt)?;
+pub fn arms(exe: &Path, interrupt: &Interrupt) -> Result<Vec<String>, Error> {
+    let (stdout, _) = run_out(Command::new(exe).arg("list"), interrupt)?;
     Ok(stdout.split_whitespace().map(str::to_owned).collect())
 }
 
@@ -176,23 +129,82 @@ pub fn chosen_arms(
         return Ok(listed.to_vec());
     };
     let chosen: Vec<String> = wanted.split(',').map(str::to_owned).collect();
-    let missing: Vec<String> = chosen
+    let missing: Vec<&str> = chosen
         .iter()
         .filter(|arm| !listed.contains(arm))
-        .cloned()
+        .map(String::as_str)
         .collect();
     if missing.is_empty() {
-        Ok(chosen)
-    } else {
-        let name = exe
-            .file_name()
-            .map_or_default(|name| name.to_string_lossy().into_owned());
-        Err(format!(
-            "{name} has no arm {}, it has {}",
-            python_list(&missing),
-            python_list(listed)
-        ))
+        return Ok(chosen);
     }
+    Err(format!(
+        "{} has no arm {}, it has {}",
+        exe.display(),
+        missing.join(", "),
+        listed.join(", ")
+    ))
+}
+
+/// What `micro count` counts.
+#[derive(Clone, Debug)]
+pub struct Ask<'a> {
+    /// The example.
+    pub exe: &'a Path,
+    /// Its arm.
+    pub arm: &'a str,
+    /// The iterations, each counted in turn.
+    pub iterations: &'a [u64],
+    /// perf's events, empty for Callgrind's count.
+    pub events: Vec<String>,
+    /// glibc's malloc cache count.
+    pub tcache: u32,
+    /// The CPUs.
+    pub cpus: CpuChoice,
+    /// How long to wait for the host lock.
+    pub lock_wait: Duration,
+}
+
+/// One count: the iterations, then each event's count in the order asked.
+pub type Counted = (u64, Vec<(String, u64)>);
+
+/// Counts `ask.arm` at each of `ask.iterations` under one host session, so a caller's sample
+/// sequence shares one lock and one pick. Returns the counts and the session's record.
+///
+/// # Errors
+///
+/// The lock is held, the host check fails, a count fails, or a signal arrives.
+pub fn count(
+    ask: &Ask<'_>,
+    progress: &dyn Fn(&str),
+    interrupt: &Interrupt,
+) -> Result<(Vec<Counted>, Value), Error> {
+    let plan = plan(ask.cpus.clone(), false);
+    let session = Session::open(ask.lock_wait, &plan, interrupt, progress)?;
+    let counter = Counter {
+        tcache: ask.tcache,
+        interrupt,
+    };
+    let mut readings = Vec::with_capacity(ask.iterations.len());
+    for &n in ask.iterations {
+        let counts = if ask.events.is_empty() {
+            let count = counter.callgrind(ask.exe, ask.arm, n)?;
+            vec![(CALLGRIND_EVENT.to_owned(), count)]
+        } else {
+            counter.perf(ask.exe, ask.arm, n, &ask.events)?
+        };
+        readings.push((n, counts));
+    }
+    Ok((readings, session.close()))
+}
+
+/// A count as JSON.
+#[must_use]
+pub fn count_json((n, counts): &Counted) -> Value {
+    let counts: Map<String, Value> = counts
+        .iter()
+        .map(|(event, count)| (event.clone(), Value::from(*count)))
+        .collect();
+    json!({ "n": n, "counts": counts })
 }
 
 #[cfg(test)]
@@ -252,7 +264,7 @@ mod tests {
             (Some("c,a"), Ok(vec!["c", "a"])),
             (
                 Some("a,z"),
-                Err("instr_csv has no arm ['z'], it has ['a', 'b', 'c']"),
+                Err("/x/instr_csv has no arm z, it has a, b, c"),
             ),
         ] {
             let want = want

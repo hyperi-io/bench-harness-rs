@@ -7,17 +7,16 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! One run of an example's arm, `<exe> <arm> <n>`: counted by `perf stat`, counted under
-//! Callgrind, or timed. The counts are read as grippo's `bench_optimised.py` reads them.
+//! Callgrind, or timed.
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use super::{measured, run_out, shown};
-use crate::ab::AbError;
-use crate::group::Interrupt;
-use crate::run_record::python_lines;
+use super::{measured, run_out};
+use crate::error::Error;
+use crate::group::{Interrupt, shown};
 
 /// The event a count reads by default.
 pub const INSTRUCTIONS: &str = "instructions:u";
@@ -26,7 +25,8 @@ pub const SIDE_EVENTS: [&str; 2] = ["cycles:u", "branch-misses:u"];
 
 /// Whether perf's line for `name` counts `event`: the event as asked, or its name without the
 /// modifiers as one whole part of `name`, so `instructions` never takes in `branch-instructions`.
-fn counts(name: &str, event: &str) -> bool {
+#[must_use]
+pub fn counts_event(name: &str, event: &str) -> bool {
     let stem = event.split(':').next().unwrap_or_default();
     name == event || name.split(['/', ':']).any(|part| part == stem)
 }
@@ -41,67 +41,46 @@ fn counts(name: &str, event: &str) -> bool {
 ///
 /// A count was scaled, an event has no count or counts 0, or a share isn't a number.
 pub fn parse_perf(stderr: &str, events: &[String]) -> Result<Vec<(String, u64)>, String> {
-    let mut totals: Vec<(String, u64)> = Vec::new();
-    for event in events {
-        if !totals.iter().any(|(known, _)| known == event) {
-            totals.push((event.clone(), 0));
-        }
-    }
-    for line in python_lines(stderr) {
+    let mut totals: Vec<(String, u64)> = events.iter().map(|event| (event.clone(), 0)).collect();
+    for line in stderr.lines() {
         let cells: Vec<&str> = line.split(',').collect();
-        let counted = cells
-            .first()
-            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()));
-        if !counted {
+        let (Some(Ok(count)), Some(name)) = (cells.first().map(|c| c.parse::<u64>()), cells.get(2))
+        else {
             continue;
-        }
-        if let Some(share) = cells.get(4) {
-            let share: f64 = if share.is_empty() {
-                100.0
-            } else {
-                share
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("perf printed a share that isn't a number:\n{line}"))?
-            };
+        };
+        let share = cells.get(4).map_or("", |share| share.trim());
+        if !share.is_empty() {
+            let share: f64 = share
+                .parse()
+                .map_err(|_| format!("perf printed a share that isn't a number:\n{line}"))?;
             if share < 100.0 {
                 return Err(format!(
                     "perf scaled a count, so pin the run with --pin:\n{line}"
                 ));
             }
         }
-        let Some(name) = cells.get(2) else {
-            continue;
-        };
-        let count: u64 = cells[0]
-            .parse()
-            .map_err(|_| format!("perf printed a count past 2^64:\n{line}"))?;
         for (event, total) in &mut totals {
-            if counts(name, event) {
+            if counts_event(name, event) {
                 *total += count;
             }
         }
     }
-    if let Some((event, _)) = totals.iter().find(|(_, total)| *total == 0) {
-        return Err(format!("perf gave no {event} count:\n{stderr}"));
+    match totals.iter().find(|(_, total)| *total == 0) {
+        Some((event, _)) => Err(format!("perf gave no {event} count:\n{stderr}")),
+        None => Ok(totals),
     }
-    Ok(totals)
 }
 
-/// The count Callgrind prints in `Collected : <count>`, the first that has digits.
+/// The count Callgrind prints in `Collected : <count>`.
 #[must_use]
 pub fn parse_callgrind(stderr: &str) -> Option<u64> {
-    const MARK: &str = "Collected : ";
-    stderr.match_indices(MARK).find_map(|(at, _)| {
-        let rest = &stderr[at + MARK.len()..];
-        let end = rest
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(rest.len());
-        rest[..end].parse().ok()
+    stderr.lines().find_map(|line| {
+        let (_, count) = line.split_once("Collected : ")?;
+        count.trim().parse().ok()
     })
 }
 
-/// Why perf can't count here, when its stderr says so.
+/// Whether perf's stderr says it may not count here.
 fn denied(stderr: &str) -> bool {
     ["perf_event_paranoid", "Permission denied", "No permission"]
         .iter()
@@ -118,9 +97,14 @@ pub struct Counter<'a> {
 }
 
 impl Counter<'_> {
-    /// The run, `exe arm n`, as a counting tool's trailing arguments.
-    fn run_line(exe: &Path, arm: &str, n: u64) -> [String; 3] {
-        [exe.display().to_string(), arm.to_owned(), n.to_string()]
+    /// The run `exe arm n` behind a counting `tool` and its flags.
+    fn under(&self, tool: &[&str], exe: &Path, arm: &str, n: u64) -> Command {
+        let mut command = measured(Path::new(tool[0]), self.tcache);
+        command
+            .args(&tool[1..])
+            .arg(exe)
+            .args([arm, &n.to_string()]);
+        command
     }
 
     /// `events`' counts of `exe arm n`, from one `perf stat` run.
@@ -134,21 +118,15 @@ impl Counter<'_> {
         arm: &str,
         n: u64,
         events: &[String],
-    ) -> Result<Vec<(String, u64)>, AbError> {
-        let mut perf = vec![
-            "stat".to_owned(),
-            "-x,".to_owned(),
-            "-e".to_owned(),
-            events.join(","),
-            "--".to_owned(),
-        ];
-        perf.extend(Self::run_line(exe, arm, n));
-        let mut command = measured(Path::new("perf"), &perf, self.tcache);
+    ) -> Result<Vec<(String, u64)>, Error> {
+        let events_flag = events.join(",");
+        let tool = ["perf", "stat", "-x,", "-e", &events_flag, "--"];
+        let mut command = self.under(&tool, exe, arm, n);
         let (_, stderr) = run_out(&mut command, self.interrupt).map_err(|why| match why {
-            AbError::Failed(message) if denied(&message) => AbError::Permission(message),
+            Error::Failed(message) if denied(&message) => Error::Permission(message),
             other => other,
         })?;
-        parse_perf(&stderr, events).map_err(AbError::Failed)
+        Ok(parse_perf(&stderr, events)?)
     }
 
     /// The instructions `exe arm n` executes under Callgrind, which counts on a simulated CPU.
@@ -156,16 +134,15 @@ impl Counter<'_> {
     /// # Errors
     ///
     /// Valgrind fails, or prints no count.
-    pub fn callgrind(&self, exe: &Path, arm: &str, n: u64) -> Result<u64, AbError> {
-        let mut valgrind = vec![
-            "--tool=callgrind".to_owned(),
-            "--callgrind-out-file=/dev/null".to_owned(),
+    pub fn callgrind(&self, exe: &Path, arm: &str, n: u64) -> Result<u64, Error> {
+        let tool = [
+            "valgrind",
+            "--tool=callgrind",
+            "--callgrind-out-file=/dev/null",
         ];
-        valgrind.extend(Self::run_line(exe, arm, n));
-        let mut command = measured(Path::new("valgrind"), &valgrind, self.tcache);
-        let (_, stderr) = run_out(&mut command, self.interrupt)?;
+        let (_, stderr) = run_out(&mut self.under(&tool, exe, arm, n), self.interrupt)?;
         parse_callgrind(&stderr)
-            .ok_or_else(|| AbError::Failed(format!("callgrind gave no count:\n{stderr}")))
+            .ok_or_else(|| Error::Failed(format!("callgrind gave no count:\n{stderr}")))
     }
 
     /// Seconds `exe arm n` takes from start to exit, its output dropped. The wait blocks, so a
@@ -174,9 +151,10 @@ impl Counter<'_> {
     /// # Errors
     ///
     /// The run can't start or exits non-zero, or a signal arrived.
-    pub fn elapsed(&self, exe: &Path, arm: &str, n: u64) -> Result<f64, AbError> {
-        let mut command = measured(exe, &[arm.to_owned(), n.to_string()], self.tcache);
+    pub fn elapsed(&self, exe: &Path, arm: &str, n: u64) -> Result<f64, Error> {
+        let mut command = measured(exe, self.tcache);
         command
+            .args([arm, &n.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
@@ -184,13 +162,11 @@ impl Counter<'_> {
         let start = Instant::now();
         let status = command
             .status()
-            .map_err(|why| AbError::Failed(format!("{line}: {why}")))?;
+            .map_err(|why| Error::from_io(why).context(&line))?;
         let took = start.elapsed().as_secs_f64();
-        if let Some(signal) = self.interrupt.signal() {
-            return Err(AbError::Interrupted(signal));
-        }
+        self.interrupt.check()?;
         if !status.success() {
-            return Err(AbError::Failed(format!("{line} failed: {status}")));
+            return Err(Error::Failed(format!("{line} failed: {status}")));
         }
         Ok(took)
     }
@@ -201,7 +177,7 @@ impl Counter<'_> {
 pub enum Measure {
     /// perf stat's instructions.
     Instructions,
-    /// Callgrind's instructions.
+    /// Callgrind's instructions, on a simulated CPU, so never a gate's count.
     Callgrind,
     /// Elapsed seconds.
     Elapsed,
@@ -212,7 +188,8 @@ impl Measure {
     #[must_use]
     pub const fn unit(self) -> &'static str {
         match self {
-            Self::Instructions | Self::Callgrind => "instructions",
+            Self::Instructions => "instructions",
+            Self::Callgrind => "simulated instructions",
             Self::Elapsed => "elapsed",
         }
     }
@@ -222,21 +199,12 @@ impl Measure {
     /// # Errors
     ///
     /// The run fails.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "a count reads as a float in the slope, as Python's does"
-    )]
-    pub fn read(
-        self,
-        counter: &Counter<'_>,
-        exe: &Path,
-        arm: &str,
-        n: u64,
-    ) -> Result<f64, AbError> {
+    #[allow(clippy::cast_precision_loss, reason = "a count is under 2^53")]
+    pub fn read(self, counter: &Counter<'_>, exe: &Path, arm: &str, n: u64) -> Result<f64, Error> {
         match self {
             Self::Instructions => {
                 let counts = counter.perf(exe, arm, n, &[INSTRUCTIONS.to_owned()])?;
-                Ok(counts.first().map_or(0, |(_, count)| *count) as f64)
+                Ok(counts.iter().map(|(_, count)| *count).sum::<u64>() as f64)
             }
             Self::Callgrind => Ok(counter.callgrind(exe, arm, n)? as f64),
             Self::Elapsed => counter.elapsed(exe, arm, n),

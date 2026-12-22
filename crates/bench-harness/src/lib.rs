@@ -37,15 +37,13 @@
 //!
 //! An `inventory` row adds `required`, `control`, `threads` (the declared names), `bench_key`
 //! (`<module>::<function>::<id>`, the key of the arm's Gungraun result), `resettable`, `cold`,
-//! `interference_sensitive` and `view_id` (the declared byte view, `none` without one). An arm with a
-//! sink-only arm ([`Arm::replay`]) adds `sink_arm`, that arm's row id.
+//! `interference_sensitive` and `view_id`.
 //!
 //! An `observed` row adds `fingerprint` (the selected records), `count` (completions), `digest` (the
 //! run sum), `expect` (one iteration's committed digest, `null` on a pending arm), `digest_checked`,
 //! `allocator`, `threads` (the threads found at teardown), `state_digest`, `end_state_digest`,
 //! `warm_count` (the warm iteration's instructions, `null` where none was read), `cold`, `slice_cap`,
-//! `slice_cap_source` (`grant`, `cgroup` or `meminfo`) and `view_id`. An arm with a sink-only arm,
-//! and that arm, add `schedule`, the warm iteration's call schedule. A pinned run adds `cpus`, one
+//! `slice_cap_source` (`grant`, `cgroup` or `meminfo`) and `view_id`. A pinned run adds `cpus`, one
 //! `{cpu, sibling_cpu, interval_ticks, sibling_busy_ticks}` for each masked CPU, and every observed row adds
 //! `host`, `{hostname, cpu_model, kernel}`.
 //!

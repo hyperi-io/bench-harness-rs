@@ -8,11 +8,11 @@
 
 //! `micro ab`: an estimate an iteration for each arm of an example, from one build or two.
 //!
-//! An estimate is the standard's slope, `(C(N) - C(M)) / (N - M)` with `M = max(N / 5, 1)`, so a
-//! process's start and the arm's setup drop out. N is `--n`, else sized from timed runs to fill
-//! `--seconds`. One build reads `--repeats` estimates an arm. Two builds read `--repeats` ABBA
-//! blocks, two estimates a side a block, judged by the shared verdict. The base's slope is read
-//! again at 2N, and a row whose 2N read leaves its noise floor is unstable and ungated.
+//! An estimate is the slope `(C(N) - C(M)) / (N - M)` with `M = max(N / 5, 1)`, so a process's start
+//! and the arm's setup drop out. N is `--n`, else sized from timed runs to fill `--seconds`. One
+//! build reads `--repeats` estimates an arm. Two builds read `--repeats` ABBA blocks, two estimates
+//! a side a block, judged by the shared verdict. The base's slope is read again at 2N, and a row
+//! whose 2N read leaves its noise floor is unstable and ungated.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -20,23 +20,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bench_harness::verdict::{
-    self, Floor, Side, abba_deltas, abba_order, gate, judge, judged_noise, larger, spread_pct,
+    self, Side, abba_deltas, abba_order, gate, judge, judged_noise, larger, spread_pct,
 };
 use serde_json::{Map, Value, json};
 
 use super::perf_stat::{Counter, Measure, SIDE_EVENTS};
-use super::{arms, chosen_arms, session};
-use crate::ab::AbError;
-use crate::bundle::{self, SRC_DIR, Tools};
-use crate::callgrind::{commas, one_place};
-use crate::cargo::{self, Cargo};
+use super::{arms, chosen_arms, plan};
+use crate::bundle::{self, SRC_DIR, Tools, WORKTREE};
+use crate::cargo::Cargo;
+use crate::error::{Error, at};
 use crate::git::Git;
 use crate::group::Interrupt;
-use crate::host::CpuChoice;
+use crate::host::{CpuChoice, Session};
 
-/// Iterations the first probe of a sizing runs.
-pub const PROBE_N: u64 = 100;
-/// The least N a sizing gives.
+/// Iterations the first probe of a sizing runs, and the least N it gives.
 pub const MIN_N: u64 = 100;
 /// The most N a sizing gives a count, which is exact well below it.
 pub const INSTRUCTIONS_N: u64 = 100_000;
@@ -46,29 +43,29 @@ pub const MAX_N: u64 = 100_000_000;
 pub const PROBE_SECONDS: f64 = 0.25;
 /// The least N a slope reads, so N is past M.
 pub const MIN_SLOPE_N: u64 = 10;
-/// Where a build's executables wait while the next build reuses the build path.
+/// Where the built examples and cargo's kept output sit while a run reads them, under the repo.
 const HELD_DIR: &str = ".bench-src-held";
 
 /// N for an arm: `fixed` when given and not 0, else enough to run for `seconds`, from `timed`
 /// runs of the arm.
 ///
-/// The setup is the median of three runs at 0. The probe starts at 100 and grows eightfold until
-/// its median of three runs past the setup by 0.25 s or reaches the cap, 100,000 for a count and
-/// 1e8 for a timing.
+/// The setup is the median of three runs at 0. The probe starts at [`MIN_N`] and grows eightfold
+/// until its median of three runs past the setup by [`PROBE_SECONDS`] or reaches the cap,
+/// [`INSTRUCTIONS_N`] for a count and [`MAX_N`] for a timing.
 ///
 /// # Errors
 ///
 /// A timed run fails.
 pub fn iterations(
-    mut timed: impl FnMut(u64) -> Result<f64, AbError>,
+    mut timed: impl FnMut(u64) -> Result<f64, Error>,
     fixed: Option<u64>,
     measure: Measure,
     seconds: f64,
-) -> Result<u64, AbError> {
+) -> Result<u64, Error> {
     if let Some(n) = fixed.filter(|n| *n > 0) {
         return Ok(n);
     }
-    let mut median_of_three = |n: u64| -> Result<f64, AbError> {
+    let mut median_of_three = |n: u64| -> Result<f64, Error> {
         let runs = [timed(n)?, timed(n)?, timed(n)?];
         Ok(verdict::median(&runs).unwrap_or_default())
     };
@@ -78,22 +75,20 @@ pub fn iterations(
     } else {
         INSTRUCTIONS_N
     };
-    let mut probe = PROBE_N;
-    let took = loop {
-        let took = median_of_three(probe)?;
-        if took - setup >= PROBE_SECONDS || probe >= cap {
-            break took;
-        }
+    let mut probe = MIN_N;
+    let mut took = median_of_three(probe)? - setup;
+    while took < PROBE_SECONDS && probe < cap {
         probe = (probe * 8).min(cap);
-    };
+        took = median_of_three(probe)? - setup;
+    }
     #[allow(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "Python's int() of a positive float, which N matches"
+        reason = "a positive float a cast saturates, then clamps"
     )]
-    let sized = (seconds / ((took - setup) / probe as f64).max(1e-9)) as u64;
-    Ok(sized.min(cap).max(MIN_N))
+    let sized = (seconds / (took / probe as f64).max(1e-9)) as u64;
+    Ok(sized.clamp(MIN_N, cap))
 }
 
 /// M for a slope at `n`: `max(n / 5, 1)`.
@@ -119,16 +114,13 @@ pub fn timing_spread(runs: &[f64]) -> f64 {
     100.0 * (high - low) / middle
 }
 
-/// The `at`th quartile of `sorted`, as Python's `statistics.quantiles(n=4, method="inclusive")`.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::suboptimal_flops,
-    reason = "Python's two products and a sum, rounded as it rounds them, with weights of 0 to 4"
-)]
+/// The `at`th quartile of `sorted`, interpolated between the values either side of it.
+#[allow(clippy::cast_precision_loss, reason = "weights of 0 to 4")]
 fn quartile(sorted: &[f64], at: usize) -> f64 {
     let scaled = at * (sorted.len() - 1);
-    let (j, delta) = (scaled / 4, scaled % 4);
-    (sorted[j] * (4 - delta) as f64 + sorted[j + 1] * delta as f64) / 4.0
+    let (j, weight) = (scaled / 4, (scaled % 4) as f64);
+    let next = sorted.get(j + 1).unwrap_or(&sorted[j]);
+    f64::mul_add(sorted[j], 4.0 - weight, next * weight) / 4.0
 }
 
 /// What `micro ab` reads.
@@ -199,134 +191,84 @@ impl Drop for Held {
     }
 }
 
-/// The builds read, A first, and the tree they hold.
-struct Built {
-    exes: Vec<PathBuf>,
-    _held: Held,
+/// Builds `ask.example` with `cargo`.
+fn build_with(cargo: Cargo<'_>, ask: &Ask) -> Result<PathBuf, Error> {
+    let (package, features) = (ask.package.as_deref(), ask.features.as_deref());
+    cargo.example_build(package, &ask.example, features)
 }
 
-fn failed(why: impl std::fmt::Display) -> AbError {
-    AbError::Failed(why.to_string())
-}
-
-/// Builds `ask.example` with `cargo` and copies it to `copy`.
-fn build_into(cargo: Cargo<'_>, ask: &Ask, copy: &Path) -> Result<PathBuf, AbError> {
-    let exe = cargo
-        .example_build(
-            ask.package.as_deref(),
-            &ask.example,
-            ask.features.as_deref(),
-        )
-        .map_err(failed)?;
-    if let Some(dir) = copy.parent() {
-        fs::create_dir_all(dir).map_err(|why| failed(format!("{}: {why}", dir.display())))?;
-    }
-    fs::copy(&exe, copy).map_err(|why| failed(format!("{}: {why}", exe.display())))?;
-    Ok(copy.to_path_buf())
-}
-
-/// Builds what `ask.builds` names. A revision and the working tree, or the tree twice, build in
-/// turn in one path, which stays until the run ends.
-fn build(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<Built, AbError> {
-    let repo = &ask.repo;
+/// Builds what `ask.builds` names, A first. A revision and the working tree, or the tree twice,
+/// build in turn in one path, which stays until the run ends.
+fn build(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<(Vec<PathBuf>, Held), Error> {
     let rev = match &ask.builds {
         Builds::Prebuilt { exe, against } => {
-            let mut exes = vec![exe.clone()];
-            exes.extend(against.clone());
-            return Ok(Built {
-                exes,
-                _held: Held::default(),
-            });
+            let exes = std::iter::once(exe).chain(against).cloned().collect();
+            return Ok((exes, Held::default()));
         }
         Builds::Tree => {
             progress(&format!("building {}", ask.example));
-            let exe = tools
-                .cargo_in(repo)
-                .example_build(
-                    ask.package.as_deref(),
-                    &ask.example,
-                    ask.features.as_deref(),
-                )
-                .map_err(failed)?;
-            return Ok(Built {
-                exes: vec![exe],
-                _held: Held::default(),
-            });
+            let exe = build_with(tools.cargo_in(&ask.repo), ask)?;
+            return Ok((vec![exe], Held::default()));
         }
-        Builds::Base(rev) => Some(rev.as_str()),
-        Builds::Control => None,
+        Builds::Base(rev) => rev.as_str(),
+        Builds::Control => WORKTREE,
     };
+    let repo = &ask.repo;
     let git = Git::new(&tools.git, repo);
-    let snapshot = git
-        .snapshot(&bundle::snapshot_excludes(&git, repo, repo))
-        .map_err(failed)?;
-    let base = match rev {
-        Some(rev) => git.commit(rev).ok_or_else(|| {
-            AbError::NotFound(format!("{rev} is not a commit in {}", repo.display()))
-        })?,
-        None => snapshot.commit.clone(),
+    let head = git
+        .snapshot(&bundle::snapshot_excludes(&git, repo, repo))?
+        .commit;
+    let base = if rev == WORKTREE {
+        head.clone()
+    } else {
+        git.commit(rev).ok_or_else(|| {
+            Error::NotFound(format!("{rev} is not a commit in {}", repo.display()))
+        })?
     };
-    let tree = repo.join(SRC_DIR);
-    let held_dir = repo.join(HELD_DIR);
-    let held = Held(vec![tree.clone(), held_dir.clone()]);
-    progress(&format!(
-        "building {} at {}",
-        ask.example,
-        &base[..12.min(base.len())]
-    ));
-    bundle::extract(&git, &base, &tree).map_err(failed)?;
+    let (tree, held_dir) = (repo.join(SRC_DIR), repo.join(HELD_DIR));
+    let guard = Held(vec![tree.clone(), held_dir.clone()]);
+    fs::create_dir_all(&held_dir).map_err(at(&held_dir))?;
     let cargo = tools.cargo_in(&tree);
-    let a = build_into(cargo, ask, &held_dir.join(format!("{}.base", ask.example)))?;
-    if rev.is_none() {
+    let build_into = |label: &str| -> Result<PathBuf, Error> {
+        let exe = build_with(cargo, ask)?;
+        let copy = held_dir.join(format!("{}.{label}", ask.example));
+        fs::copy(&exe, &copy).map_err(at(&exe))?;
+        Ok(copy)
+    };
+    progress(&format!("building {} at {rev}", ask.example));
+    bundle::extract(&git, &base, &tree)?;
+    let a = build_into("base")?;
+    if ask.builds == Builds::Control {
         let package = match &ask.package {
             Some(package) => package.clone(),
-            None => cargo
-                .metadata(&["--no-deps".to_owned()])
-                .and_then(|metadata| {
-                    cargo::example_package(
-                        metadata["packages"]
-                            .as_array()
-                            .map_or(&[][..], Vec::as_slice),
-                        &ask.example,
-                    )
-                })
-                .ok_or_else(|| failed(format!("no package has example {}", ask.example)))?,
+            None => cargo.example_package(&ask.example)?,
         };
         progress(&format!("cleaning {package} for the second build"));
-        cargo.clean_release(&package).map_err(failed)?;
+        cargo.run(&["clean", "--release", "-p", &package])?;
     } else {
         progress(&format!("building {} at the working tree", ask.example));
         // cargo's output stays across the swap, so the second build compiles only what changed.
         let (target, kept) = (tree.join("target"), held_dir.join("target"));
-        let moved = |from: &Path, to: &Path| {
-            fs::rename(from, to).map_err(|why| failed(format!("{}: {why}", from.display())))
-        };
         if target.is_dir() {
-            moved(&target, &kept)?;
+            fs::rename(&target, &kept).map_err(at(&target))?;
         }
-        bundle::extract(&git, &snapshot.commit, &tree).map_err(failed)?;
+        bundle::extract(&git, &head, &tree)?;
         if kept.is_dir() && !target.exists() {
-            moved(&kept, &target)?;
+            fs::rename(&kept, &target).map_err(at(&kept))?;
         }
     }
-    let b = build_into(cargo, ask, &held_dir.join(format!("{}.tree", ask.example)))?;
-    Ok(Built {
-        exes: vec![a, b],
-        _held: held,
-    })
+    let b = build_into("tree")?;
+    Ok((vec![a, b], guard))
 }
 
 /// One slope reading: `(C(n) - C(m)) / (n - m)`.
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "N is under 2^53, so it reads exactly"
-)]
+#[allow(clippy::cast_precision_loss, reason = "N is under 2^53")]
 fn slope(
     measure: Measure,
     counter: &Counter<'_>,
     (exe, arm): (&Path, &str),
     n: u64,
-) -> Result<f64, AbError> {
+) -> Result<f64, Error> {
     let m = slope_base(n);
     let at_m = measure.read(counter, exe, arm, m)?;
     let at_n = measure.read(counter, exe, arm, n)?;
@@ -343,20 +285,28 @@ fn noise(measure: Measure, reads: &[f64]) -> Option<f64> {
 }
 
 /// An estimate as a table shows it: ns for a timing, else a count.
-fn shown(value: f64, measure: Measure) -> String {
+fn figure(value: f64, measure: Measure) -> String {
     if measure == Measure::Elapsed {
-        format!("{} ns", one_place(value * 1e9))
+        format!("{:.1} ns", value * 1e9)
     } else {
-        one_place(value)
+        format!("{value:.1}")
     }
+}
+
+/// The base's slope read again at 2N.
+struct Reread {
+    n: u64,
+    slope: f64,
+    agrees: bool,
 }
 
 /// One arm's reads and what they come to.
 struct ArmReads {
     arm: String,
     n: u64,
+    /// Each build's estimates, A's first.
     reads: Vec<Vec<f64>>,
-    reread: Option<(u64, f64, bool)>,
+    reread: Option<Reread>,
     side: Option<Map<String, Value>>,
 }
 
@@ -366,16 +316,12 @@ fn read_arm(
     exes: &[PathBuf],
     arm: &str,
     counter: &Counter<'_>,
-) -> Result<ArmReads, AbError> {
+) -> Result<ArmReads, Error> {
     let first = exes[0].as_path();
-    let n = iterations(
-        |k| counter.elapsed(first, arm, k),
-        ask.n,
-        ask.measure,
-        ask.seconds,
-    )?;
+    let timed = |n| counter.elapsed(first, arm, n);
+    let n = iterations(timed, ask.n, ask.measure, ask.seconds)?;
     if n < MIN_SLOPE_N {
-        return Err(failed(format!(
+        return Err(Error::Usage(format!(
             "{arm}: N is {n}, and a slope needs at least {MIN_SLOPE_N}"
         )));
     }
@@ -393,12 +339,13 @@ fn read_arm(
     let reread = if ask.raw || ask.measure == Measure::Elapsed {
         None
     } else {
-        let again = slope(ask.measure, counter, (first, arm), 2 * n)?;
+        let slope = slope(ask.measure, counter, (first, arm), 2 * n)?;
         let centre = verdict::median(&reads[0]).unwrap_or_default();
         let agrees = noise(ask.measure, &reads[0]).is_some_and(|floor| {
-            (again - centre).abs() <= centre.abs() * judged_noise(floor, true) / 100.0
+            (slope - centre).abs() <= centre.abs() * judged_noise(floor, true) / 100.0
         });
-        Some((2 * n, again, agrees))
+        let n = 2 * n;
+        Some(Reread { n, slope, agrees })
     };
     let side = if ask.side && ask.measure == Measure::Instructions {
         Some(side_events(ask, first, arm, counter)?)
@@ -422,13 +369,9 @@ fn side_events(
     exe: &Path,
     arm: &str,
     counter: &Counter<'_>,
-) -> Result<Map<String, Value>, AbError> {
-    let n = iterations(
-        |k| counter.elapsed(exe, arm, k),
-        ask.n,
-        Measure::Elapsed,
-        ask.seconds,
-    )?;
+) -> Result<Map<String, Value>, Error> {
+    let timed = |n| counter.elapsed(exe, arm, n);
+    let n = iterations(timed, ask.n, Measure::Elapsed, ask.seconds)?;
     let m = slope_base(n);
     let events: Vec<String> = SIDE_EVENTS.map(str::to_owned).to_vec();
     let mut found: Vec<Vec<f64>> = vec![Vec::new(); events.len()];
@@ -439,17 +382,11 @@ fn side_events(
             slot.push((*high as f64 - *low as f64) / (n - m) as f64);
         }
     }
-    let mut side = Map::new();
-    side.insert("n".to_owned(), Value::from(n));
-    for (event, values) in events.iter().zip(&found) {
-        side.insert(
-            event.clone(),
-            json!({
-                "median": verdict::median(values),
-                "spread": timing_spread(values),
-                "reads": values,
-            }),
-        );
+    let mut side = Map::from_iter([("n".to_owned(), Value::from(n))]);
+    for (event, reads) in events.into_iter().zip(found) {
+        let (median, spread) = (verdict::median(&reads), timing_spread(&reads));
+        let read = json!({ "median": median, "spread": spread, "reads": reads });
+        side.insert(event, read);
     }
     Ok(side)
 }
@@ -466,40 +403,35 @@ pub struct Report {
 }
 
 /// One arm's comparison of B against A: the JSON, the table row, and whether a control holds.
-fn compare(arm: &ArmReads, measure: Measure, labels: [&str; 2]) -> (Value, String, bool) {
+fn compare(arm: &ArmReads, measure: Measure) -> (Value, String, bool) {
     let (a, b) = (&arm.reads[0], &arm.reads[1]);
     let floor = larger(noise(measure, a), noise(measure, b))
         .map(|floor| judged_noise(floor, measure != Measure::Elapsed));
     let Ok(deltas) = abba_deltas(a, b, floor.unwrap_or_default()) else {
-        let row = format!("| {} | | | | | inconclusive (a zero read) |", arm.arm);
-        return (
-            json!({ "verdict": "inconclusive (a zero read)" }),
-            row,
-            false,
-        );
+        let verdict = "inconclusive (a zero read)";
+        let row = format!("| {} | | | | | {verdict} |", arm.arm);
+        return (json!({ "verdict": verdict }), row, false);
     };
-    let unstable = arm.reread.is_some_and(|(_, _, agrees)| !agrees);
-    let judged = judge(deltas.pairs(), floor, None, Floor::Noise).to_string();
-    let gated = gate(floor, None, None).is_gated() && !unstable;
-    let text_verdict = if unstable {
-        format!("{judged}, unstable at 2N: ungated")
-    } else if gated {
-        judged.clone()
-    } else {
-        format!("{judged}, ungated")
+    let unstable = arm.reread.as_ref().is_some_and(|reread| !reread.agrees);
+    let judged = judge(deltas.pairs(), floor, None).to_string();
+    let gated = gate(floor, None).is_gated() && !unstable;
+    let note = match (unstable, gated) {
+        (true, _) => ", unstable at 2N: ungated",
+        (false, false) => ", ungated",
+        (false, true) => "",
     };
     let holds = floor.is_some_and(|floor| deltas.median().abs() <= floor);
-    let centre = |reads: &[f64]| verdict::median(reads).unwrap_or_default();
+    let centre = |reads: &[f64]| figure(verdict::median(reads).unwrap_or_default(), measure);
     let row = format!(
-        "| {} | {} | {} | {:+.3}% | {} | {text_verdict} |",
+        "| {} | {} | {} | {:+.3}% | {} | {judged}{note} |",
         arm.arm,
-        shown(centre(a), measure),
-        shown(centre(b), measure),
+        centre(a),
+        centre(b),
         deltas.median(),
         floor.map_or_else(|| "none".to_owned(), |floor| format!("{floor:.3}%")),
     );
     let json = json!({
-        "against": labels[0], "build": labels[1], "pairs": deltas.pairs(),
+        "against": "A", "build": "B", "pairs": deltas.pairs(),
         "median": deltas.median(), "low": deltas.low(), "high": deltas.high(),
         "noise_floor": floor, "verdict": judged, "gated": gated, "unstable": unstable,
         "within_noise": holds,
@@ -510,169 +442,143 @@ fn compare(arm: &ArmReads, measure: Measure, labels: [&str; 2]) -> (Value, Strin
 /// The tables and JSON of every arm's reads.
 fn report(ask: &Ask, exes: &[PathBuf], arms: &[ArmReads], host: &Value) -> Report {
     let measure = ask.measure;
-    let mut text = format!(
-        "{}, {} repeats, {}, {}\n",
+    let mut text = String::new();
+    let ns: Vec<String> = arms
+        .iter()
+        .map(|arm| format!("{} {}", arm.arm, arm.n))
+        .collect();
+    let _ = write!(
+        text,
+        "{}, {} repeats, {}, {}\nN: {}\n| Arm | {} an iteration | Spread over the repeats |\n\
+         | --- | --- | --- |\n",
         ask.example,
         ask.repeats,
         host["hostname"].as_str().unwrap_or_default(),
-        jiff::Timestamp::now().strftime("%Y-%m-%d")
-    );
-    let ns: Vec<String> = arms
-        .iter()
-        .map(|arm| format!("{} {}", arm.arm, commas(&arm.n.to_string())))
-        .collect();
-    let _ = writeln!(text, "N: {}", ns.join(", "));
-    let _ = writeln!(
-        text,
-        "| Arm | {} an iteration | Spread over the repeats |",
+        jiff::Timestamp::now().strftime("%Y-%m-%d"),
+        ns.join(", "),
         measure.unit()
     );
-    text.push_str("| --- | --- | --- |\n");
-    let labels: Vec<&str> = ["A", "B"].into_iter().take(exes.len()).collect();
     let mut rows = Vec::new();
-    let mut compared = Vec::new();
+    let mut compared = String::new();
     let mut held = true;
     for arm in arms {
-        let first = &arm.reads[0];
-        let spread = if measure == Measure::Elapsed {
-            Some(timing_spread(first))
-        } else {
-            spread_pct(first)
-        };
-        let _ = writeln!(
-            text,
-            "| {} | {} | {:.2}% |",
-            arm.arm,
-            shown(verdict::median(first).unwrap_or_default(), measure),
-            spread.unwrap_or_default()
-        );
-        if ask.raw {
-            for (label, reads) in labels.iter().zip(&arm.reads) {
+        let mut builds = Map::new();
+        for (label, reads) in ["A", "B"].iter().zip(&arm.reads) {
+            let spread = noise(measure, reads);
+            let estimate = verdict::median(reads);
+            if *label == "A" {
+                let _ = writeln!(
+                    text,
+                    "| {} | {} | {:.2}% |",
+                    arm.arm,
+                    figure(estimate.unwrap_or_default(), measure),
+                    spread.unwrap_or_default()
+                );
+            }
+            if ask.raw {
                 let _ = writeln!(text, "# {} {label}: {reads:?}", arm.arm);
             }
-        }
-        let mut builds = Map::new();
-        for (label, reads) in labels.iter().zip(&arm.reads) {
-            builds.insert(
-                (*label).to_owned(),
-                json!({
-                    "reads": reads, "estimate": verdict::median(reads),
-                    "spread": noise(measure, reads),
-                }),
-            );
+            let build = json!({ "reads": reads, "estimate": estimate, "spread": spread });
+            builds.insert((*label).to_owned(), build);
         }
         let comparison = if exes.len() == 2 && !ask.raw {
-            let (json, row, holds) = compare(arm, measure, ["A", "B"]);
-            compared.push(row);
+            let (json, row, holds) = compare(arm, measure);
+            let _ = writeln!(compared, "{row}");
             held &= holds;
             json
         } else {
             Value::Null
         };
+        let reread = arm
+            .reread
+            .as_ref()
+            .map(|again| json!({ "n": again.n, "slope": again.slope, "agrees": again.agrees }));
         rows.push(json!({
             "arm": arm.arm, "n": arm.n, "m": slope_base(arm.n), "builds": builds,
-            "reread": arm.reread.map(|(n, slope, agrees)| json!({"n": n, "slope": slope, "agrees": agrees})),
-            "side": arm.side, "compare": comparison,
+            "reread": reread, "side": arm.side, "compare": comparison,
         }));
     }
-    let sides: Vec<(&ArmReads, &Map<String, Value>)> = arms
-        .iter()
-        .filter_map(|arm| arm.side.as_ref().map(|side| (arm, side)))
-        .collect();
-    if !sides.is_empty() {
-        text.push_str(
-            "\n| Arm | Instructions | Cycles | Spread | Branch misses | Spread | Cycles an instruction |\n",
-        );
-        text.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
-        for (arm, side) in sides {
-            let instr = verdict::median(&arm.reads[0]).unwrap_or_default();
-            let figure = |event: &str, key: &str| side[event][key].as_f64().unwrap_or_default();
-            let cycles = figure(SIDE_EVENTS[0], "median");
-            let _ = writeln!(
-                text,
-                "| {} | {} | {} | {:.2}% | {:.2} | {:.2}% | {:.3} |",
-                arm.arm,
-                one_place(instr),
-                one_place(cycles),
-                figure(SIDE_EVENTS[0], "spread"),
-                figure(SIDE_EVENTS[1], "median"),
-                figure(SIDE_EVENTS[1], "spread"),
-                cycles / instr
-            );
-        }
-    }
+    side_table(&mut text, arms);
     if !compared.is_empty() {
         let heading = match &ask.builds {
             Builds::Control => "the same tree built again, against A, the first build".to_owned(),
             Builds::Base(rev) => format!("the working tree, against A, {rev}"),
             _ => format!("{}, against A, {}", exes[1].display(), exes[0].display()),
         };
-        let _ = writeln!(text, "\nB, {heading}:");
-        text.push_str("| Arm | A | B | Change | Noise floor | Verdict |\n");
-        text.push_str("| --- | --- | --- | --- | --- | --- |\n");
-        for row in compared {
-            let _ = writeln!(text, "{row}");
-        }
+        let _ = write!(
+            text,
+            "\nB, {heading}:\n| Arm | A | B | Change | Noise floor | Verdict |\n\
+             | --- | --- | --- | --- | --- | --- |\n{compared}"
+        );
     }
-    let control = ask.builds == Builds::Control && exes.len() == 2 && !ask.raw;
+    let control = ask.builds == Builds::Control && !ask.raw;
     let void = (control && !held)
         .then(|| "the control moved past its noise floor: the run is void".to_owned());
     let json = json!({
-        "example": ask.example, "measure": measure.unit(), "callgrind": measure == Measure::Callgrind,
-        "repeats": ask.repeats, "builds": exes, "arms": rows,
-        "control": control.then_some(held),
+        "example": ask.example, "measure": measure.unit(), "repeats": ask.repeats,
+        "builds": exes, "arms": rows, "control": control.then_some(held),
     });
     Report { text, json, void }
 }
 
-/// Builds what `ask` names, then reads every arm under one host session.
+/// The `--side` table, nothing without its reads.
+fn side_table(text: &mut String, arms: &[ArmReads]) {
+    if arms.iter().all(|arm| arm.side.is_none()) {
+        return;
+    }
+    text.push_str(
+        "\n| Arm | Instructions | Cycles | Spread | Branch misses | Spread | Cycles an instruction |\n\
+         | --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for arm in arms {
+        let Some(side) = &arm.side else { continue };
+        let read = |event: &str, key: &str| side[event][key].as_f64().unwrap_or_default();
+        let instructions = verdict::median(&arm.reads[0]).unwrap_or_default();
+        let [cycles, misses] = SIDE_EVENTS;
+        let _ = writeln!(
+            text,
+            "| {} | {instructions:.1} | {:.1} | {:.2}% | {:.2} | {:.2}% | {:.3} |",
+            arm.arm,
+            read(cycles, "median"),
+            read(cycles, "spread"),
+            read(misses, "median"),
+            read(misses, "spread"),
+            read(cycles, "median") / instructions
+        );
+    }
+}
+
+/// Builds what `ask` names, then reads every arm under one host session. Returns the report and the
+/// session's record.
 ///
 /// # Errors
 ///
 /// A build or a read fails, an arm asked for isn't listed, the lock is held, or a signal arrives.
-pub fn run(
-    tools: &Tools,
-    ask: &Ask,
-    progress: &dyn Fn(&str),
-    interrupt: &Interrupt,
-) -> Result<(Report, Value), AbError> {
-    let built = build(tools, ask, progress);
-    if let Some(signal) = interrupt.signal() {
-        return Err(AbError::Interrupted(signal));
-    }
-    let built = built?;
-    let first = built.exes[0].clone();
-    let listed = arms(&first, interrupt)?;
-    let names = chosen_arms(&first, &listed, ask.arms.as_deref()).map_err(failed)?;
-    let session = session(
-        ask.cpus.clone(),
-        ask.measure == Measure::Elapsed,
-        ask.lock_wait,
-        interrupt,
-        progress,
-    )?;
+pub fn run(tools: &Tools, ask: &Ask, progress: &dyn Fn(&str)) -> Result<(Report, Value), Error> {
+    let interrupt: &Interrupt = &tools.interrupt;
+    let (exes, _held) = build(tools, ask, progress)?;
+    let first = exes[0].as_path();
+    let names = chosen_arms(first, &arms(first, interrupt)?, ask.arms.as_deref())?;
+    let elapsed = ask.measure == Measure::Elapsed;
+    let plan = plan(ask.cpus.clone(), elapsed);
+    let session = Session::open(ask.lock_wait, &plan, interrupt, progress)?;
     let counter = Counter {
         tcache: ask.tcache,
         interrupt,
     };
-    if ask.measure == Measure::Elapsed
-        && ask.warmup > 0.0
-        && let Some(arm) = names.first()
-    {
+    if elapsed && let Some(arm) = names.first() {
         let end = Instant::now() + Duration::from_secs_f64(ask.warmup);
         while Instant::now() < end {
-            counter.elapsed(&first, arm, ask.n.filter(|n| *n > 0).unwrap_or(PROBE_N))?;
+            counter.elapsed(first, arm, ask.n.filter(|n| *n > 0).unwrap_or(MIN_N))?;
         }
     }
     let mut read = Vec::with_capacity(names.len());
     for arm in &names {
         progress(&format!("reading {arm}"));
-        read.push(read_arm(ask, &built.exes, arm, &counter)?);
+        read.push(read_arm(ask, &exes, arm, &counter)?);
     }
-    let host = session.check().host.clone();
-    let record = session.close();
-    let report = report(ask, &built.exes, &read, &host);
-    Ok((report, record))
+    let report = report(ask, &exes, &read, &session.check.host);
+    Ok((report, session.close()))
 }
 
 #[cfg(test)]

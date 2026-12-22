@@ -21,19 +21,20 @@ publish = false
 # A package of its own, so the command's dependencies stay out of every bench's dev graph.
 [dependencies]
 bench-harness = { path = "../bench-harness" }
+cargo_metadata = { workspace = true }
 clap = { workspace = true }
-csv = { workspace = true }
 jiff = { workspace = true }
 md-5 = { workspace = true }
 # Pinning to the picked CPUs and killing a child's process group, both safe calls.
 rustix = { workspace = true, features = ["std", "thread", "process"] }
+serde = { workspace = true }
 serde-saphyr = { workspace = true }
 # float_roundtrip: the default parser can land a count one bit off, and a verdict reads counts back from JSON.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
-sha2 = { workspace = true }
 signal-hook = { workspace = true }
 simplematch = { workspace = true }
 tar = { workspace = true }
+thiserror = { workspace = true }
 toml = { workspace = true }
 
 [[bin]]

@@ -255,13 +255,20 @@ Report a win only on the verdict `win`, with its change and floor. Never repeat 
 
 ## 6. Find what moved
 
-Install Valgrind and put the `+ 1` back, then rank the change.
+Install Valgrind and put the `+ 1` back. Check out the commit beside your working tree, build both with line numbers, and run the `count` arm in each under Cachegrind.
 
 ```sh
-cargo bench-harness callgrind --base HEAD
+export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+git worktree add ../fields-before HEAD
+cargo build --release --example instr_fields --manifest-path ../fields-before/Cargo.toml
+cargo build --release --example instr_fields
+valgrind --tool=cachegrind --cachegrind-out-file=before.out ../fields-before/target/release/examples/instr_fields count 10000
+valgrind --tool=cachegrind --cachegrind-out-file=after.out target/release/examples/instr_fields count 10000
+cg_annotate --diff --mod-filename='s/fields-before/fields/' before.out after.out
+git worktree remove --force ../fields-before
 ```
 
-It runs both sides under Callgrind and ranks the functions, then the source lines, that changed most. Use it to find where the instructions went, and `ab` to say how many. The CPU it shows the program is a plainer one, so code that picks its path by CPU can take another path here.
+`cg_annotate --diff` ranks the functions, then the source lines, that changed most. Use it to find where the instructions went, and `ab` to say how many. The CPU it shows the program is a plainer one, so code that picks its path by CPU can take another path here.
 
 ## What next
 

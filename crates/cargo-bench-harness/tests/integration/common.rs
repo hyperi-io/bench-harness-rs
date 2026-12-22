@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 
 use bench_harness::topology;
 use cargo_bench_harness::bundle::Tools;
+use cargo_bench_harness::error::Error;
 use cargo_bench_harness::group::Interrupt;
 use cargo_bench_harness::host;
-use cargo_bench_harness::lock::{FileLock, LockError};
+use cargo_bench_harness::lock::FileLock;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
 
@@ -137,6 +138,14 @@ pub fn command_block(build: &str) -> String {
     )
 }
 
+/// A `bench:` block with one gungraun source.
+pub fn gungraun_block(name: &str, package: &str, target: &str) -> String {
+    format!(
+        "bench:\n  version: 1\n  sources:\n    - {{kind: gungraun, name: {name}, package: {package}, \
+         target: {target}}}\n"
+    )
+}
+
 /// Commits a revision whose marker and fixture are `marker`, with `config` as its
 /// `.hyperi-ci.yaml` when given.
 pub fn side_commit(repo: &Path, marker: &str, config: Option<&str>) -> String {
@@ -148,6 +157,30 @@ pub fn side_commit(repo: &Path, marker: &str, config: Option<&str>) -> String {
     commit(repo, &files)
 }
 
+/// Commits a crate that depends on this workspace's own harness, its proof bench the one source.
+pub fn harness_commit(repo: &Path) -> String {
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../bench-harness")
+        .canonicalize()
+        .expect("the harness beside this crate");
+    let manifest = format!(
+        "[package]\nname = \"measured\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n\
+         [dependencies]\nbench-harness = {{ path = \"{}\" }}\n",
+        harness.display()
+    );
+    commit(
+        repo,
+        &[
+            ("Cargo.toml", &manifest),
+            ("src/lib.rs", ""),
+            (
+                ".hyperi-ci.yaml",
+                &gungraun_block("own-proof", "bench-harness", "proof"),
+            ),
+        ],
+    )
+}
+
 /// Writes an executable shell script.
 pub fn script(path: &Path, body: &str) -> PathBuf {
     fs::create_dir_all(path.parent().expect("a parent")).expect("make the parent");
@@ -156,14 +189,20 @@ pub fn script(path: &Path, body: &str) -> PathBuf {
     path.to_path_buf()
 }
 
-/// A stand-in `cargo` in `dir/bin`, steered by files in `dir`: `metadata.json` is what
-/// `cargo metadata` prints, `install-fails` fails `cargo install`, each call's arguments are
-/// appended to `calls`, and `install-pwd` holds where the last install ran. `bench` writes an
-/// "executable" holding the `GUNGRAUN_RUNNER` it saw, as gungraun's `option_env!` would bake it in,
-/// and appends to `bench-debug` its target and every profile `debug` setting it was given. `build`
-/// makes an example from the `example.sh` template, the tree's `slopes` and the build number when
-/// `drift` exists, and appends to `build-dirs` where it ran and whether a `target` was there. `clean`
-/// and `pgo` only record their call. With `hangs` there, every call runs until it's killed.
+/// `PATH` with `dirs` ahead of it.
+pub fn path_with(dirs: &[&Path]) -> String {
+    let own = std::env::var("PATH").unwrap_or_default();
+    let dirs = dirs.iter().map(|dir| dir.display().to_string());
+    dirs.chain([own]).collect::<Vec<_>>().join(":")
+}
+
+/// A stand-in `cargo` in `dir/bin`, steered by files in `dir`: `install-fails` fails
+/// `cargo install`, each call's arguments are appended to `calls`, and `install-pwd` holds where
+/// the last install ran. `bench` writes an "executable" holding the `GUNGRAUN_RUNNER` it saw, as
+/// gungraun's `option_env!` would bake it in. `build` makes an example from the `example.sh`
+/// template, the tree's `slopes` and the build number when `drift` exists, and appends to
+/// `build-dirs` where it ran and whether a `target` was there. `clean` only records its call. With
+/// `hangs` there, every call runs until it's killed.
 pub fn fake_cargo(dir: &Path) -> PathBuf {
     let control = dir.display();
     script(
@@ -171,10 +210,10 @@ pub fn fake_cargo(dir: &Path) -> PathBuf {
         &format!(
             r#"echo "$*" >> "{control}/calls"
 if [ -f "{control}/hangs" ]; then sleep 97; exit 1; fi
+artifact() {{
+  printf '{{"reason":"compiler-artifact","package_id":"p","manifest_path":"/p/Cargo.toml","target":{{"kind":["bench"],"crate_types":["bin"],"name":"%s","src_path":"/p/b.rs","edition":"2024","doctest":false,"test":false,"doc":false}},"profile":{{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false}},"features":[],"filenames":[],"executable":"%s","fresh":false}}\n' "$1" "$2"
+}}
 case "$1" in
-  metadata)
-    [ -f "{control}/metadata.json" ] || exit 1
-    cat "{control}/metadata.json" ;;
   install)
     echo "$PWD" > "{control}/install-pwd"
     while [ $# -gt 0 ]; do
@@ -190,9 +229,8 @@ case "$1" in
       case "$1" in --bench) target=$2 ;; esac
       shift
     done
-    echo "$target" $(env | grep '^CARGO_PROFILE_[A-Z0-9_]*_DEBUG=' | sort) >> "{control}/bench-debug"
     printf '%s' "${{GUNGRAUN_RUNNER-unset}}" > "$PWD/bench-exe"
-    printf '{{"executable":"%s","target":{{"name":"%s"}}}}\n' "$PWD/bench-exe" "$target" ;;
+    artifact "$target" "$PWD/bench-exe" ;;
   build)
     while [ $# -gt 0 ]; do
       case "$1" in --example) example=$2 ;; esac
@@ -209,32 +247,13 @@ case "$1" in
     sed -e "s|@TREE@|$PWD|" -e "s|@SLOPES@|$(cat "$PWD/slopes")|" -e "s|@DRIFT@|$drift|" \
       "{control}/example.sh" > "$exe"
     chmod +x "$exe"
-    printf '{{"executable":"%s","target":{{"name":"%s"}}}}\n' "$exe" "$example" ;;
+    artifact "$example" "$exe" ;;
   clean) ;;
-  pgo) ;;
-  tree) ;;
   *) exit 1 ;;
 esac
 "#
         ),
     )
-}
-
-/// `cargo metadata` output with `resolved` gungraun versions in the resolve graph, and
-/// `unresolved` ones listed but outside it, as an optional dependency is with its feature off.
-pub fn metadata(resolved: &[&str], unresolved: &[&str]) -> String {
-    let mut packages =
-        vec![serde_json::json!({"id": "serde-1", "name": "serde", "version": "1.0.0"})];
-    let mut nodes = vec![serde_json::json!({"id": "serde-1"})];
-    for version in resolved.iter().chain(unresolved) {
-        packages.push(serde_json::json!({
-            "id": format!("g-{version}"), "name": "gungraun", "version": version,
-        }));
-    }
-    for version in resolved {
-        nodes.push(serde_json::json!({ "id": format!("g-{version}") }));
-    }
-    serde_json::json!({ "packages": packages, "resolve": { "nodes": nodes } }).to_string()
 }
 
 /// The real programs, with `cargo` replaced when given and `$CARGO_HOME` at `cargo_home`.
@@ -294,11 +313,19 @@ pub fn until(seconds: u64, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Takes the host lock at `path`, trying for `wait`.
-pub fn take(path: &Path, wait: Duration) -> Result<FileLock, LockError> {
-    FileLock::acquire(path, wait, |nap| {
-        std::thread::sleep(nap);
-        Ok(())
-    })
+pub fn take(path: &Path, wait: Duration) -> Result<FileLock, Error> {
+    FileLock::acquire(path, wait, &Interrupt::default(), &|_| {})
+}
+
+/// The binary in `cwd` with `args`, printing JSON, its host lock at `lock`.
+pub fn binary(cwd: &Path, lock: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-bench-harness"));
+    command
+        .current_dir(cwd)
+        .args(["bench-harness", "-o", "json"])
+        .args(args)
+        .env(cargo_bench_harness::lock::LOCK_ENV, lock);
+    command
 }
 
 /// The JSON a command wrote to stdout.
@@ -310,6 +337,17 @@ pub fn json_of(out: &Output) -> Value {
             String::from_utf8_lossy(&out.stderr)
         )
     })
+}
+
+/// The JSON of a command that exited 0.
+pub fn succeeded(out: &Output) -> Value {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    json_of(out)
 }
 
 /// Sends `child` SIGTERM, which it reports as `interrupted` with exit code 128 + 15.

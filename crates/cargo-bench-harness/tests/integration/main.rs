@@ -17,12 +17,9 @@
 
 mod ab;
 mod bundle;
-mod callgrind;
 mod cli;
 mod common;
 mod compare;
-mod extract;
 mod host;
 mod micro;
-mod remote;
 mod runner;

@@ -33,8 +33,6 @@ test:
       # Builds from the local registry cache with no network and counts under perf.
       - a_bundle_built_beside_a_missing_runner_runs_its_benches_elsewhere
       - ab_measures_the_harness_proof_bench_from_a_bundle
-      # As above, and runs under Valgrind.
-      - callgrind_reads_the_harness_proof_bench_by_function_and_line
 build:
   enabled: true
   strategies:

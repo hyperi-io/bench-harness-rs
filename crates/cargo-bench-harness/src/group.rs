@@ -12,7 +12,7 @@
 //! child's own group outlives this process unless it's killed here. The lock goes with this
 //! process when it exits.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group};
 
+use crate::error::Error;
+
 /// How often a running child is checked.
 const POLL: Duration = Duration::from_millis(50);
-/// How long one build step may take.
-pub const BUILD_LIMIT: Duration = Duration::from_hours(24);
+/// How long one build or bench run may take before its process group is killed.
+pub const LIMIT: Duration = Duration::from_hours(24);
 /// The signals that stop a run: Ctrl-C, `kill` and a closed terminal.
 const STOPS: [Signal; 3] = [Signal::INT, Signal::TERM, Signal::HUP];
 
@@ -48,26 +50,27 @@ impl Interrupt {
         Ok(Self(flag))
     }
 
-    /// The signal received, `None` before one.
-    #[must_use]
-    pub fn signal(&self) -> Option<i32> {
-        match self.0.load(Ordering::SeqCst) {
-            0 => None,
-            signal => i32::try_from(signal).ok(),
-        }
-    }
-
-    /// Sleeps for `wait`, returning early with the signal when one arrives.
+    /// Stops the caller once a signal has arrived.
     ///
     /// # Errors
     ///
     /// The signal that arrived.
-    pub fn sleep(&self, wait: Duration) -> Result<(), i32> {
+    pub fn check(&self) -> Result<(), Error> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            signal => Err(Error::Interrupted(i32::try_from(signal).unwrap_or(0))),
+        }
+    }
+
+    /// Sleeps for `wait`, returning early when a signal arrives.
+    ///
+    /// # Errors
+    ///
+    /// The signal that arrived.
+    pub fn sleep(&self, wait: Duration) -> Result<(), Error> {
         let end = Instant::now() + wait;
         loop {
-            if let Some(signal) = self.signal() {
-                return Err(signal);
-            }
+            self.check()?;
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(());
@@ -77,140 +80,60 @@ impl Interrupt {
     }
 }
 
-/// How a child in its own group ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ended {
-    /// It exited by itself.
-    Exited(ExitStatus),
-    /// It ran past its time and its group was killed.
-    TimedOut,
-    /// A stopping signal arrived and its group was killed.
-    Interrupted(i32),
+/// `command` as a shell line shows it.
+#[must_use]
+pub fn shown(command: &Command) -> String {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Runs `command` in a process group of its own, killing the whole group when it runs past
-/// `timeout` or `interrupt` records a signal.
+/// [`LIMIT`] or `interrupt` records a signal.
 ///
 /// # Errors
 ///
-/// The child can't start or be waited on.
-pub fn run_group(
-    command: &mut Command,
-    timeout: Duration,
-    interrupt: &Interrupt,
-) -> io::Result<Ended> {
-    let mut child = command.process_group(0).spawn()?;
-    wait_group(&mut child, timeout, interrupt)
+/// The child can't start or be waited on, ran past its time, or a signal stopped it.
+pub fn run_group(command: &mut Command, interrupt: &Interrupt) -> Result<ExitStatus, Error> {
+    let line = shown(command);
+    command
+        .process_group(0)
+        .spawn()
+        .map_err(Error::from_io)
+        .and_then(|mut child| wait_group(&mut child, interrupt))
+        .map_err(|why| why.context(&line))
 }
 
-/// How a child in its own group ended, and what it printed.
-#[derive(Debug)]
-pub struct Captured {
-    /// How it ended.
-    pub ended: Ended,
-    /// Its stdout.
-    pub stdout: Vec<u8>,
-    /// Its stderr.
-    pub stderr: Vec<u8>,
-}
-
-/// [`run_group`] with the child's stdout and stderr read in full as it runs.
+/// [`run_group`] with nothing on the child's stdin, its stdout and stderr read as it runs.
 ///
 /// # Errors
 ///
-/// The child can't start or be waited on, or a stream can't be read.
-pub fn capture_group(
-    command: &mut Command,
-    timeout: Duration,
-    interrupt: &Interrupt,
-) -> io::Result<Captured> {
-    captured(command, None, timeout, interrupt)
-}
-
-/// [`capture_group`] with `input` written to the child's stdin, which then closes.
-///
-/// # Errors
-///
-/// The child can't start or be waited on, or a stream can't be read.
-pub fn feed_group(
-    command: &mut Command,
-    input: Vec<u8>,
-    timeout: Duration,
-    interrupt: &Interrupt,
-) -> io::Result<Captured> {
-    captured(command, Some(input), timeout, interrupt)
-}
-
-/// [`Command::output`] in a process group of its own, killed whole when `interrupt` records a
-/// signal.
-///
-/// # Errors
-///
-/// The child can't start or be read, runs past [`BUILD_LIMIT`], or a signal stopped it.
-pub fn output_group(command: &mut Command, interrupt: &Interrupt) -> io::Result<Output> {
-    let captured = capture_group(command.stdin(Stdio::null()), BUILD_LIMIT, interrupt)?;
-    match captured.ended {
-        Ended::Exited(status) => Ok(Output {
-            status,
-            stdout: captured.stdout,
-            stderr: captured.stderr,
-        }),
-        Ended::TimedOut => Err(io::Error::other(format!(
-            "ran past {}h",
-            BUILD_LIMIT.as_secs() / 3600
-        ))),
-        Ended::Interrupted(signal) => Err(io::Error::other(format!("stopped by signal {signal}"))),
-    }
-}
-
-fn captured(
-    command: &mut Command,
-    input: Option<Vec<u8>>,
-    timeout: Duration,
-    interrupt: &Interrupt,
-) -> io::Result<Captured> {
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
+/// As [`run_group`], or a stream can't be read.
+pub fn output_group(command: &mut Command, interrupt: &Interrupt) -> Result<Output, Error> {
+    let line = shown(command);
+    command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .spawn()?;
-    let writer = child
-        .stdin
-        .take()
-        .zip(input)
-        .map(|(mut stdin, bytes)| std::thread::spawn(move || stdin.write_all(&bytes)));
-    let stdout = read_all(child.stdout.take());
-    let stderr = read_all(child.stderr.take());
-    let ended = wait_group(&mut child, timeout, interrupt)?;
-    // A child that exits without reading its input fails the write, and its exit says why.
-    if let Some(writer) = writer {
-        writer.join().ok();
-    }
-    Ok(Captured {
-        ended,
-        stdout: joined(stdout)?,
-        stderr: joined(stderr)?,
-    })
-}
-
-/// What a [`read_all`] thread read.
-///
-/// # Errors
-///
-/// The stream couldn't be read, or its reader panicked.
-pub(crate) fn joined(reader: JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
-    reader
-        .join()
-        .map_err(|_| io::Error::other("a stream reader panicked"))?
+        .spawn()
+        .map_err(Error::from_io)
+        .and_then(|mut child| {
+            let stdout = read_all(child.stdout.take());
+            let stderr = read_all(child.stderr.take());
+            Ok(Output {
+                status: wait_group(&mut child, interrupt)?,
+                stdout: joined(stdout)?,
+                stderr: joined(stderr)?,
+            })
+        })
+        .map_err(|why| why.context(&line))
 }
 
 /// Reads `stream` to its end on a thread of its own, so a full pipe never stalls the child.
-pub(crate) fn read_all<R: Read + Send + 'static>(
-    stream: Option<R>,
-) -> JoinHandle<io::Result<Vec<u8>>> {
+fn read_all<R: Read + Send + 'static>(stream: Option<R>) -> JoinHandle<io::Result<Vec<u8>>> {
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut stream) = stream {
@@ -220,35 +143,36 @@ pub(crate) fn read_all<R: Read + Send + 'static>(
     })
 }
 
-/// Waits for `child`, the leader of its own group, killing the group past `timeout` or on a
-/// signal.
-///
-/// # Errors
-///
-/// The child can't be waited on.
-pub(crate) fn wait_group(
-    child: &mut Child,
-    timeout: Duration,
-    interrupt: &Interrupt,
-) -> io::Result<Ended> {
-    let deadline = Instant::now() + timeout;
+fn joined(reader: JoinHandle<io::Result<Vec<u8>>>) -> Result<Vec<u8>, Error> {
+    reader
+        .join()
+        .map_err(|_| Error::Failed("a stream reader panicked".to_owned()))?
+        .map_err(Error::from_io)
+}
+
+/// Waits for `child`, the leader of its own group, killing the group past [`LIMIT`] or on a signal.
+fn wait_group(child: &mut Child, interrupt: &Interrupt) -> Result<ExitStatus, Error> {
+    let deadline = Instant::now() + LIMIT;
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Ended::Exited(status));
+        if let Some(status) = child.try_wait().map_err(Error::from_io)? {
+            return Ok(status);
         }
-        let ended = match interrupt.signal() {
-            Some(signal) => Some(Ended::Interrupted(signal)),
-            None if Instant::now() >= deadline => Some(Ended::TimedOut),
-            None => None,
-        };
-        if let Some(ended) = ended {
+        let stop = interrupt.check().and_then(|()| {
+            if Instant::now() < deadline {
+                Ok(())
+            } else {
+                let hours = LIMIT.as_secs() / 3600;
+                Err(Error::Failed(format!("ran past {hours}h")))
+            }
+        });
+        if let Err(why) = stop {
             let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
             if let Some(group) = group {
                 // Already gone is fine: the wait below reaps whatever is left.
                 kill_process_group(group, Signal::KILL).ok();
             }
-            child.wait()?;
-            return Ok(ended);
+            child.wait().map_err(Error::from_io)?;
+            return Err(why);
         }
         std::thread::sleep(POLL);
     }

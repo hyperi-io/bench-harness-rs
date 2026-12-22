@@ -54,7 +54,7 @@ use std::hash::Hash;
 use serde_json::{Map, Value};
 
 use crate::row::ROW_PREFIX;
-use crate::verdict::{self, Band, Floor, Judgement};
+use crate::verdict::{self, Band, Judgement};
 
 /// The page's style: collapsed borders, numbers to the right.
 const STYLE: &str = "table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:.25em .5em}\
@@ -512,7 +512,7 @@ fn ab_table(rows: &[Row]) -> Result<Report, ReportError> {
                 pct(base.median),
                 format!("{} to {}", pct(base.low), pct(base.high)),
                 row.floor.map_or_else(String::new, |floor| {
-                    let gated = verdict::gate(Some(floor), row.build, None).is_gated();
+                    let gated = verdict::gate(Some(floor), row.build).is_gated();
                     let ungated = if gated { "" } else { " (ungated)" };
                     format!("{floor:.4}%{ungated}")
                 }),
@@ -569,7 +569,7 @@ fn verdicts(
     floor: Option<f64>,
     build: Option<f64>,
 ) -> (&'static str, &'static str) {
-    match verdict::judge(changes, floor, build, Floor::Noise) {
+    match verdict::judge(changes, floor, build) {
         Judgement::Band(Band::Win) => ("pass", "win"),
         Judgement::Band(Band::WinUnproven) => ("pass", "unproven: no build floor"),
         Judgement::Band(Band::Pass) => ("pass", "no win"),
@@ -577,7 +577,7 @@ fn verdicts(
         Judgement::Band(Band::OwnersCall) => ("owner's call", "no win"),
         Judgement::Band(Band::Inconclusive) => ("inconclusive", "no win"),
         Judgement::Split => ("inconclusive: drift", "inconclusive: drift"),
-        Judgement::FloorMissing(_) => ("inconclusive: no floor", "inconclusive: no floor"),
+        Judgement::FloorMissing => ("inconclusive: no floor", "inconclusive: no floor"),
     }
 }
 

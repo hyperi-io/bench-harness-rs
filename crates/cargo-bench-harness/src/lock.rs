@@ -9,10 +9,9 @@
 //! The two locks a command holds: the host's while it warms or measures, and its checkout's from its
 //! first build until it ends.
 //!
-//! Every client of a host takes an exclusive lock on one fixed file, so two ssh aliases of one host,
-//! and a direct and a remote client, all meet on it. The checkout's lock file sits in its git
-//! directory, because two commands building there would swap sources and benches under each other.
-//! The kernel drops a lock when the process ends, however it ends.
+//! Every run on a host takes an exclusive lock on one fixed file. The checkout's lock file sits in
+//! its git directory, because two commands building there would swap sources and benches under each
+//! other. The kernel drops a lock when the process ends, however it ends.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -22,47 +21,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-/// The lock file every client of a host meets on.
+use crate::error::{Error, at};
+use crate::group::Interrupt;
+
+/// The lock file every run on a host meets on.
 pub const LOCK_PATH: &str = "/run/lock/bench-harness.lock";
 /// Another lock file, for a host with no `/run/lock` and for tests.
 pub const LOCK_ENV: &str = "BENCH_HARNESS_LOCK";
 /// The checkout's lock file, in its git directory.
 pub const CHECKOUT_LOCK: &str = "bench-harness.lock";
-/// How often a waiting client tries the lock again.
+/// How often a waiting run tries the lock again.
 const POLL: Duration = Duration::from_millis(200);
-
-/// Why the lock wasn't taken.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LockError {
-    /// Another process held it past the wait.
-    Held {
-        /// The lock file.
-        path: PathBuf,
-        /// How long this client waited.
-        waited: Duration,
-    },
-    /// The lock file can't be opened or locked, or sits where anyone could replace it.
-    Failed(String),
-    /// A stopping signal arrived during the wait, its number.
-    Interrupted(i32),
-}
-
-impl std::fmt::Display for LockError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Held { path, waited } => write!(
-                f,
-                "another run holds {} and still held it after {}s",
-                path.display(),
-                waited.as_secs()
-            ),
-            Self::Failed(why) => f.write_str(why),
-            Self::Interrupted(signal) => write!(f, "stopped by signal {signal}"),
-        }
-    }
-}
-
-impl std::error::Error for LockError {}
 
 /// The lock file: `$BENCH_HARNESS_LOCK` when set, else [`LOCK_PATH`].
 #[must_use]
@@ -76,32 +45,40 @@ pub fn lock_path() -> PathBuf {
 #[must_use]
 pub fn parse_duration(text: &str) -> Option<Duration> {
     let text = text.trim();
-    let (number, unit) = match text.char_indices().last()? {
-        (at, 's' | 'm' | 'h') => (&text[..at], &text[at..]),
-        _ => (text, "s"),
+    let (number, seconds) = match text.chars().last()? {
+        's' => (&text[..text.len() - 1], 1),
+        'm' => (&text[..text.len() - 1], 60),
+        'h' => (&text[..text.len() - 1], 3600),
+        _ => (text, 1),
     };
     let number: u64 = number.parse().ok()?;
-    let seconds = match unit {
-        "m" => number.checked_mul(60)?,
-        "h" => number.checked_mul(3600)?,
-        _ => number,
-    };
-    Some(Duration::from_secs(seconds))
+    number.checked_mul(seconds).map(Duration::from_secs)
+}
+
+/// `wait` as people say it: whole minutes past the first, else seconds.
+#[must_use]
+pub fn spoken(wait: Duration) -> String {
+    let seconds = wait.as_secs();
+    if seconds > 60 && seconds.is_multiple_of(60) {
+        format!("{} minutes", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 /// Refuses a lock file whose directory anyone may write without the sticky bit, where another
 /// user could swap the file and split the lock.
-fn check_dir(path: &Path) -> Result<(), LockError> {
+fn check_dir(path: &Path) -> Result<(), Error> {
     let dir = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mode = std::fs::metadata(dir)
-        .map_err(|why| LockError::Failed(format!("{}: {why}", dir.display())))?
+        .map_err(at(dir))?
         .permissions()
         .mode();
     if mode & 0o002 != 0 && mode & 0o1000 == 0 {
-        return Err(LockError::Failed(format!(
+        return Err(Error::Failed(format!(
             "{} is writable by anyone and not sticky, so another user could replace the lock",
             dir.display()
         )));
@@ -111,21 +88,19 @@ fn check_dir(path: &Path) -> Result<(), LockError> {
 
 /// Opens the lock file, making it when it's missing. One another user made opens read-only,
 /// which locks as well.
-fn open(path: &Path) -> Result<File, LockError> {
-    let made = OpenOptions::new()
+fn open(path: &Path) -> Result<File, Error> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o666)
-        .open(path);
-    match made {
-        Ok(file) => Ok(file),
-        Err(why) if why.kind() == io::ErrorKind::PermissionDenied => {
-            File::open(path).map_err(|why| LockError::Failed(format!("{}: {why}", path.display())))
-        }
-        Err(why) => Err(LockError::Failed(format!("{}: {why}", path.display()))),
-    }
+        .open(path)
+        .or_else(|why| match why.kind() {
+            io::ErrorKind::PermissionDenied => File::open(path),
+            _ => Err(why),
+        })
+        .map_err(at(path))
 }
 
 /// An exclusive lock on one file, held until it drops.
@@ -137,22 +112,22 @@ pub struct FileLock {
 }
 
 impl FileLock {
-    /// Takes the lock at `path`, trying again every 200 ms for up to `wait`. `sleep` waits between
-    /// tries and stops the wait with a signal.
+    /// Takes the lock at `path`, telling `say` once when it has to wait, for up to `wait`.
     ///
     /// # Errors
     ///
-    /// [`LockError::Held`] when another process still holds it at the deadline,
-    /// [`LockError::Interrupted`] when `sleep` stops, else [`LockError::Failed`] when the file can't
-    /// be opened or locked or its directory is unsafe.
+    /// A conflict when another process still holds it at the deadline, a signal, or a failure when
+    /// the file can't be opened or locked or its directory is unsafe.
     pub fn acquire(
         path: &Path,
         wait: Duration,
-        mut sleep: impl FnMut(Duration) -> Result<(), i32>,
-    ) -> Result<Self, LockError> {
+        interrupt: &Interrupt,
+        say: &dyn Fn(&str),
+    ) -> Result<Self, Error> {
         check_dir(path)?;
         let file = open(path)?;
         let start = Instant::now();
+        let mut told = false;
         loop {
             match file.try_lock() {
                 Ok(()) => {
@@ -162,27 +137,27 @@ impl FileLock {
                         acquired_at: jiff::Timestamp::now().to_string(),
                     });
                 }
-                Err(TryLockError::WouldBlock) => {
-                    let waited = start.elapsed();
-                    if waited >= wait {
-                        return Err(LockError::Held {
-                            path: path.to_path_buf(),
-                            waited,
-                        });
-                    }
-                    sleep(POLL.min(wait.saturating_sub(waited))).map_err(LockError::Interrupted)?;
-                }
-                Err(TryLockError::Error(why)) => {
-                    return Err(LockError::Failed(format!("{}: {why}", path.display())));
-                }
+                Err(TryLockError::Error(why)) => return Err(at(path)(why)),
+                Err(TryLockError::WouldBlock) => {}
             }
+            let waited = start.elapsed();
+            if waited >= wait {
+                return Err(Error::Conflict(format!(
+                    "another run holds {} and still held it after {}s",
+                    path.display(),
+                    waited.as_secs()
+                )));
+            }
+            if !told {
+                let most = spoken(wait);
+                say(&format!(
+                    "another run holds {}, waiting up to {most}",
+                    path.display()
+                ));
+                told = true;
+            }
+            interrupt.sleep(POLL.min(wait.saturating_sub(waited)))?;
         }
-    }
-
-    /// The lock file.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Releases the lock and returns the run record's `lock` field: the path and when it was taken
@@ -216,6 +191,7 @@ mod tests {
             ("1.5m", None),
             ("-1", None),
             ("5d", None),
+            ("5\u{b5}", None),
         ];
         for (text, want) in cases {
             assert_eq!(

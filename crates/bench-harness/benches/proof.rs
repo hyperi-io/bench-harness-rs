@@ -10,9 +10,6 @@
 //! `plain::sum` and `busy::sum` are one arm under two workloads, and `busy`'s teardown also burns a
 //! known number of instructions, so equal counts show teardown is outside the count. `plain::threads`
 //! starts two named threads in setup, the set `strace -f -e trace=clone,clone3` must show.
-//! `plain::out` puts its output through the sink and `plain::out_sink` replays it, so the two report
-//! one call schedule and the inventory names the pair and the view. `out` does no work beyond its
-//! sink calls, so `out` less `out_sink` is minus the cost of the replay's walk of its call table.
 //! `setup_only::bare` and `setup_only::burnt` run one empty iteration in perf's direct mode, and
 //! `burnt`'s setup burns `BURN` instructions. Two counts more than 256 apart mean setup leaked into
 //! the interval, and a reader such as `hyperi-ci bench` leaves that run unconfirmed.
@@ -75,32 +72,8 @@ fn sum_arm() -> Arm {
     .interference_sensitive(false)
 }
 
-/// One record and one stream chunk an iteration through the sink, behind a declared view, and
-/// nothing else, so the pair shows what the replay adds over the arm's own sink calls.
-fn out_arm() -> Arm {
-    Arm::sunk("out", N, || {
-        select(b"proof");
-        Box::new(|_, sink| {
-            sink.record(b"proof");
-            sink.stream(b"out");
-        })
-    })
-    .expect(OUT_DIGEST)
-    .view("proof-bytes")
-    .sink_arm("out-sink")
-}
-
-/// The digest of the record `proof` then the stream chunk `out`, from the C xxHash 0.8.2 folding
-/// them as the sink does: the length as a little-endian u64, `proof`, then `out`, each seeded with the
-/// last.
-const OUT_DIGEST: u64 = 0x2c86_b837_0f13_1bb1;
-
 fn arms() -> Vec<Arm> {
-    let out = out_arm();
-    let replay = Arm::replay("out-sink", &out);
     vec![
-        out,
-        replay,
         sum_arm(),
         Arm::new("threads", N, || {
             select(b"proof");
@@ -155,8 +128,6 @@ fn busy_teardown(done: Done) {
 #[library_benchmark(setup = prepare, teardown = teardown)]
 #[bench::sum("sum")]
 #[bench::threads("threads")]
-#[bench::out("out")]
-#[bench::out_sink("out-sink")]
 fn plain(case: Case) -> Done {
     black_box(run(case))
 }

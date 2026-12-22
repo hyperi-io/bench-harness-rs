@@ -33,23 +33,7 @@ pub fn folded(bytes: &[u8]) -> u64 {
     xxh3_64_with_seed(bytes, digest)
 }
 
-/// The digest of a record `ab` then a stream chunk `cde`, what `emits` puts through its sink.
-pub fn emitted() -> u64 {
-    xxh3_64_with_seed(b"cde", folded(b"ab"))
-}
-
 pub fn arms() -> Vec<Arm> {
-    let emits = Arm::sunk("emits", 3, || {
-        select(b"emits");
-        Box::new(|_, sink| {
-            sink.record(b"ab");
-            sink.stream(b"cde");
-        })
-    })
-    .expect(emitted())
-    .view("bytes-v1")
-    .sink_arm("emits-sink");
-    let replay = Arm::replay("emits-sink", &emits);
     vec![
         Arm::new("tens", 4, || {
             select(b"tens");
@@ -123,8 +107,6 @@ pub fn arms() -> Vec<Arm> {
             Box::new(|_| 5)
         })
         .digest_pending(),
-        emits,
-        replay,
     ]
 }
 

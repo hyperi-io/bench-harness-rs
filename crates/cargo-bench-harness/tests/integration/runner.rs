@@ -1,155 +1,96 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/tests/integration/runner.rs
-// Purpose:   The runner install follows what cargo metadata resolves, keyed by version
+// Purpose:   The runner install, keyed by version, and cargo's own output read
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The runner install follows what `cargo metadata` resolves, keyed by version.
+//! The runner install, locked and keyed by version, and the real `cargo`'s own output read.
 
 use std::fs;
 
+use cargo_bench_harness::cargo::Version;
 use cargo_bench_harness::group::Interrupt;
 use cargo_bench_harness::runner::{Install, RUNNER, runner_path};
 
-use crate::common::{Scratch, fake_cargo, metadata, script};
+use crate::common::{Scratch, fake_cargo, script, tools, write};
 
-/// What a stand-in cargo answers, and what the install should do with it.
-struct Case {
-    name: &'static str,
-    metadata: Option<String>,
-    installed: Option<&'static str>,
-    install_ok: bool,
-    ok: bool,
-    installs: usize,
-}
-
+/// Each runner version installs once, locked, under its own root, from the home directory, and is
+/// copied into the bundle. A binary of another version is replaced.
 #[test]
-fn the_runner_installs_only_the_one_version_the_tree_resolves() {
-    let case = |name, metadata, installed, install_ok, ok, installs| Case {
-        name,
-        metadata,
-        installed,
-        install_ok,
-        ok,
-        installs,
-    };
-    let one = || Some(metadata(&["0.20.1"], &[]));
-    let cases = [
-        case(
-            "no-gungraun",
-            Some(metadata(&[], &[])),
-            None,
-            true,
-            false,
-            0,
-        ),
-        case(
-            "feature-off",
-            Some(metadata(&[], &["0.20.1"])),
-            None,
-            true,
-            false,
-            0,
-        ),
-        case("missing-installs", one(), None, true, true, 1),
-        case(
-            "wrong-version-reinstalls",
-            one(),
-            Some("0.19.4"),
-            true,
-            true,
-            1,
-        ),
-        case("match-skips-install", one(), Some("0.20.1"), true, true, 0),
-        case("install-fails", one(), None, false, false, 1),
-        case(
-            "two-versions",
-            Some(metadata(&["0.19.4", "0.20.1"], &[])),
-            None,
-            true,
-            false,
-            0,
-        ),
-        case("metadata-fails", None, None, true, false, 0),
+fn a_runner_installs_once_a_version_and_is_copied() {
+    let version = Version::new(0, 20, 1);
+    let cases: [(&str, Option<&str>, bool, usize); 4] = [
+        ("missing", None, true, 1),
+        ("another-version", Some("0.19.4"), true, 1),
+        ("there", Some("0.20.1"), true, 0),
+        ("install-fails", None, false, 1),
     ];
-    for case in cases {
-        let scratch = Scratch::new(&format!("runner-{}", case.name));
+    for (name, installed, ok, installs) in cases {
+        let scratch = Scratch::new(&format!("runner-{name}"));
         let control = scratch.join("cargo");
         let cargo = fake_cargo(&control);
-        if let Some(text) = &case.metadata {
-            fs::write(control.join("metadata.json"), text).unwrap();
-        }
-        if !case.install_ok {
+        if !ok {
             fs::write(control.join("install-fails"), "").unwrap();
         }
-        let cargo_home = scratch.join("cargo-home");
-        if let Some(version) = case.installed {
-            let body = format!("echo \"gungraun-runner {version}\"\n");
-            script(&runner_path(&cargo_home, "0.20.1"), &body);
+        let (cargo_home, home) = (scratch.join("cargo-home"), scratch.join("home"));
+        fs::create_dir_all(&home).unwrap();
+        if let Some(installed) = installed {
+            let body = format!("echo \"gungraun-runner {installed}\"\n");
+            script(&runner_path(&cargo_home, &version), &body);
         }
-        let here = scratch.join(".");
         let install = Install {
             cargo: &cargo,
             cargo_home: &cargo_home,
-            home: &here,
+            home: &home,
             interrupt: &Interrupt::default(),
         };
-        let got = install.runner(&here, &[], None);
-        assert_eq!(got.is_ok(), case.ok, "{}: {got:?}", case.name);
-        if case.ok {
-            assert_eq!(
-                got.unwrap(),
-                runner_path(&cargo_home, "0.20.1"),
-                "{}",
-                case.name
-            );
-        }
+        let beside = scratch.join("beside");
+        let got = install.runner(&version, &beside);
+        assert_eq!(got.is_ok(), ok, "{name}: {got:?}");
+        assert_eq!(beside.join(RUNNER).is_file(), ok, "{name}");
         let calls = fs::read_to_string(control.join("calls")).unwrap_or_default();
-        let installs = calls
-            .lines()
-            .filter(|line| line.starts_with("install "))
-            .count();
-        assert_eq!(installs, case.installs, "{}: {calls}", case.name);
+        let root = cargo_home.join(RUNNER).join("0.20.1");
+        let want = format!(
+            "install gungraun-runner --version 0.20.1 --locked --root {}",
+            root.display()
+        );
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            vec![want; installs],
+            "{name}"
+        );
+        if installs == 1 {
+            let ran_in = fs::read_to_string(control.join("install-pwd")).unwrap();
+            assert_eq!(ran_in.trim(), home.display().to_string());
+        }
     }
 }
 
-/// The install is locked, keyed by version under `$CARGO_HOME`, runs from the home directory, sees
-/// the bench features in `cargo metadata`, and copies the runner beside a bench on request.
+/// The real `cargo` names an example's package and the executable it built.
 #[test]
-fn the_install_is_locked_keyed_by_version_and_copied() {
-    let scratch = Scratch::new("runner-argv");
-    let control = scratch.join("cargo");
-    let cargo = fake_cargo(&control);
-    fs::write(control.join("metadata.json"), metadata(&["0.20.1"], &[])).unwrap();
-    let cargo_home = scratch.join("cargo-home");
-    let home = scratch.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let install = Install {
-        cargo: &cargo,
-        cargo_home: &cargo_home,
-        home: &home,
-        interrupt: &Interrupt::default(),
-    };
-    let features = ["--features".to_owned(), "bench".to_owned()];
-    let beside = scratch.join("beside");
-    install
-        .runner(&scratch.join("."), &features, Some(&beside))
-        .unwrap();
-    let calls = fs::read_to_string(control.join("calls")).unwrap();
-    let root = cargo_home.join(RUNNER).join("0.20.1");
-    assert_eq!(
-        calls.lines().collect::<Vec<_>>(),
-        [
-            "metadata --format-version 1 --features bench".to_owned(),
-            format!(
-                "install gungraun-runner --version 0.20.1 --locked --root {}",
-                root.display()
+fn an_example_is_found_and_built_by_the_real_cargo() {
+    let scratch = Scratch::new("real-example");
+    let tree = scratch.join("tree");
+    write(
+        &tree,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
             ),
-        ]
+            ("src/lib.rs", ""),
+            ("examples/instr_demo.rs", "fn main() {}\n"),
+        ],
     );
-    assert!(beside.join(RUNNER).is_file());
-    let ran_in = fs::read_to_string(control.join("install-pwd")).unwrap();
-    assert_eq!(ran_in.trim(), home.display().to_string());
+    let tools = tools(None, &scratch.join("h"));
+    let cargo = tools.cargo_in(&tree);
+    assert_eq!(cargo.example_package("instr_demo"), Ok("demo".to_owned()));
+    let why = cargo.example_package("demo").expect_err("a library");
+    assert_eq!(why.to_string(), "no package has example demo");
+    let exe = cargo
+        .example_build(Some("demo"), "instr_demo", None)
+        .expect("an example");
+    assert!(exe.is_file(), "{}", exe.display());
 }

@@ -18,20 +18,15 @@ Under glibc malloc the counted process runs with `glibc.malloc.tcache_count=4096
 
 ## Measure on another host
 
-A desktop is rarely quiet enough to time on. Build here, then measure the bundle on a host doing nothing else. Name the host in `~/.config/bench-harness/hosts.toml`.
-
-```toml
-[host.quiet]
-ssh = "bench@quiet.example.com"
-```
+A desktop is rarely quiet enough to time on. Build here, then copy the bundle and the command to a host doing nothing else and measure there.
 
 ```sh
 cargo bench-harness ab build --before main --out target/bundle
-cargo bench-harness remote --host quiet -- ab run target/bundle
+rsync -a target/bundle ~/.cargo/bin/cargo-bench-harness quiet:bench/
+ssh quiet bench/cargo-bench-harness ab run bench/bundle
+rsync -a quiet:bench/bundle/runs target/bundle/
 ```
 
-`remote` copies the bundle and its own binary over ssh, runs there and copies the result back into `target/bundle/runs`. The host needs `perf` and `rsync`, and no Rust.
-
-A host's table takes three more keys. `role = "build"` lets it build too, where the default `bench` refuses to. `workdir` sets where jobs go, and `cpus` the CPUs a run there pins to.
+The host needs `perf` and the same CPU architecture, and no Rust.
 
 See [what a run checks](checks.md) and [reports](reports.md).

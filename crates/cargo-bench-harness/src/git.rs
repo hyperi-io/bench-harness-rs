@@ -1,17 +1,19 @@
 // Project:   bench-harness
 // File:      crates/cargo-bench-harness/src/git.rs
-// Purpose:   The git calls a bundle build makes: commits, committed files, archives, snapshots
+// Purpose:   The git calls a build makes: commits, committed files, archives, snapshots
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! The git calls a bundle build makes, through the system `git`.
+//! The git calls a build makes, through the system `git`.
 
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use tar::Archive;
 
 /// The identity a working-tree commit is made under, so a host with no git identity can make one.
 const IDENTITY: [(&str, &str); 4] = [
@@ -22,7 +24,7 @@ const IDENTITY: [(&str, &str); 4] = [
 ];
 
 /// The working tree as a commit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Snapshot {
     /// The commit holding the working tree, `HEAD` itself when nothing differs.
     pub commit: String,
@@ -81,15 +83,14 @@ impl<'a> Git<'a> {
             .map(|path| self.repo.join(path))
     }
 
+    fn id(&self, object: &str) -> Option<String> {
+        self.text(&["rev-parse", "--verify", "--quiet", object])
+    }
+
     /// The full id of the commit `rev` names, `None` when it names none.
     #[must_use]
     pub fn commit(&self, rev: &str) -> Option<String> {
-        self.text(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{rev}^{{commit}}"),
-        ])
+        self.id(&format!("{rev}^{{commit}}"))
     }
 
     /// Whether git ignores `path`, relative to the repo.
@@ -105,46 +106,33 @@ impl<'a> Git<'a> {
         self.stdout(&["show", &format!("{commit}:{path}")])
     }
 
-    /// The id of the tree or blob at `path` in `commit`, the root tree for an empty path.
-    #[must_use]
-    pub fn tree_id(&self, commit: &str, path: &str) -> Option<String> {
-        self.text(&[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{commit}:{path}"),
-        ])
-    }
-
-    /// `git archive` of `commit` as a tar stream, handed to `read`.
+    /// Writes the tree at `commit` into `dest`, each file dated now.
+    ///
+    /// git archive dates every file at its commit, which would make a later revision's source look
+    /// older than an earlier one's build output, and cargo would reuse that output.
     ///
     /// # Errors
     ///
-    /// git can't start or exits non-zero, or `read` fails.
-    pub fn archive<T>(
-        &self,
-        commit: &str,
-        read: impl FnOnce(&mut dyn Read) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let failed = || format!("git archive {commit} failed");
+    /// git can't start or exits non-zero, or a file can't be written.
+    pub fn extract(&self, commit: &str, dest: &Path) -> Result<(), String> {
+        let failed = |why: &str| format!("git archive {commit}: {why}");
         let mut child = self
             .command()
             .args(["archive", "--format=tar", commit])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|why| format!("{}: {why}", failed()))?;
-        let Some(mut stream) = child.stdout.take() else {
-            return Err(failed());
-        };
-        let read = read(&mut stream);
-        // Closed first, so a git still writing after a failed read stops rather than blocks.
-        drop(stream);
-        let status = child.wait().map_err(|why| format!("{}: {why}", failed()))?;
+            .map_err(|why| failed(&why.to_string()))?;
+        let unpacked = child.stdout.take().map_or(Ok(()), |stream| {
+            let mut archive = Archive::new(stream);
+            archive.set_preserve_mtime(false);
+            archive.unpack(dest)
+        });
+        let status = child.wait().map_err(|why| failed(&why.to_string()))?;
         if !status.success() {
-            return Err(failed());
+            return Err(failed(&status.to_string()));
         }
-        read
+        unpacked.map_err(|why| failed(&why.to_string()))
     }
 
     /// The working tree, untracked files included and ignored ones left out, as a commit on
@@ -174,21 +162,18 @@ impl<'a> Git<'a> {
         parent: String,
     ) -> Result<Snapshot, String> {
         let indexed = |args: &[&str]| -> Result<String, String> {
+            let failed = |why: &str| format!("git {}: {why}", args.join(" "));
             let out = self
                 .command()
                 .env("GIT_INDEX_FILE", index)
                 .envs(IDENTITY)
                 .args(args)
                 .output()
-                .map_err(|why| format!("git {}: {why}", args.join(" ")))?;
+                .map_err(|why| failed(&why.to_string()))?;
             if out.status.success() {
                 Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
             } else {
-                Err(format!(
-                    "git {} failed: {}",
-                    args.join(" "),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ))
+                Err(failed(String::from_utf8_lossy(&out.stderr).trim()))
             }
         };
         indexed(&["read-tree", "HEAD"])?;
@@ -196,10 +181,7 @@ impl<'a> Git<'a> {
         add.extend(excludes.iter().map(String::as_str));
         indexed(&add)?;
         let tree = indexed(&["write-tree"])?;
-        let head_tree = self
-            .tree_id(&parent, "")
-            .ok_or_else(|| "git can't read HEAD's tree".to_owned())?;
-        let dirty = tree != head_tree;
+        let dirty = self.id(&format!("{parent}^{{tree}}")).as_ref() != Some(&tree);
         let commit = if dirty {
             indexed(&[
                 "commit-tree",

@@ -8,12 +8,12 @@
 
 //! The bench rule's verdict on one A/B comparison.
 //!
-//! Pair changes from ABBA reads, the regression and win bands, the gate, net rows and floors, and
-//! the tick, host, control, near-floor and warm-count rules that qualify a verdict. An exploratory
-//! A/B, CI's gate and [`report`](crate::report) all decide here, so one set of reads gets one
-//! answer. The verdict text is hyperi-ci's `bench table --reuse` text. Two rules go past that
-//! command's: an instruction count is judged on at least [`COUNT_FLOOR`], and an arm interference
-//! can't move keeps its verdict through a short read ([`TickCheck::insensitive`]).
+//! Pair changes from ABBA reads, the regression and win bands, the gate and floors, and the tick,
+//! host, control, near-floor and warm-count rules that qualify a verdict. An exploratory A/B, CI's
+//! gate and [`report`](crate::report) all decide here, so one set of reads gets one answer. The
+//! verdict text is hyperi-ci's `bench table --reuse` text. Two rules go past that command's: an
+//! instruction count is judged on at least [`COUNT_FLOOR`], and an arm interference can't move keeps
+//! its verdict through a short read ([`TickCheck::insensitive`]).
 //!
 //! # Precision
 //!
@@ -45,7 +45,7 @@
 #![deny(clippy::panic, clippy::expect_used)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// A max change under this percent passes.
@@ -82,9 +82,6 @@ pub const FLOOR_RAISED: &str = "remeasured after opposite-direction recheck";
 pub const INCOMPARABLE: &str = "incomparable";
 /// A new baseline's verdict when only the record schedule changed.
 pub const RESCHEDULED: &str = "schedule changed: new baseline";
-/// What a net row's verdict gains when its sink-only arm read short with its sibling busy.
-pub const PROVISIONAL: &str = " (provisional: a sink arm read under 200 ticks with its sibling \
-                               busy, rerun the arm once, then owner's disposition)";
 
 /// The two revisions a comparison reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -160,54 +157,6 @@ impl fmt::Display for Unpaired {
 }
 
 impl std::error::Error for Unpaired {}
-
-/// Why a sink-only arm can't be taken off its arm.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum NetError {
-    /// The sink-only arm is the workload's control, which is never subtracted.
-    Control {
-        /// The sink-only arm's id.
-        sink: String,
-    },
-    /// The sink-only arm read a different number of times on a side.
-    Reads {
-        /// The sink-only arm's id.
-        sink: String,
-        /// The side.
-        side: String,
-        /// Its reads there.
-        got: usize,
-        /// The arm's reads there.
-        want: usize,
-    },
-    /// A read is at or below the sink-only arm's read from the same run.
-    AtOrBelow {
-        /// The sink-only arm's id.
-        sink: String,
-        /// The side.
-        side: String,
-    },
-}
-
-impl fmt::Display for NetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Control { sink } => write!(f, "sink arm {sink} is the workload's control"),
-            Self::Reads {
-                sink,
-                side,
-                got,
-                want,
-            } => write!(f, "sink arm {sink} has {got} of {want} reads on {side}"),
-            Self::AtOrBelow { sink, side } => {
-                write!(f, "{side} reads at or below sink arm {sink}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for NetError {}
 
 /// The median, the mean of the middle two for an even count, `None` for no values.
 ///
@@ -430,24 +379,6 @@ pub fn band(pairs: &[f64], noise: f64, build: Option<f64>) -> Band {
     }
 }
 
-/// The floor a row is judged against: an arm's noise floor, or a net row's net floor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Floor {
-    /// A whole or sink row's noise floor.
-    Noise,
-    /// A net row's net floor.
-    Net,
-}
-
-impl fmt::Display for Floor {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Noise => "noise floor",
-            Self::Net => "net floor",
-        })
-    }
-}
-
 /// A row's judgement before any rule qualifies it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -456,8 +387,8 @@ pub enum Judgement {
     Band(Band),
     /// The halves split, so the row reruns.
     Split,
-    /// No floor was measured, so the split and the win can't be judged. A missing floor is never 0.
-    FloorMissing(Floor),
+    /// No noise floor was measured, so the split and the win can't be judged. It's never read as 0.
+    FloorMissing,
 }
 
 impl fmt::Display for Judgement {
@@ -465,16 +396,16 @@ impl fmt::Display for Judgement {
         match self {
             Self::Band(band) => band.fmt(f),
             Self::Split => f.write_str(SPLIT),
-            Self::FloorMissing(floor) => write!(f, "inconclusive ({floor} missing)"),
+            Self::FloorMissing => f.write_str("inconclusive (noise floor missing)"),
         }
     }
 }
 
 /// The judgement of `pairs`: no floor, then the split, then the band.
 #[must_use]
-pub fn judge(pairs: &[f64], noise: Option<f64>, build: Option<f64>, floor: Floor) -> Judgement {
+pub fn judge(pairs: &[f64], noise: Option<f64>, build: Option<f64>) -> Judgement {
     let Some(noise) = noise else {
-        return Judgement::FloorMissing(floor);
+        return Judgement::FloorMissing;
     };
     if split(pairs, noise) {
         Judgement::Split
@@ -500,8 +431,6 @@ pub enum Gate {
     },
     /// No noise floor was measured.
     UngatedNoNoiseFloor,
-    /// A net row's net floor over [`GATE_FLOOR`].
-    UngatedNet(f64),
 }
 
 impl Gate {
@@ -525,26 +454,13 @@ impl fmt::Display for Gate {
                 write!(f, "ungated ({} over {GATE_FLOOR}%)", over.join(" and "))
             }
             Self::UngatedNoNoiseFloor => f.write_str("ungated (no noise floor)"),
-            Self::UngatedNet(net) => write!(f, "ungated (net floor {net:.3}% over {GATE_FLOOR}%)"),
         }
     }
 }
 
-/// The gate on a row's full-precision floors. A net row is gated on its net floor alone.
+/// The gate on a row's full-precision floors.
 #[must_use]
-pub fn gate(noise: Option<f64>, build: Option<f64>, net: Option<f64>) -> Gate {
-    let gated = if build.is_some() {
-        Gate::Gated
-    } else {
-        Gate::GatedNoBuildFloor
-    };
-    if let Some(net) = net {
-        return if net > GATE_FLOOR {
-            Gate::UngatedNet(net)
-        } else {
-            gated
-        };
-    }
+pub fn gate(noise: Option<f64>, build: Option<f64>) -> Gate {
     let over = |floor: Option<f64>| floor.filter(|&value| value > GATE_FLOOR);
     let (noise_over, build_over) = (over(noise), over(build));
     if noise_over.is_some() || build_over.is_some() {
@@ -554,62 +470,20 @@ pub fn gate(noise: Option<f64>, build: Option<f64>, net: Option<f64>) -> Gate {
         }
     } else if noise.is_none() {
         Gate::UngatedNoNoiseFloor
+    } else if build.is_some() {
+        Gate::Gated
     } else {
-        gated
+        Gate::GatedNoBuildFloor
     }
 }
 
-/// Whether a row's metric counts instructions, which alone get net rows. No metric, or an empty one,
-/// is instructions.
+/// Whether a row's metric counts instructions. No metric, or an empty one, is instructions.
 #[must_use]
 pub fn counts_instructions(metric: Option<&str>) -> bool {
     metric
         .filter(|metric| !metric.is_empty())
         .unwrap_or("instructions")
         .contains("instructions")
-}
-
-/// Each side's reads less the sink-only arm's read from the same run, so a fixed sink cost doesn't
-/// shrink the percentage. A side the arm didn't read stays empty.
-///
-/// # Errors
-///
-/// The sink-only arm is the workload's control, read a different number of times on a side, or
-/// reads at or above the arm. The first failing side, in the order given, is named.
-pub fn net_reads(
-    sink: &str,
-    sink_is_control: bool,
-    sides: &[(&str, &[f64], &[f64])],
-) -> Result<Vec<Vec<f64>>, NetError> {
-    if sink_is_control {
-        return Err(NetError::Control {
-            sink: sink.to_owned(),
-        });
-    }
-    sides
-        .iter()
-        .map(|&(side, arm, sunk)| {
-            if arm.is_empty() {
-                return Ok(Vec::new());
-            }
-            if sunk.len() != arm.len() {
-                return Err(NetError::Reads {
-                    sink: sink.to_owned(),
-                    side: side.to_owned(),
-                    got: sunk.len(),
-                    want: arm.len(),
-                });
-            }
-            let net: Vec<f64> = arm.iter().zip(sunk).map(|(a, s)| a - s).collect();
-            if net.iter().any(|&value| value <= 0.0) {
-                return Err(NetError::AtOrBelow {
-                    sink: sink.to_owned(),
-                    side: side.to_owned(),
-                });
-            }
-            Ok(net)
-        })
-        .collect()
 }
 
 /// One row's floors, in percent.
@@ -647,32 +521,6 @@ impl Floors {
             build,
         }
     }
-
-    /// The larger of the gate floor and the build floor.
-    #[must_use]
-    pub fn larger(&self) -> Option<f64> {
-        larger(self.gate, self.build)
-    }
-}
-
-/// A net row's floor in percent of the net count, `None` when either arm has no floor.
-///
-/// Each arm's larger floor is turned into instructions and the two summed, a worst-case bound. A
-/// 200-instruction arm and a 100-instruction sink, each at 0.5%, give 1.5 on a net of 100, a 1.5%
-/// floor.
-#[must_use]
-#[allow(
-    clippy::suboptimal_flops,
-    reason = "mul_add rounds once where hyperi-ci rounds twice, and the floors must agree to the bit"
-)]
-pub fn net_floor(
-    arm: &Floors,
-    sink: &Floors,
-    arm_count: f64,
-    sink_count: f64,
-    net_count: f64,
-) -> Option<f64> {
-    Some((arm.larger()? * arm_count + sink.larger()? * sink_count) / net_count)
 }
 
 /// A percent to three places, as a row prints a delta or a floor, empty for none.
@@ -702,30 +550,6 @@ pub fn new_baseline(verdict: &str) -> bool {
 #[must_use]
 pub fn is_win(verdict: &str) -> bool {
     verdict.starts_with("win") || verdict.contains("(win")
-}
-
-/// What a row is: an arm's whole count, the count less its sink-only arm, or a sink-only arm.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RowKind {
-    /// The arm's whole count.
-    #[default]
-    Whole,
-    /// The arm's count less its sink-only arm's.
-    Net,
-    /// A sink-only arm's count.
-    Sink,
-}
-
-impl RowKind {
-    /// The kind as a table writes it.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Whole => "whole",
-            Self::Net => "net",
-            Self::Sink => "sink",
-        }
-    }
 }
 
 /// A pinned CPU an observed row recorded, with its ticks over the counted interval.
@@ -789,8 +613,6 @@ pub struct TickCheck {
     pub short: Vec<Side>,
     /// A sibling was busy past [`sibling_limit`].
     pub busy: Vec<Side>,
-    /// A short read's sibling was busy, within its limit.
-    pub light: Vec<Side>,
     /// A pinned CPU has no SMT sibling, so its check was skipped.
     pub no_sibling: bool,
     /// A read too short for its CPU time on an arm [`TickCheck::insensitive`] exempts.
@@ -821,7 +643,7 @@ impl TickCheck {
 pub fn check_ticks(reads: &[(Side, &[ReadCpus])]) -> TickCheck {
     let mut found = TickCheck::default();
     for &(side, side_reads) in reads {
-        let mut flags = [false; 5];
+        let mut flags = [false; 4];
         for cpus in side_reads {
             let Some(cpus) = cpus else {
                 flags[0] = true;
@@ -831,19 +653,14 @@ pub fn check_ticks(reads: &[(Side, &[ReadCpus])]) -> TickCheck {
                 flags[1] = true;
                 continue;
             }
-            let short = cpus.iter().any(|cpu| cpu.interval_ticks < MIN_TICKS);
-            flags[2] |= short;
             for cpu in cpus {
+                flags[2] |= cpu.interval_ticks < MIN_TICKS;
                 if cpu.sibling_cpu.is_none() {
                     found.no_sibling = true;
                     continue;
                 }
                 let busy = cpu.sibling_busy_ticks.unwrap_or(0);
-                if busy as f64 > sibling_limit(cpu.interval_ticks) {
-                    flags[3] = true;
-                } else if busy > 0 && short {
-                    flags[4] = true;
-                }
+                flags[3] |= busy as f64 > sibling_limit(cpu.interval_ticks);
             }
         }
         let lists = [
@@ -851,7 +668,6 @@ pub fn check_ticks(reads: &[(Side, &[ReadCpus])]) -> TickCheck {
             &mut found.unsampled,
             &mut found.short,
             &mut found.busy,
-            &mut found.light,
         ];
         for (flag, list) in flags.into_iter().zip(lists) {
             if flag {
@@ -889,16 +705,13 @@ fn sides(sides: &[Side]) -> String {
 pub struct TickRules {
     /// The verdict that replaces the row's, when its reads can't be trusted.
     pub reason: Option<String>,
-    /// What the row's verdict gains when it stands but stays provisional, else empty.
-    pub provisional: &'static str,
     /// Notes for the row's status.
     pub notes: Vec<String>,
 }
 
-/// The tick rules on an arm's reads, with its sink-only arm's where a net row is judged. A sink-only
-/// arm's short read doesn't make it inconclusive.
+/// The tick rules on an arm's reads.
 #[must_use]
-pub fn tick_rules(own: &TickCheck, replay: Option<&TickCheck>, sink_only: bool) -> TickRules {
+pub fn tick_rules(own: &TickCheck) -> TickRules {
     let mut reasons: Vec<String> = Vec::new();
     if !own.unsampled.is_empty() {
         reasons.push(format!(
@@ -906,7 +719,7 @@ pub fn tick_rules(own: &TickCheck, replay: Option<&TickCheck>, sink_only: bool) 
             sides(&own.unsampled)
         ));
     }
-    if !own.short.is_empty() && !sink_only {
+    if !own.short.is_empty() {
         reasons.push(format!(
             "a read under {MIN_TICKS} ticks on {}, raise N to span {}",
             sides(&own.short),
@@ -916,23 +729,6 @@ pub fn tick_rules(own: &TickCheck, replay: Option<&TickCheck>, sink_only: bool) 
     if !own.busy.is_empty() {
         reasons.push(format!("sibling busy on {}", sides(&own.busy)));
     }
-    let mut provisional = "";
-    let mut no_sibling = own.no_sibling;
-    if let Some(replay) = replay {
-        no_sibling |= replay.no_sibling;
-        if !replay.unsampled.is_empty() {
-            reasons.push(format!(
-                "a sink arm observed row without cpus on {}",
-                sides(&replay.unsampled)
-            ));
-        }
-        if !replay.busy.is_empty() {
-            reasons.push(format!("sink arm sibling busy on {}", sides(&replay.busy)));
-        }
-        if !replay.light.is_empty() && replay.busy.is_empty() {
-            provisional = PROVISIONAL;
-        }
-    }
     let mut notes = Vec::new();
     if !own.unread.is_empty() {
         notes.push(format!(
@@ -940,7 +736,7 @@ pub fn tick_rules(own: &TickCheck, replay: Option<&TickCheck>, sink_only: bool) 
             sides(&own.unread)
         ));
     }
-    if no_sibling {
+    if own.no_sibling {
         notes.push("sibling check skipped: no SMT sibling".to_owned());
     }
     if !own.void.is_empty() {
@@ -949,7 +745,6 @@ pub fn tick_rules(own: &TickCheck, replay: Option<&TickCheck>, sink_only: bool) 
     TickRules {
         reason: (!reasons.is_empty())
             .then(|| format!("inconclusive ({}, rerun)", reasons.join("; "))),
-        provisional,
         notes,
     }
 }
@@ -1010,12 +805,8 @@ pub fn host_rules(reads: &[SideReads<'_>]) -> Vec<String> {
 pub struct ArmTicks<'a> {
     /// The compared sides: before and after, or after alone on a first baseline.
     pub sides: &'a [SideReads<'a>],
-    /// The sink-only arm's pinned CPUs on those sides, where the row is a net row.
-    pub replay: Option<&'a [(Side, &'a [ReadCpus])]>,
     /// The sides where no observed row of any arm recorded `cpus`.
     pub predating: &'a [Side],
-    /// The arm is another arm's sink-only arm.
-    pub sink_only: bool,
 }
 
 /// What a comparison table holds of one row, each number as the text it prints.
@@ -1024,14 +815,12 @@ pub struct ArmTicks<'a> {
 pub struct Line {
     /// The arm's id.
     pub id: String,
-    /// What the row is.
-    pub kind: RowKind,
     /// What happened to the arm, and the notes the rules add.
     pub status: String,
     /// The verdict.
     pub verdict: String,
-    /// The row counts instructions, so a whole or sink row's noise floor reads as at least
-    /// [`COUNT_FLOOR`] wherever a rule compares with it.
+    /// The row counts instructions, so its noise floor reads as at least [`COUNT_FLOOR`] wherever a
+    /// rule compares with it.
     pub counts: bool,
     /// Both sides declare the arm `interference_sensitive: false`, so [`TickCheck::insensitive`]
     /// holds for its instruction count.
@@ -1052,36 +841,24 @@ pub struct Line {
     pub pairs: String,
     /// The recheck's median pair change.
     pub recheck_delta_pct: String,
-    /// The sink-only arm a net row subtracts.
-    pub sink_arm: String,
     /// The gate floor, to three places.
     pub noise_floor: String,
     /// The build floor.
     pub build_floor: String,
-    /// A net row's net floor.
-    pub net_floor: String,
-    /// The before side's view id.
-    pub view_id_before: String,
-    /// The after side's view id.
-    pub view_id_after: String,
 }
 
 impl Line {
-    /// A row of `kind` for the arm `id`, with `status` so far.
+    /// A row for the arm `id`, with `status` so far.
     #[must_use]
-    pub fn new(id: &str, kind: RowKind, status: &str) -> Self {
+    pub fn new(id: &str, status: &str) -> Self {
         Self {
             id: id.to_owned(),
-            kind,
             status: status.to_owned(),
             ..Self::default()
         }
     }
 
     /// Judge the before and after reads into the row: its verdict, before median and delta columns.
-    ///
-    /// A net row passes [`Floor::Net`] and its net floor as `noise`, and as `build` too where the arm
-    /// has a build floor, as hyperi-ci judges it.
     ///
     /// # Errors
     ///
@@ -1092,10 +869,9 @@ impl Line {
         after: &[f64],
         noise: Option<f64>,
         build: Option<f64>,
-        floor: Floor,
     ) -> Result<Judgement, Unpaired> {
         let deltas = abba_deltas(before, after, noise.unwrap_or(0.0))?;
-        let judgement = judge(deltas.pairs(), noise, build, floor);
+        let judgement = judge(deltas.pairs(), noise, build);
         self.verdict = judgement.to_string();
         self.before = median_text(before);
         self.delta_pct = pct(Some(deltas.median()));
@@ -1110,19 +886,11 @@ impl Line {
         Ok(judgement)
     }
 
-    /// The owner's dispositions a judged row takes. View ids that differ leave a net row's verdict
-    /// standing and a whole row not judged. Otherwise a non-resettable arm whose printed median is at
-    /// or over +1% goes to the owner, because a sink can dilute a regression under the bands.
+    /// The owner's disposition a judged row takes: a non-resettable arm whose printed median is at or
+    /// over +1% goes to the owner, because a sink can dilute a regression under the bands.
     /// `resettable` is the arm's reported flag, and only `Some(false)` counts.
     pub fn dispositions(&mut self, resettable: Option<bool>) {
-        if self.view_id_before != self.view_id_after {
-            let shown = if self.kind == RowKind::Net {
-                self.verdict.as_str()
-            } else {
-                "not judged"
-            };
-            self.verdict = format!("{shown} (view ids differ, owner's disposition)");
-        } else if resettable == Some(false) {
+        if resettable == Some(false) {
             let median = printed(&self.delta_pct);
             if median >= NON_RESETTABLE_FROM {
                 self.verdict = format!(
@@ -1146,9 +914,8 @@ impl Line {
 
     /// The tick and host rules on the row. A side whose harness predates `cpus` is left out of the
     /// tick checks, and a row read there that doesn't count instructions isn't judged. An unreadable
-    /// or missing host makes the row inconclusive whatever the ticks show. Returns whether the
-    /// verdict was left provisional.
-    pub fn apply_ticks(&mut self, ticks: &ArmTicks<'_>) -> bool {
+    /// or missing host makes the row inconclusive whatever the ticks show.
+    pub fn apply_ticks(&mut self, ticks: &ArmTicks<'_>) {
         let hosts = host_rules(ticks.sides);
         let old: Vec<Side> = ticks
             .sides
@@ -1162,15 +929,7 @@ impl Line {
             .filter(|read| !old.contains(&read.side))
             .map(|read| (read.side, read.cpus))
             .collect();
-        let replay = ticks.replay.map(|replay| {
-            let kept: Vec<(Side, &[ReadCpus])> = replay
-                .iter()
-                .filter(|(side, _)| !old.contains(side))
-                .copied()
-                .collect();
-            self.ticks_of(&kept)
-        });
-        let mut rules = tick_rules(&self.ticks_of(&own), replay.as_ref(), ticks.sink_only);
+        let mut rules = tick_rules(&self.ticks_of(&own));
         if !old.is_empty() {
             rules.notes.insert(
                 0,
@@ -1180,30 +939,22 @@ impl Line {
         if !rules.notes.is_empty() {
             self.status = format!("{} ({})", self.status, rules.notes.join("; "));
         }
-        let mut left = false;
         if let Some(reason) = rules.reason {
             self.verdict = reason;
-        } else if !rules.provisional.is_empty() && !self.verdict.is_empty() {
-            self.verdict.push_str(rules.provisional);
-            left = true;
         }
         if !old.is_empty() && !self.counts {
             "not judged (no tick data: harness predates cpus)".clone_into(&mut self.verdict);
-            left = false;
         }
         if !hosts.is_empty() {
             self.verdict = format!("inconclusive ({})", hosts.join("; "));
-            left = false;
         }
-        left
     }
 
     /// The larger floor a judged row's printed median is near, else `None`: past its larger floor
-    /// (noise or build) and under twice its build floor. A net row reads its net floor for both. A row
-    /// with no build floor, or no floor it is gated on, is never near.
+    /// (noise or build) and under twice its build floor. A row missing either floor is never near.
     #[must_use]
     pub fn near_floor(&self) -> Option<f64> {
-        if self.delta_pct.is_empty() || self.build_floor.is_empty() {
+        if self.delta_pct.is_empty() || self.build_floor.is_empty() || self.noise_floor.is_empty() {
             return None;
         }
         if self.verdict.starts_with("inconclusive")
@@ -1212,16 +963,8 @@ impl Line {
         {
             return None;
         }
-        let (floor, build, counts) = if self.kind == RowKind::Net {
-            (&self.net_floor, &self.net_floor, false)
-        } else {
-            (&self.noise_floor, &self.build_floor, self.counts)
-        };
-        if floor.is_empty() {
-            return None;
-        }
-        let build = printed(build);
-        let larger = judged_noise(printed(floor), counts).max(build);
+        let build = printed(&self.build_floor);
+        let larger = judged_noise(printed(&self.noise_floor), self.counts).max(build);
         let median = printed(&self.delta_pct).abs();
         (larger < median && median < 2.0 * build).then_some(larger)
     }
@@ -1234,25 +977,7 @@ impl Line {
     /// Settle a row near its build floor from one more ABBA pass on fresh rebuilds, the halves judged
     /// against `larger`, the floor [`Line::near_floor`] returned.
     pub fn recheck(&mut self, reads: &Recheck<'_>, larger: f64) {
-        let paired = match reads.sink {
-            Some((sink_before, sink_after)) => net_reads(
-                &self.sink_arm,
-                false,
-                &[
-                    ("before", reads.before, sink_before),
-                    ("after", reads.after, sink_after),
-                ],
-            )
-            .map_err(|why| why.to_string())
-            .and_then(|net| match net.as_slice() {
-                [before, after] => {
-                    abba_deltas(before, after, larger).map_err(|why| why.to_string())
-                }
-                _ => Err("a recheck reads two sides".to_owned()),
-            }),
-            None => abba_deltas(reads.before, reads.after, larger).map_err(|why| why.to_string()),
-        };
-        let deltas = match paired {
+        let deltas = match abba_deltas(reads.before, reads.after, larger) {
             Ok(deltas) => deltas,
             Err(why) => {
                 self.verdict = format!("inconclusive (recheck: {why})");
@@ -1261,11 +986,7 @@ impl Line {
         };
         self.recheck_delta_pct = pct(Some(deltas.median()));
         let own = self.ticks_of(&[(Side::Before, reads.cpus[0]), (Side::After, reads.cpus[1])]);
-        let sink = reads
-            .sink_cpus
-            .map(|[before, after]| self.ticks_of(&[(Side::Before, before), (Side::After, after)]));
-        let rules = tick_rules(&own, sink.as_ref(), self.kind == RowKind::Sink);
-        if let Some(reason) = rules.reason {
+        if let Some(reason) = tick_rules(&own).reason {
             self.verdict = reason.replacen("inconclusive (", "inconclusive (recheck: ", 1);
         } else if deltas.split() {
             "inconclusive (recheck halves split, rerun)".clone_into(&mut self.verdict);
@@ -1316,12 +1037,8 @@ pub struct Recheck<'a> {
     pub before: &'a [f64],
     /// The arm's after reads.
     pub after: &'a [f64],
-    /// A net row's sink-only arm's before and after reads.
-    pub sink: Option<(&'a [f64], &'a [f64])>,
     /// The arm's pinned CPUs on each read, before then after.
     pub cpus: [&'a [ReadCpus]; 2],
-    /// A net row's sink-only arm's pinned CPUs, before then after.
-    pub sink_cpus: Option<[&'a [ReadCpus]; 2]>,
 }
 
 /// A near-floor row's verdict from its recheck: inside the larger floor is neutral, clearing it the
@@ -1344,8 +1061,6 @@ pub fn recheck_verdict(first: f64, second: f64, larger: f64, verdict: &str) -> S
 pub struct FloorRaise {
     /// The arm.
     pub arm: String,
-    /// Its row: whole, or sink for a sink-only arm.
-    pub kind: RowKind,
     /// The floor before, to three places, empty when it had none.
     pub from: String,
     /// The floor now.
@@ -1357,49 +1072,26 @@ pub struct FloorRaise {
 /// Remeasure the build floor of every arm a reversed recheck read, and return one raise an arm
 /// whose floor rose.
 ///
-/// A whole or sink row read its own arm, and a net row its arm and its sink-only arm. `paths` gives
-/// an arm's reads on each before build the run read (the before side, each floor rebuild, the
-/// recheck's before), and the floor is their medians' spread. Each arm's floor becomes the larger of
-/// its own and that, never lower, and each reversed row's status says which. `sinks` are the
-/// sink-only arms.
-pub fn floor_raises(
-    lines: &mut [Line],
-    paths: impl Fn(&str) -> Vec<Vec<f64>>,
-    sinks: &[&str],
-) -> Vec<FloorRaise> {
-    let mut used: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (index, line) in lines.iter().enumerate() {
-        if line.verdict != RECHECK_REVERSED {
-            continue;
-        }
-        used.entry(line.id.clone()).or_default().push(index);
-        if line.kind == RowKind::Net && !line.sink_arm.is_empty() {
-            used.entry(line.sink_arm.clone()).or_default().push(index);
-        }
-    }
-    let current: HashMap<&str, &str> = lines
-        .iter()
-        .filter(|line| line.kind != RowKind::Net && !line.build_floor.is_empty())
-        .map(|line| (line.id.as_str(), line.build_floor.as_str()))
-        .collect();
+/// `paths` gives an arm's reads on each before build the run read (the before side, each floor
+/// rebuild, the recheck's before), and the floor is their medians' spread. Each arm's floor becomes
+/// the larger of its own and that, never lower, and the row's status says which.
+pub fn floor_raises(lines: &mut [Line], paths: impl Fn(&str) -> Vec<Vec<f64>>) -> Vec<FloorRaise> {
     let mut raises = Vec::new();
-    let mut notes: Vec<(usize, String)> = Vec::new();
-    for (arm, rows) in used {
+    for line in lines
+        .iter_mut()
+        .filter(|line| line.verdict == RECHECK_REVERSED)
+    {
+        let arm = &line.id;
         // A path with no reads has no median, so the remeasure needs every path read.
-        let medians: Option<Vec<f64>> = paths(&arm).iter().map(|path| median(path)).collect();
+        let medians: Option<Vec<f64>> = paths(arm).iter().map(|path| median(path)).collect();
         let note = medians.as_deref().and_then(spread_pct).map_or_else(
             || format!("build floor of {arm} not remeasured (a build path has no reads)"),
             |remeasured| {
-                let old = current.get(arm.as_str()).map(|text| printed(text));
+                let old = (!line.build_floor.is_empty()).then(|| printed(&line.build_floor));
                 let new = larger(old, Some(remeasured));
                 let outcome = if old.is_none() || new > old {
                     raises.push(FloorRaise {
                         arm: arm.clone(),
-                        kind: if sinks.contains(&arm.as_str()) {
-                            RowKind::Sink
-                        } else {
-                            RowKind::Whole
-                        },
                         from: pct(old),
                         to: pct(new),
                         reason: FLOOR_RAISED,
@@ -1414,12 +1106,7 @@ pub fn floor_raises(
                 )
             },
         );
-        notes.extend(rows.into_iter().map(|row| (row, note.clone())));
-    }
-    for (row, note) in notes {
-        if let Some(line) = lines.get_mut(row) {
-            line.status = format!("{} ({note})", line.status);
-        }
+        line.status = format!("{} ({note})", line.status);
     }
     raises
 }
@@ -1475,8 +1162,8 @@ mod tests {
 
     /// A line judged from `value` reads against 100s, with no build floor and a zero noise floor.
     fn judged(before: &[f64], after: &[f64], noise: Option<f64>, build: Option<f64>) -> Line {
-        let mut line = Line::new("W1/a", RowKind::Whole, "ok");
-        line.judge(before, after, noise, build, Floor::Noise)
+        let mut line = Line::new("W1/a", "ok");
+        line.judge(before, after, noise, build)
             .expect("paired reads");
         line
     }
@@ -1555,14 +1242,11 @@ mod tests {
 
     #[test]
     fn a_missing_floor_is_inconclusive_never_zero() {
-        for (noise, floor, verdict) in [
-            (None, Floor::Noise, "inconclusive (noise floor missing)"),
-            (None, Floor::Net, "inconclusive (net floor missing)"),
-            (Some(0.0), Floor::Noise, "win"),
+        for (noise, verdict) in [
+            (None, "inconclusive (noise floor missing)"),
+            (Some(0.0), "win"),
         ] {
-            let mut line = Line::default();
-            line.judge(&[100.0; 4], &[98.0; 4], noise, Some(0.1), floor)
-                .expect("paired reads");
+            let line = judged(&[100.0; 4], &[98.0; 4], noise, Some(0.1));
             assert_eq!(
                 (line.verdict.as_str(), line.delta_pct.as_str()),
                 (verdict, "-2.000")
@@ -1589,12 +1273,9 @@ mod tests {
         for (before, after, want) in cases {
             let why = abba_deltas(before, after, 0.0).expect_err("unpaired reads");
             assert_eq!(why.to_string(), want);
-            let mut line = Line::new("W1/a", RowKind::Whole, "ok");
-            assert!(
-                line.judge(before, after, Some(0.0), None, Floor::Noise)
-                    .is_err()
-            );
-            assert_eq!(line, Line::new("W1/a", RowKind::Whole, "ok"));
+            let mut line = Line::new("W1/a", "ok");
+            assert!(line.judge(before, after, Some(0.0), None).is_err());
+            assert_eq!(line, Line::new("W1/a", "ok"));
         }
     }
 
@@ -1630,55 +1311,30 @@ mod tests {
     }
 
     #[test]
-    fn a_row_is_gated_on_full_precision_floors_and_a_net_row_on_its_net_floor() {
-        let cases: [(Option<f64>, Option<f64>, Option<f64>, &str); 12] = [
-            (Some(0.5), Some(0.5), None, "gated"),
-            (Some(1.0), Some(1.0), None, "gated"),
-            (
-                Some(1.5),
-                Some(0.2),
-                None,
-                "ungated (noise floor 1.500% over 1%)",
-            ),
-            (
-                Some(0.2),
-                Some(1.2),
-                None,
-                "ungated (build floor 1.200% over 1%)",
-            ),
+    fn a_row_is_gated_on_full_precision_floors() {
+        let cases: [(Option<f64>, Option<f64>, &str); 9] = [
+            (Some(0.5), Some(0.5), "gated"),
+            (Some(1.0), Some(1.0), "gated"),
+            (Some(1.5), Some(0.2), "ungated (noise floor 1.500% over 1%)"),
+            (Some(0.2), Some(1.2), "ungated (build floor 1.200% over 1%)"),
             (
                 Some(1.5),
                 Some(1.2),
-                None,
                 "ungated (noise floor 1.500% and build floor 1.200% over 1%)",
             ),
-            (Some(0.5), None, None, "gated (no build floor)"),
-            (
-                Some(1.5),
-                None,
-                None,
-                "ungated (noise floor 1.500% over 1%)",
-            ),
-            (None, Some(0.5), None, "ungated (no noise floor)"),
-            (Some(2.0), Some(2.0), Some(0.8), "gated"),
-            (
-                Some(0.1),
-                Some(0.1),
-                Some(1.5),
-                "ungated (net floor 1.500% over 1%)",
-            ),
-            (Some(0.1), None, Some(0.8), "gated (no build floor)"),
+            (Some(0.5), None, "gated (no build floor)"),
+            (Some(1.5), None, "ungated (noise floor 1.500% over 1%)"),
+            (None, Some(0.5), "ungated (no noise floor)"),
             // 1.0004 prints 1.000 and still ungates.
             (
                 Some(1.0004),
                 Some(0.5),
-                None,
                 "ungated (noise floor 1.000% over 1%)",
             ),
         ];
-        for (noise, build, net, want) in cases {
-            let got = gate(noise, build, net);
-            assert_eq!(got.to_string(), want, "{noise:?} {build:?} {net:?}");
+        for (noise, build, want) in cases {
+            let got = gate(noise, build);
+            assert_eq!(got.to_string(), want, "{noise:?} {build:?}");
             assert_eq!(got.is_gated(), want.starts_with("gated"), "{want}");
         }
     }
@@ -1695,7 +1351,7 @@ mod tests {
                 (pct(floors.measured), pct(floors.gate), floors.build),
                 ("0.000".to_owned(), noise.to_owned(), None)
             );
-            assert_eq!(gate(floors.gate, floors.build, None).to_string(), want);
+            assert_eq!(gate(floors.gate, floors.build).to_string(), want);
         }
     }
 
@@ -1727,105 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn a_net_row_takes_each_arms_larger_floor() {
-        let floors = |gate, build| Floors {
-            gate,
-            build,
-            ..Floors::default()
-        };
-        let counts = (200.0, 100.0, 100.0);
-        let cases = [
-            (
-                floors(Some(0.5), None),
-                floors(Some(0.5), None),
-                counts,
-                Some(1.5),
-            ),
-            (
-                floors(Some(0.2), Some(0.5)),
-                floors(Some(0.5), Some(0.1)),
-                counts,
-                Some(1.5),
-            ),
-            (
-                floors(Some(0.0), Some(0.0)),
-                floors(Some(0.0), Some(0.0)),
-                counts,
-                Some(0.0),
-            ),
-            (
-                floors(Some(0.5), Some(0.1)),
-                floors(Some(0.0), Some(0.0)),
-                (1000.0, 990.0, 10.0),
-                Some(50.0),
-            ),
-            (
-                floors(None, None),
-                floors(Some(0.5), Some(0.5)),
-                counts,
-                None,
-            ),
-            (
-                floors(Some(0.5), Some(0.5)),
-                floors(None, None),
-                counts,
-                None,
-            ),
-        ];
-        for (arm, sink, (a, s, n), want) in cases {
-            assert_eq!(net_floor(&arm, &sink, a, s, n), want, "{arm:?} {sink:?}");
-        }
-        // The arm at 303 with a 0.667% build floor and a still sink give the net of 103 1.961%.
-        let arm = Floors::new(
-            &[303.0; 2],
-            None,
-            &[(&[300.0; 2], 2), (&[302.0], 1), (&[300.0], 1)],
-        );
-        let sink = Floors::new(
-            &[200.0; 2],
-            None,
-            &[(&[200.0; 2], 2), (&[200.0], 1), (&[200.0], 1)],
-        );
-        assert_eq!(pct(net_floor(&arm, &sink, 303.0, 200.0, 103.0)), "1.961");
-    }
-
-    #[test]
-    fn a_net_row_is_the_arm_less_its_sink_and_fails_when_that_cant_be_taken() {
-        let (arm, sink) = ([300.0; 2], [200.0; 2]);
-        let net = net_reads(
-            "W1/sink",
-            false,
-            &[("before", &arm, &sink), ("after", &[250.0; 2], &[210.0; 2])],
-        )
-        .expect("a sink below the arm");
-        assert_eq!(net, [vec![100.0; 2], vec![40.0; 2]]);
-        let mut line = Line::new("W1/a", RowKind::Net, "ok");
-        line.judge(&net[0], &net[1], Some(0.0), None, Floor::Net)
-            .expect("paired");
-        assert_eq!(line.delta_pct, "-60.000");
-        assert_eq!(
-            judged(&arm, &[250.0; 2], Some(0.0), None).delta_pct,
-            "-16.667"
-        );
-        let cases: [(bool, &[f64], &str); 3] = [
-            (false, &[], "sink arm W1/sink has 0 of 2 reads on before"),
-            (
-                false,
-                &[300.0; 2],
-                "before reads at or below sink arm W1/sink",
-            ),
-            (
-                true,
-                &[200.0; 2],
-                "sink arm W1/sink is the workload's control",
-            ),
-        ];
-        for (control, sunk, want) in cases {
-            let why = net_reads("W1/sink", control, &[("before", &arm, sunk)]).expect_err("no net");
-            assert_eq!(why.to_string(), want);
-        }
-        let skipped = net_reads("W1/sink", false, &[("before", &[], &[])]);
-        assert_eq!(skipped, Ok(vec![Vec::new()]));
+    fn a_metric_counts_instructions_by_name_and_by_default() {
         for (metric, want) in [
             (None, true),
             (Some(""), true),
@@ -1837,44 +1395,25 @@ mod tests {
     }
 
     #[test]
-    fn view_ids_and_a_non_resettable_arm_go_to_the_owner() {
+    fn a_non_resettable_arm_goes_to_the_owner() {
         let non_resettable =
             "pass (non-resettable, median +1.100% at or over +1%, owner's disposition)";
-        let cases: [(f64, Option<bool>, RowKind, &str, &str); 7] = [
-            (303.3, Some(false), RowKind::Whole, "none", non_resettable),
-            (302.7, Some(false), RowKind::Whole, "none", "pass"),
-            (303.3, Some(true), RowKind::Whole, "none", "pass"),
-            (303.3, None, RowKind::Whole, "none", "pass"),
-            (
-                303.3,
-                Some(false),
-                RowKind::Whole,
-                "v2",
-                "not judged (view ids differ, owner's disposition)",
-            ),
-            (
-                303.3,
-                Some(false),
-                RowKind::Net,
-                "v2",
-                "pass (view ids differ, owner's disposition)",
-            ),
+        let cases: [(f64, Option<bool>, &str); 5] = [
+            (303.3, Some(false), non_resettable),
+            (302.7, Some(false), "pass"),
+            (303.3, Some(true), "pass"),
+            (303.3, None, "pass"),
             // 0.9996 prints 1.000, which the rule reads.
             (
                 300.0 * 1.009_996,
                 Some(false),
-                RowKind::Whole,
-                "none",
                 "pass (non-resettable, median +1.000% at or over +1%, owner's disposition)",
             ),
         ];
-        for (after, resettable, kind, view, want) in cases {
+        for (after, resettable, want) in cases {
             let mut line = judged(&[300.0; 2], &[after; 2], Some(0.0), None);
-            line.kind = kind;
-            line.view_id_before = "none".to_owned();
-            line.view_id_after = view.to_owned();
             line.dispositions(resettable);
-            assert_eq!(line.verdict, want, "{after} {resettable:?} {kind:?} {view}");
+            assert_eq!(line.verdict, want, "{after} {resettable:?}");
         }
     }
 
@@ -1893,152 +1432,72 @@ mod tests {
 
     const SKIPPED: &str = "sibling check skipped: no SMT sibling";
 
-    /// One tick-rules case: the arm's reads on each side, its sink-only arm's, and what the rules say.
-    struct TickCase {
-        before: Vec<ReadCpus>,
-        after: Vec<ReadCpus>,
-        replay: Option<[Vec<ReadCpus>; 2]>,
-        sink_only: bool,
-        want: (Option<&'static str>, &'static str, Vec<&'static str>),
-    }
-
-    fn tick(before: Vec<ReadCpus>, after: Vec<ReadCpus>, reason: Option<&'static str>) -> TickCase {
-        TickCase {
-            before,
-            after,
-            replay: None,
-            sink_only: false,
-            want: (reason, "", Vec::new()),
-        }
-    }
-
-    fn replay(sink: [Vec<ReadCpus>; 2], reason: Option<&'static str>) -> TickCase {
-        TickCase {
-            replay: Some(sink),
-            ..tick(vec![quiet()], vec![quiet()], reason)
-        }
-    }
-
-    fn check_tick_cases(cases: Vec<TickCase>) {
-        for case in cases {
-            let own = check_ticks(&[(Side::Before, &case.before), (Side::After, &case.after)]);
-            let sink = case
-                .replay
-                .as_ref()
-                .map(|[b, a]| check_ticks(&[(Side::Before, b), (Side::After, a)]));
-            let got = tick_rules(&own, sink.as_ref(), case.sink_only);
-            let (reason, provisional, notes) = &case.want;
-            assert_eq!(
-                (
-                    got.reason.as_deref(),
-                    got.provisional,
-                    got.notes.iter().map(String::as_str).collect::<Vec<&str>>()
-                ),
-                (*reason, *provisional, notes.clone()),
-                "{:?} {:?} {:?}",
-                case.before,
-                case.after,
-                case.replay
-            );
-        }
-    }
+    /// Each side's reads, then the reason and the note the rules give them.
+    type TickCase = (
+        Vec<ReadCpus>,
+        Vec<ReadCpus>,
+        Option<&'static str>,
+        Option<&'static str>,
+    );
 
     #[test]
     fn each_reads_ticks_set_the_verdict() {
         let short = "inconclusive (a read under 200 ticks on after, raise N to span 400, rerun)";
-        check_tick_cases(vec![
-            TickCase {
-                want: (
-                    None,
-                    "",
-                    vec!["tick rules not applied on before and after: no observed row"],
-                ),
-                ..tick(vec![None], vec![None], None)
-            },
-            TickCase {
-                want: (
-                    None,
-                    "",
-                    vec!["tick rules not applied on before: no observed row"],
-                ),
-                ..tick(vec![quiet(), None], vec![quiet(), quiet()], None)
-            },
-            tick(
+        let cases: [TickCase; 10] = [
+            (
+                vec![None],
+                vec![None],
+                None,
+                Some("tick rules not applied on before and after: no observed row"),
+            ),
+            (
+                vec![quiet(), None],
+                vec![quiet(), quiet()],
+                None,
+                Some("tick rules not applied on before: no observed row"),
+            ),
+            (
                 vec![quiet()],
                 vec![quiet(), Some(Vec::new())],
                 Some("inconclusive (an observed row without cpus on after, rerun)"),
+                None,
             ),
-            tick(vec![quiet()], vec![quiet()], None),
-            tick(vec![quiet()], vec![cpu(199, Some(0), Some(1))], Some(short)),
-            tick(vec![cpu(200, Some(0), Some(1))], vec![quiet()], None),
-            TickCase {
-                sink_only: true,
-                ..tick(
-                    vec![cpu(150, Some(0), Some(1))],
-                    vec![cpu(150, Some(0), Some(1))],
-                    None,
-                )
-            },
-            tick(
+            (vec![quiet()], vec![quiet()], None, None),
+            (
+                vec![quiet()],
+                vec![cpu(199, Some(0), Some(1))],
+                Some(short),
+                None,
+            ),
+            (vec![cpu(200, Some(0), Some(1))], vec![quiet()], None, None),
+            (
                 vec![cpu(412, Some(5), Some(1))],
                 vec![quiet()],
                 Some("inconclusive (sibling busy on before, rerun)"),
+                None,
             ),
-            tick(vec![cpu(412, Some(4), Some(1))], vec![quiet()], None),
-            tick(
+            (vec![cpu(412, Some(4), Some(1))], vec![quiet()], None, None),
+            (
                 vec![cpu(200, Some(2), Some(1))],
                 vec![cpu(200, Some(3), Some(1))],
                 Some("inconclusive (sibling busy on after, rerun)"),
-            ),
-            TickCase {
-                sink_only: true,
-                ..tick(
-                    vec![cpu(150, Some(3), Some(1))],
-                    vec![quiet()],
-                    Some("inconclusive (sibling busy on before, rerun)"),
-                )
-            },
-            TickCase {
-                want: (None, "", vec![SKIPPED]),
-                ..tick(vec![cpu(412, None, None)], vec![quiet()], None)
-            },
-        ]);
-    }
-
-    #[test]
-    fn a_sink_only_arms_ticks_qualify_its_net_row() {
-        check_tick_cases(vec![
-            replay(
-                [vec![Some(Vec::new())], vec![quiet()]],
-                Some("inconclusive (a sink arm observed row without cpus on before, rerun)"),
-            ),
-            TickCase {
-                want: (None, PROVISIONAL, Vec::new()),
-                ..replay(
-                    [
-                        vec![cpu(150, Some(1), Some(1))],
-                        vec![cpu(150, Some(0), Some(1))],
-                    ],
-                    None,
-                )
-            },
-            replay(
-                [
-                    vec![cpu(150, Some(0), Some(1))],
-                    vec![cpu(150, Some(0), Some(1))],
-                ],
                 None,
             ),
-            replay([vec![cpu(412, Some(1), Some(1))], vec![quiet()]], None),
-            replay(
-                [vec![quiet()], vec![cpu(150, Some(3), Some(1))]],
-                Some("inconclusive (sink arm sibling busy on after, rerun)"),
+            (
+                vec![cpu(412, None, None)],
+                vec![quiet()],
+                None,
+                Some(SKIPPED),
             ),
-            TickCase {
-                want: (None, "", vec![SKIPPED]),
-                ..replay([vec![cpu(150, None, None)], vec![quiet()]], None)
-            },
-        ]);
+        ];
+        for (before, after, reason, note) in cases {
+            let got = tick_rules(&check_ticks(&[
+                (Side::Before, &before),
+                (Side::After, &after),
+            ]));
+            assert_eq!(got.reason.as_deref(), reason, "{before:?} {after:?}");
+            assert_eq!(got.notes, Vec::from_iter(note), "{before:?} {after:?}");
+        }
     }
 
     #[test]
@@ -2137,15 +1596,14 @@ mod tests {
         }
     }
 
-    /// Each side's reads, the sides predating cpus, whether the metric counts instructions, whether
-    /// the sink-only arm read short and busy, and the status, verdict and provisional flag after.
+    /// Each side's reads, the sides predating cpus, whether the metric counts instructions, and the
+    /// status and verdict after.
     type TickedCase<'a> = (
         Vec<ReadCpus>,
         Vec<ReadCpus>,
         &'a [Side],
         bool,
-        bool,
-        (&'a str, &'a str, bool),
+        (&'a str, &'a str),
     );
 
     #[test]
@@ -2153,64 +1611,42 @@ mod tests {
         let old_before = "ok (no tick data: harness predates cpus on before)";
         let not_judged = "not judged (no tick data: harness predates cpus)";
         let short = "inconclusive (a read under 200 ticks on after, raise N to span 400, rerun)";
-        let sink_light = [cpu(150, Some(1), Some(1))];
         let none: [Option<Host>; 1] = [None];
         let hosted = [host(&[])];
-        let cases: [TickedCase<'_>; 6] = [
+        let cases: [TickedCase<'_>; 4] = [
             (
                 vec![None],
                 vec![quiet()],
                 &[Side::Before],
                 true,
-                false,
-                (old_before, "pass", false),
+                (old_before, "pass"),
             ),
             (
                 vec![None],
                 vec![quiet()],
                 &[Side::Before],
                 false,
-                false,
-                (old_before, not_judged, false),
+                (old_before, not_judged),
             ),
             (
                 vec![None],
                 vec![cpu(150, Some(0), Some(1))],
                 &[Side::Before],
                 true,
-                false,
-                (old_before, short, false),
+                (old_before, short),
             ),
             (
                 vec![quiet()],
                 vec![Some(Vec::new())],
                 &[],
                 true,
-                false,
                 (
                     "ok",
                     "inconclusive (an observed row without cpus on after, rerun)",
-                    false,
                 ),
             ),
-            (
-                vec![quiet()],
-                vec![quiet()],
-                &[],
-                true,
-                true,
-                ("ok", &format!("pass{PROVISIONAL}"), true),
-            ),
-            (
-                vec![quiet()],
-                vec![quiet()],
-                &[Side::Before],
-                true,
-                true,
-                (old_before, "pass", false),
-            ),
         ];
-        for (before, after, predating, counts, light, (status, verdict, left)) in cases {
+        for (before, after, predating, counts, (status, verdict)) in cases {
             let hosts = |reads: &[ReadCpus]| {
                 if reads[0].as_ref().is_some_and(|c| !c.is_empty()) {
                     &hosted[..]
@@ -2230,20 +1666,15 @@ mod tests {
                     hosts: hosts(&after),
                 },
             ];
-            let replay: [(Side, &[ReadCpus]); 2] =
-                [(Side::Before, &sink_light), (Side::After, &[quiet()])];
-            let ticks = ArmTicks {
-                sides: &sides,
-                replay: light.then_some(&replay[..]),
-                predating,
-                sink_only: false,
-            };
             let mut line = judged(&[100.0; 2], &[100.0; 2], Some(0.0), None);
             line.counts = counts;
-            let got_left = line.apply_ticks(&ticks);
+            line.apply_ticks(&ArmTicks {
+                sides: &sides,
+                predating,
+            });
             assert_eq!(
-                (line.status.as_str(), line.verdict.as_str(), got_left),
-                (status, verdict, left)
+                (line.status.as_str(), line.verdict.as_str()),
+                (status, verdict)
             );
         }
         let unhosted = [cpu(412, Some(0), Some(1))];
@@ -2254,13 +1685,10 @@ mod tests {
             hosts: &blank,
         }];
         let mut line = judged(&[100.0; 2], &[100.0; 2], Some(0.0), None);
-        let ticks = ArmTicks {
+        line.apply_ticks(&ArmTicks {
             sides: &sides,
-            replay: None,
             predating: &[],
-            sink_only: false,
-        };
-        assert!(!line.apply_ticks(&ticks));
+        });
         assert_eq!(
             line.verdict,
             "inconclusive (host unreadable (kernel) on after)"
@@ -2268,25 +1696,22 @@ mod tests {
     }
 
     /// An arm interference can't move keeps its count's verdict through a short read and a busy
-    /// sibling, its sink-only arm's included. Its timing doesn't.
+    /// sibling. Its timing doesn't.
     #[test]
     fn a_short_or_busy_read_leaves_an_insensitive_arms_count_judged() {
-        let (disturbed, still) = ([cpu(150, Some(9), Some(1))], [quiet()]);
+        let disturbed = [cpu(150, Some(9), Some(1))];
         let hosts = [host(&[])];
         let sides = [Side::Before, Side::After].map(|side| SideReads {
             side,
             cpus: &disturbed,
             hosts: &hosts,
         });
-        let replay: [(Side, &[ReadCpus]); 2] = [(Side::Before, &disturbed), (Side::After, &still)];
         let ticks = ArmTicks {
             sides: &sides,
-            replay: Some(&replay),
             predating: &[],
-            sink_only: false,
         };
         let void = "inconclusive (a read under 200 ticks on before and after, raise N to span 400; \
-                    sibling busy on before and after; sink arm sibling busy on before, rerun)";
+                    sibling busy on before and after, rerun)";
         for (insensitive, counts, status, verdict) in [
             (true, true, "ok (short read: CPU-time void)", "pass"),
             (true, false, "ok", void),
@@ -2297,7 +1722,7 @@ mod tests {
                 insensitive,
                 ..judged(&[100.0; 2], &[100.0; 2], Some(0.0), None)
             };
-            assert!(!line.apply_ticks(&ticks));
+            line.apply_ticks(&ticks);
             assert_eq!(
                 (line.status.as_str(), line.verdict.as_str()),
                 (status, verdict)
@@ -2307,50 +1732,26 @@ mod tests {
 
     #[test]
     fn a_row_is_near_the_build_floor_between_its_floors_on_its_printed_text() {
-        let line =
-            |kind: RowKind, delta: &str, noise: &str, build: &str, net: &str, verdict: &str| Line {
-                kind,
-                verdict: verdict.to_owned(),
-                delta_pct: delta.to_owned(),
-                noise_floor: noise.to_owned(),
-                build_floor: build.to_owned(),
-                net_floor: net.to_owned(),
-                ..Line::default()
-            };
+        let line = |delta: &str, noise: &str, build: &str, verdict: &str| Line {
+            verdict: verdict.to_owned(),
+            delta_pct: delta.to_owned(),
+            noise_floor: noise.to_owned(),
+            build_floor: build.to_owned(),
+            ..Line::default()
+        };
         let call = "owner's call";
         let cases = [
-            (
-                line(RowKind::Whole, "3.0", "0.5", "2.0", "", call),
-                Some(2.0),
-            ),
-            (
-                line(RowKind::Whole, "-1.5", "1.0", "0.8", "", call),
-                Some(1.0),
-            ),
-            (line(RowKind::Whole, "1.5", "0.5", "2.0", "", call), None),
-            (line(RowKind::Whole, "4.0", "0.5", "2.0", "", call), None),
-            (line(RowKind::Whole, "3.0", "0.5", "", "", call), None),
-            (line(RowKind::Whole, "3.0", "", "2.0", "", call), None),
-            (line(RowKind::Whole, "3.0", "0.5", "2.0", "", SPLIT), None),
-            (
-                line(RowKind::Net, "3.0", "0.1", "0.1", "2.0", call),
-                Some(2.0),
-            ),
-            (line(RowKind::Net, "3.0", "0.1", "0.1", "", call), None),
-            (
-                line(RowKind::Whole, "3.0", "0.5", "2.0", "", RESCHEDULED),
-                None,
-            ),
+            (line("3.0", "0.5", "2.0", call), Some(2.0)),
+            (line("-1.5", "1.0", "0.8", call), Some(1.0)),
+            (line("1.5", "0.5", "2.0", call), None),
+            (line("4.0", "0.5", "2.0", call), None),
+            (line("3.0", "0.5", "", call), None),
+            (line("3.0", "", "2.0", call), None),
+            (line("3.0", "0.5", "2.0", SPLIT), None),
+            (line("3.0", "0.5", "2.0", RESCHEDULED), None),
             // 2.0003 under twice 1.0004 at full precision, but 2.000 is not under twice 1.000.
             (
-                line(
-                    RowKind::Whole,
-                    &pct(Some(2.0003)),
-                    "0.500",
-                    &pct(Some(1.0004)),
-                    "",
-                    call,
-                ),
+                line(&pct(Some(2.0003)), "0.500", &pct(Some(1.0004)), call),
                 None,
             ),
         ];
@@ -2361,7 +1762,7 @@ mod tests {
         for (counts, want) in [(false, Some(0.006)), (true, None)] {
             let line = Line {
                 counts,
-                ..line(RowKind::Whole, "0.008", "0.000", "0.006", "", "pass")
+                ..line("0.008", "0.000", "0.006", "pass")
             };
             assert_eq!(line.near_floor(), want, "{counts}");
         }
@@ -2389,9 +1790,7 @@ mod tests {
             let reads = Recheck {
                 before: &[100.0; 2],
                 after: &[after; 2],
-                sink: None,
                 cpus: [&unread, &unread],
-                sink_cpus: None,
             };
             line.recheck(&reads, 2.0);
             assert_eq!(
@@ -2403,9 +1802,7 @@ mod tests {
         let reads = Recheck {
             before: &[100.0; 3],
             after: &[103.0; 3],
-            sink: None,
             cpus: [&unread, &unread],
-            sink_cpus: None,
         };
         short.recheck(&reads, 2.0);
         assert_eq!(
@@ -2417,9 +1814,7 @@ mod tests {
         let reads = Recheck {
             before: &[100.0; 2],
             after: &[103.0; 2],
-            sink: None,
             cpus: [&unread, &busy],
-            sink_cpus: None,
         };
         let mut exempt = Line {
             counts: true,
@@ -2436,97 +1831,43 @@ mod tests {
     }
 
     #[test]
-    fn a_net_row_is_rechecked_less_its_sink() {
-        let builds: [(&[f64], usize); 3] = [(&[300.0; 2], 2), (&[302.0], 1), (&[300.0], 1)];
-        let arm = Floors::new(&[303.0; 2], None, &builds);
-        let sink = Floors::new(
-            &[200.0; 2],
-            None,
-            &[(&[200.0; 2], 2), (&[200.0], 1), (&[200.0], 1)],
-        );
-        let mut whole = judged(&[300.0; 2], &[303.0; 2], arm.gate, arm.build);
-        whole.noise_floor = pct(arm.gate);
-        whole.build_floor = pct(arm.build);
-        let floor = net_floor(&arm, &sink, 303.0, 200.0, 103.0);
-        let mut net = Line::new("W1/a", RowKind::Net, "ok");
-        net.judge(
-            &[100.0; 2],
-            &[103.0; 2],
-            floor,
-            arm.build.and(floor),
-            Floor::Net,
-        )
-        .expect("paired");
-        net.sink_arm = "W1/sink".to_owned();
-        net.build_floor = pct(arm.build);
-        net.net_floor = pct(floor);
-        let unread: [ReadCpus; 2] = [None, None];
-        for line in [&mut whole, &mut net] {
-            let larger = line.near_floor().expect("near its floor");
-            let sink_reads =
-                (line.kind == RowKind::Net).then_some((&[200.0; 2][..], &[200.0; 2][..]));
-            let sink_cpus = sink_reads.map(|_| [&unread[..], &unread[..]]);
-            let reads = Recheck {
-                before: &[300.0; 2],
-                after: &[303.0; 2],
-                sink: sink_reads,
-                cpus: [&unread, &unread],
-                sink_cpus,
-            };
-            line.recheck(&reads, larger);
-        }
-        assert_eq!(
-            (
-                net.net_floor.as_str(),
-                net.delta_pct.as_str(),
-                net.recheck_delta_pct.as_str()
-            ),
-            ("1.961", "3.000", "3.000")
-        );
-        assert_eq!(
-            (
-                net.verdict.as_str(),
-                whole.verdict.as_str(),
-                whole.recheck_delta_pct.as_str()
-            ),
-            ("owner's call", "pass", "1.000")
-        );
-    }
-
-    #[test]
     fn a_reversed_recheck_raises_the_build_floor_never_lowers_it() {
         for (recheck_before, note, raised) in [
             (
-                104.0,
+                &[104.0; 2][..],
                 "ok (build floor of W1/a remeasured 3.960%, raised to 3.960%)",
                 Some("3.960"),
             ),
             (
-                100.0,
+                &[100.0; 2],
                 "ok (build floor of W1/a remeasured 2.000%, kept at 2.000%)",
+                None,
+            ),
+            (
+                &[],
+                "ok (build floor of W1/a not remeasured (a build path has no reads))",
                 None,
             ),
         ] {
             let mut lines = [Line {
                 verdict: RECHECK_REVERSED.to_owned(),
                 build_floor: "2.000".to_owned(),
-                ..Line::new("W1/a", RowKind::Whole, "ok")
+                ..Line::new("W1/a", "ok")
             }];
             let paths = |_: &str| {
                 vec![
                     vec![100.0; 2],
                     vec![102.0],
                     vec![100.0],
-                    vec![recheck_before; 2],
+                    recheck_before.to_vec(),
                 ]
             };
-            let raises = floor_raises(&mut lines, paths, &[]);
+            let raises = floor_raises(&mut lines, paths);
             assert_eq!(lines[0].status, note);
             let want: Vec<FloorRaise> = raised
                 .into_iter()
                 .map(|to| FloorRaise {
                     arm: "W1/a".to_owned(),
-                    kind: RowKind::Whole,
                     from: "2.000".to_owned(),
                     to: to.to_owned(),
                     reason: FLOOR_RAISED,
@@ -2534,34 +1875,6 @@ mod tests {
                 .collect();
             assert_eq!(raises, want);
         }
-        let mut lines = [
-            Line {
-                verdict: RECHECK_REVERSED.to_owned(),
-                sink_arm: "W1/sink".to_owned(),
-                ..Line::new("W1/a", RowKind::Net, "ok")
-            },
-            Line {
-                build_floor: "0.500".to_owned(),
-                ..Line::new("W1/sink", RowKind::Sink, "ok")
-            },
-        ];
-        let paths = |arm: &str| {
-            if arm == "W1/sink" {
-                vec![vec![200.0; 2], vec![202.0], vec![200.0], vec![200.0; 2]]
-            } else {
-                vec![vec![300.0; 2], vec![], vec![300.0], vec![300.0; 2]]
-            }
-        };
-        let raises = floor_raises(&mut lines, paths, &["W1/sink"]);
-        assert_eq!(
-            lines[0].status,
-            "ok (build floor of W1/a not remeasured (a build path has no reads)) \
-             (build floor of W1/sink remeasured 1.000%, raised to 1.000%)"
-        );
-        assert_eq!(
-            (raises.len(), raises[0].kind, raises[0].from.as_str()),
-            (1, RowKind::Sink, "0.500")
-        );
     }
 
     #[test]
@@ -2572,9 +1885,9 @@ mod tests {
         let arm = judged(&[100.0; 2], &[100.0; 2], Some(0.0), None);
         let fresh = Line {
             verdict: format!("{INCOMPARABLE} (cold flag differs): new baseline"),
-            ..Line::new("W2/b", RowKind::Whole, "ok")
+            ..Line::new("W2/b", "ok")
         };
-        let unjudged = Line::new("W3/c", RowKind::Whole, "missing on before");
+        let unjudged = Line::new("W3/c", "missing on before");
         let mut lines = [arm, control, fresh.clone(), unjudged.clone()];
         assert_eq!(
             control_drift(&mut lines, &["W1/ctl"]).as_deref(),
@@ -2672,7 +1985,7 @@ mod tests {
                 n: "10".to_owned(),
                 before: "100.0".to_owned(),
                 delta_pct: "-10.000".to_owned(),
-                ..Line::new("W1/a", RowKind::Whole, "ok")
+                ..Line::new("W1/a", "ok")
             };
             line.warm_check(warm_rise(before, after), harness);
             assert_eq!(
@@ -2687,7 +2000,7 @@ mod tests {
             n: "10".to_owned(),
             before: median_text(&[100.04]),
             delta_pct: pct(Some(-9.9996)),
-            ..Line::new("W1/a", RowKind::Whole, "ok")
+            ..Line::new("W1/a", "ok")
         };
         line.warm_check(Some(5.001), true);
         assert_eq!(
@@ -2837,13 +2150,7 @@ mod tests {
             };
             let mut line = Line::default();
             let got = line
-                .judge(
-                    &reads(Side::Before),
-                    &reads(Side::After),
-                    Some(0.0),
-                    None,
-                    Floor::Noise,
-                )
+                .judge(&reads(Side::Before), &reads(Side::After), Some(0.0), None)
                 .map(|judgement| judgement.to_string())
                 .map_err(|why| why.to_string());
             assert_eq!(got, want);
