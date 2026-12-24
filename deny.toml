@@ -32,8 +32,6 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# cargo-bench-harness takes the harness by path, and neither publishes.
-allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

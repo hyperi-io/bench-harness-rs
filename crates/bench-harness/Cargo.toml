@@ -17,7 +17,7 @@ license.workspace = true
 readme = "../../README.md"
 keywords = ["benchmark", "instructions", "gungraun", "perf"]
 categories = ["development-tools::profiling"]
-publish = false
+publish = ["crates-io"]
 
 [dependencies]
 gungraun = { workspace = true }

@@ -18,6 +18,8 @@ repository = "https://github.com/hyperi-io/bench-harness-rs"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+# Exact, because the command reads what the harness writes. hyperi-ci stamps it with the version above.
+bench-harness = { path = "crates/bench-harness", version = "=0.1.0" }
 gungraun = { version = ">=0.20.1, <0.21" }
 # Default features alone: cargo turns the library's on in every bench that uses it, serde_json's own included.
 serde_json = { version = ">=1.0.157, <2" }
