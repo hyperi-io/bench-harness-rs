@@ -448,6 +448,45 @@ fn micro_ab_judges_only_arms_with_a_cost_in_both_builds() {
     }
 }
 
+/// The real `cargo` builds a project in a folder of its repository there, in both trees, with the
+/// crate beside it, from any directory in it, as it builds one at the top.
+#[test]
+fn micro_ab_builds_a_project_at_the_top_of_its_repository_or_below_it() {
+    let example = "fn main() {\n    match std::env::args().nth(1).as_deref() {\n        \
+                   Some(\"list\") => println!(\"fast\"),\n        \
+                   Some(\"--slope\") => println!(\"{} 1000\", cost::COST),\n        _ => {}\n    }\n}\n";
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    let cost = |count: u64| format!("pub const COST: u64 = {count};\n");
+    for (project, beside) in [(".", "cost"), ("tools/app", "../cost")] {
+        let bench = Bench::new("micro-ab-project");
+        let root = init_repo(&bench.scratch.join("repo")).join(project);
+        let needs = format!("[dependencies]\ncost = {{ path = \"{beside}\" }}\n");
+        let lib = format!("{beside}/src/lib.rs");
+        let files = [
+            ("Cargo.toml", package("demo") + &needs),
+            ("src/lib.rs", String::new()),
+            ("examples/instr_demo.rs", example.to_owned()),
+            (&*format!("{beside}/Cargo.toml"), package("cost")),
+            (&*lib, cost(10)),
+        ];
+        let files = files.each_ref().map(|(path, text)| (*path, &**text));
+        commit(&root, &files);
+        write(&root, &[(&*lib, &*cost(12))]);
+        let run = |how: &[&str]| {
+            let args = ["ab", "instr_demo", "--n", "1000", "--repeats", "1", "--pin"];
+            let args = [&args[..], &[&*bench.pin], how].concat();
+            succeeded(&bench.run(&root.join("src"), &args, &[]))
+        };
+        let compared = run(&["--base", "HEAD"]);
+        assert_eq!(compared["arms"][0]["compare"]["median"], 20.0, "{project}");
+        assert_eq!(run(&["--control"])["control"], true, "{project}");
+        let tree = run(&["--raw"]);
+        assert_eq!(tree["arms"][0]["builds"]["A"]["reads"], json!([12.0]));
+    }
+}
+
 /// `--base` builds the revision and then the working tree at one path in the run's own directory,
 /// the second build in the first's target directory. Each build reads its own tree at that path
 /// while it's measured, and the directory is gone after. `--control` builds the tree twice there,

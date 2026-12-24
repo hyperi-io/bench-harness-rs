@@ -187,7 +187,7 @@ pub fn open(dir: &Path, work: &Path) -> Result<Vec<Target>, Error> {
     held.into_iter()
         .map(|(side, manifest)| {
             let root = place(work, side, &[(&dir.join(side), "")])?;
-            let block = block::load(&root)
+            let (_, block) = block::load(&[&root])
                 .and_then(|found| found.ok_or_else(|| "no bench: block".to_owned()))
                 .map_err(|why| Error::Failed(why).context(side))?;
             Ok(Target {

@@ -113,6 +113,8 @@ pub fn all_sides() -> impl Iterator<Item = &'static str> {
 pub struct Request<'a> {
     /// The repository's top directory.
     pub repo: &'a Path,
+    /// The root of the cargo project in it.
+    pub project: &'a Path,
     /// The BEFORE revision.
     pub before: &'a str,
     /// The AFTER revision, or [`WORKTREE`].
@@ -172,7 +174,7 @@ pub struct Manifest {
     pub bundle: Bundle,
     /// The side.
     pub side: String,
-    /// The repo's directory name.
+    /// The project's directory name, the repo's own at the top.
     pub repo: String,
     /// The revision as given.
     pub rev: String,
@@ -211,9 +213,10 @@ pub fn name_of(path: &Path) -> String {
 /// a new directory `tree`.
 fn generate_lock(tools: &Tools, git: &Git<'_>, commit: &str, tree: &Path) -> Result<String, Error> {
     let generate = || -> Result<String, Error> {
-        git.extract(commit, tree)?;
-        tools.cargo_in(tree, None).run(&["generate-lockfile"])?;
-        fs::read_to_string(tree.join(LOCK)).map_err(at(tree))
+        let project = git.extract(commit, tree)?;
+        let cargo = tools.cargo_in(&project, None);
+        cargo.run(&["generate-lockfile"])?;
+        fs::read_to_string(project.join(LOCK)).map_err(at(&project))
     };
     generate().map_err(|why| why.context(&format!("{commit} commits no {LOCK}")))
 }
@@ -231,7 +234,7 @@ fn generate_lock(tools: &Tools, git: &Git<'_>, commit: &str, tree: &Path) -> Res
 /// is ambiguous or can't be generated.
 pub fn plan(tools: &Tools, request: &Request<'_>, work: &Path) -> Result<Vec<Side>, Error> {
     let repo = request.repo;
-    let git = Git::new(&tools.git, repo);
+    let git = Git::new(&tools.git, repo, request.project);
     let mut sides: Vec<Side> = Vec::new();
     for (name, rev) in SIDES.into_iter().zip([request.before, request.after]) {
         let (commit, snapshot) = if rev == WORKTREE {
@@ -323,7 +326,7 @@ fn build_command(tools: &Tools, tree: &Path, build: &[String], dest: &Path) -> R
 /// tree in the scratch directory `work`.
 fn build_side(
     tools: &Tools,
-    repo: &Path,
+    request: &Request<'_>,
     (bundle, side): (&Bundle, &Side),
     (work, into): (&Path, &Path),
     progress: &dyn Fn(&str),
@@ -332,15 +335,16 @@ fn build_side(
     for old in [&tree, &out].into_iter().filter(|old| old.exists()) {
         fs::remove_dir_all(old).map_err(at(old))?;
     }
-    Git::new(&tools.git, repo).extract(&side.commit, &tree)?;
-    let cargo = tools.cargo_in(&tree, Some(&target));
-    let block = block::load(&tree)?
+    let git = Git::new(&tools.git, request.repo, request.project);
+    let project = git.extract(&side.commit, &tree)?;
+    let cargo = tools.cargo_in(&project, Some(&target));
+    let (root, block) = block::load(&[&project, &tree])?
         .ok_or_else(|| "the revision has no bench: block".to_owned())
         .map_err(|why| Error::from(why).context(&side.rev))?;
     let dest = into.join(side.name);
     fs::create_dir_all(&dest).map_err(at(&dest))?;
     for config in block::CONFIGS {
-        let from = tree.join(config);
+        let from = root.join(config);
         if from.is_file() {
             fs::copy(&from, dest.join(config)).map_err(at(&from))?;
         }
@@ -348,7 +352,7 @@ fn build_side(
     let mut manifest = Manifest {
         bundle: bundle.clone(),
         side: side.name.to_owned(),
-        repo: name_of(repo),
+        repo: name_of(request.project),
         rev: side.rev.clone(),
         commit: side.commit.clone(),
         snapshot: side.snapshot.clone(),
@@ -358,7 +362,7 @@ fn build_side(
         ..Manifest::default()
     };
     if let Some((text, origin)) = &side.lock {
-        let lock = tree.join(LOCK);
+        let lock = project.join(LOCK);
         fs::write(&lock, text).map_err(at(&lock))?;
         fs::write(dest.join(ORIGINAL_LOCK), text).map_err(at(&dest))?;
         if let (Some(from), Some(to)) = (&side.gungraun, &side.overlay_to) {
@@ -409,7 +413,7 @@ fn build_side(
             }
             Source::Command { name, build, .. } => {
                 let out = out.join(&**name);
-                build_command(tools, &tree, build, &out)
+                build_command(tools, root, build, &out)
                     .and_then(|()| copy(&out, &dest.join("cmd").join(&**name)))
             }
         }
@@ -431,13 +435,13 @@ fn build_side(
             .ok_or_else(|| format!("{}: its {LOCK} resolves no {GUNGRAUN}", side.rev))?;
         runner::install(tools, version, &target, &dest.join("runner"))?;
     }
-    let fixtures = tree.join(&block.fixtures);
+    let fixtures = root.join(&block.fixtures);
     if !block.fixtures.is_empty() && fixtures.is_dir() {
         copy(&fixtures, &dest.join("fixtures"))?;
     }
     manifest.rustc = Command::new(&tools.rustc)
         .arg("-vV")
-        .current_dir(&tree)
+        .current_dir(&project)
         .output()
         .map_or_default(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
     let text =
@@ -513,7 +517,7 @@ pub fn build_into(
         sides: sides.iter().map(|side| side.name.to_owned()).collect(),
     };
     for side in &sides {
-        build_side(tools, request.repo, (&bundle, side), (work, into), progress)?;
+        build_side(tools, request, (&bundle, side), (work, into), progress)?;
     }
     Ok(sides)
 }
@@ -545,12 +549,12 @@ fn manifest(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()
 }
 
-/// Whether `out` holds a bundle of another repo or other revisions than `request`'s.
+/// Whether `out` holds a bundle of another project or other revisions than `request`'s.
 #[must_use]
 pub fn holds_another(out: &Path, request: &Request<'_>) -> bool {
     let revs = [request.before, request.after];
     SIDES.iter().zip(revs).any(|(side, rev)| {
         manifest(&out.join(side))
-            .is_some_and(|found| found.repo != name_of(request.repo) || found.rev != rev)
+            .is_some_and(|found| found.repo != name_of(request.project) || found.rev != rev)
     })
 }

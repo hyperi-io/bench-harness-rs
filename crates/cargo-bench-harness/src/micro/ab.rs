@@ -173,6 +173,8 @@ pub struct Ask {
     pub lock_wait: Duration,
     /// The checkout.
     pub repo: PathBuf,
+    /// The root of the cargo project in it.
+    pub project: PathBuf,
 }
 
 /// What a run reads, A first.
@@ -224,8 +226,8 @@ fn build_with(cargo: Cargo<'_>, ask: &Ask, exe: PathBuf) -> Result<PathBuf, Erro
 /// Builds what `ask.builds` names into the run's own directory `work`, A first. A revision and the
 /// working tree, or the tree twice, build in turn at one path.
 fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Result<Built, Error> {
-    let repo = &ask.repo;
-    let git = Git::new(&tools.git, repo);
+    let (repo, project) = (&ask.repo, &ask.project);
+    let git = Git::new(&tools.git, repo, project);
     let head = || git.snapshot(&work.join("index"), None);
     let commits = match &ask.builds {
         Builds::Prebuilt { exe, against } => {
@@ -240,8 +242,9 @@ fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Resu
         }
         Builds::Tree => {
             progress(&format!("building {}", ask.example));
-            let exe = build_with(tools.cargo_in(repo, None), ask, work.join("A"))?;
-            return Ok(Built::of_exes(vec![repo.display().to_string()], vec![exe]));
+            let exe = build_with(tools.cargo_in(project, None), ask, work.join("A"))?;
+            let of = vec![project.display().to_string()];
+            return Ok(Built::of_exes(of, vec![exe]));
         }
         Builds::Base(rev) => {
             let base = git.commit(rev).ok_or_else(|| {
@@ -255,14 +258,14 @@ fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Resu
         }
     };
     let (src, target) = (work.join(SRC), work.join(TARGET));
-    let cargo = tools.cargo_in(&src, Some(&target));
     let mut exes = Vec::new();
     for (name, commit) in ["A", "B"].into_iter().zip(&commits) {
         if src.exists() {
             fs::rename(&src, aside(&src, 0)).map_err(io_at(&src))?;
         }
         progress(&format!("building {} at {commit} as {name}", ask.example));
-        git.extract(commit, &src)?;
+        let project = git.extract(commit, &src)?;
+        let cargo = tools.cargo_in(&project, Some(&target));
         exes.push(build_with(cargo, ask, work.join(name))?);
     }
     Ok(Built {

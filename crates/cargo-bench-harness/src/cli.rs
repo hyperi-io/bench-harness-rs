@@ -189,7 +189,7 @@ pub struct AbRun {
     /// A prebuilt pair's harness proof bench, without which its run is unconfirmed
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub proof: Option<PathBuf>,
-    /// The directory the run is written in, under runs, else target/bench-harness/ab in the repo
+    /// The directory the run is written in, under runs, else target/bench-harness/ab in the project
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
     /// A prebuilt pair's bench target
@@ -449,6 +449,18 @@ impl Context {
             ))
         })
     }
+
+    /// The root of the cargo project holding the working directory, `repo` where none in it does.
+    fn project(&self, tools: &Tools, repo: &Path) -> PathBuf {
+        let root = tools.cargo_in(&self.here, None).root();
+        // A prebuilt pair is measured without cargo, and a build that needs it fails on its own.
+        let root = root.unwrap_or_else(|why| {
+            self.say(&why.to_string());
+            None
+        });
+        root.filter(|root| root.starts_with(repo))
+            .unwrap_or_else(|| repo.to_path_buf())
+    }
 }
 
 /// Runs the parsed command.
@@ -548,6 +560,7 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
     };
     if let (Some(exe), Some(against)) = (&args.exe, &args.against) {
         let given = |path: &Option<PathBuf>| path.as_deref().map(absolute).transpose();
+        let repo = cx.repo(&tools).unwrap_or_else(|_| cx.here.clone());
         let pair = Prebuilt {
             exe: absolute(exe)?,
             against: absolute(against)?,
@@ -555,17 +568,20 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
             fixtures: given(&args.fixtures)?,
             proof: given(&args.proof)?,
             source: args.bench.clone(),
-            repo: cx.repo(&tools).unwrap_or_else(|_| cx.here.clone()),
+            project: cx.project(&tools, &repo),
+            repo,
         };
-        let out = out_in(&pair.repo)?;
+        let out = out_in(&pair.project)?;
         let targets = pair.targets(work.path())?;
         let report = ab::measure(targets, &out, &how, &say, &cx.interrupt)?;
         return Ok(report_done(cx, &report));
     }
     let repo = cx.repo(&tools)?;
-    let out = out_in(&repo)?;
+    let project = cx.project(&tools, &repo);
+    let out = out_in(&project)?;
     let request = Request {
         repo: &repo,
+        project: &project,
         before: args.base.as_deref().unwrap_or("HEAD"),
         after: args.head.as_deref().unwrap_or(bundle::WORKTREE),
         out: &out,
@@ -673,6 +689,7 @@ fn micro_ab(cx: &Context, args: &MicroAb) -> Result<Done, Error> {
         warmup: args.warmup,
         raw: args.raw,
         lock_wait: args.lock_wait,
+        project: cx.project(&tools, &repo),
         repo,
     };
     let (report, record) = micro::ab::run(&tools, &ask, &|line| cx.say(line))?;
@@ -705,13 +722,15 @@ pub(crate) fn absolute(path: &Path) -> Result<PathBuf, Error> {
     Ok(clean)
 }
 
-/// `ab build`: the repo holding the working directory, built into `--out`.
+/// `ab build`: the project holding the working directory, built into `--out`.
 fn ab_build(cx: &Context, args: &AbBuild) -> Result<Done, Error> {
     let tools = cx.tools();
     let repo = cx.repo(&tools)?;
+    let project = cx.project(&tools, &repo);
     let out = absolute(&args.out)?;
     let request = Request {
         repo: &repo,
+        project: &project,
         before: &args.before,
         after: &args.after,
         out: &out,

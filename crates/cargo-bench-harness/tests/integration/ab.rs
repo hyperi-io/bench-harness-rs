@@ -19,8 +19,8 @@ use cargo_bench_harness::bundle::sums::write_sums;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Scratch, a_cpu, binary, command_block, gungraun_block, harness_commit, init_repo, json_of,
-    names, script, side_commit, succeeded, temporary, write,
+    Scratch, a_cpu, binary, command_block, commit, gungraun_block, harness_commit, init_repo,
+    json_of, names, script, side_commit, succeeded, temporary, write,
 };
 
 /// One stand-in arm: its id, key, one operation's count, the event counted, and extra inventory and
@@ -244,6 +244,50 @@ fn every_side_runs_from_paths_of_one_length() {
     let tmp = temporary(&scratch.join("lock"));
     assert!(paths.iter().all(|path| Path::new(path).starts_with(&tmp)));
     assert_eq!(names(&tmp), Vec::<String>::new());
+}
+
+/// A project in a folder of its repository compares as one at the top does, from any directory in it,
+/// by `ab` or by a bundle, its lockfile its own and its `bench:` block beside it or at the top. A
+/// revision from before the folder was there fails by name.
+#[test]
+fn a_project_compares_at_the_top_of_its_repository_or_below_it() {
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+    let block = command_block("cat row > \"$BENCH_OUT/rows\"");
+    let row = |value: f64| {
+        let row = merged(result_row("W1/a"), &json!({"value": value}));
+        format!("BENCH_ROW {row}\n")
+    };
+    for (project, block_in) in [(".", "."), ("tools/app", "tools/app"), ("tools/app", ".")] {
+        let scratch = Scratch::new("ab-project");
+        let repo = init_repo(&scratch.join("repo"));
+        side_commit(&repo, "one", None);
+        let (root, beside) = (repo.join(project), repo.join(block_in));
+        write(&root, &[("Cargo.toml", manifest), ("src/lib.rs", "")]);
+        let own = [(".hyperi-ci.yaml", &*block), ("row", &*row(5.0))];
+        commit(&beside, &own);
+        write(&beside, &[("row", &*row(6.0))]);
+        let run = |args: &[&str]| {
+            let mut ran = binary(&root.join("src"), &scratch.join("lock"), args);
+            ran.output().unwrap()
+        };
+        let how = ["--blocks", "1", "--no-host-check"];
+        let bundle = scratch.join("bundle");
+        let dir = bundle.to_str().unwrap();
+        succeeded(&run(&["ab", "build", "--before", "HEAD", "--out", dir]));
+        let built = succeeded(&run(&[&["ab", "run", dir][..], &how].concat()));
+        let direct = succeeded(&run(&[&["ab", "--base", "HEAD"][..], &how].concat()));
+        for report in [built, direct.clone()] {
+            let row = &report["rows"][0];
+            assert_eq!((&row["before"], &row["after"]), (&json!(5.0), &json!(6.0)));
+        }
+        let made = Path::new(direct["run_dir"].as_str().unwrap());
+        assert!(made.starts_with(root.canonicalize().unwrap().join("target")));
+        assert!(bundle.join("after/Cargo.lock").is_file(), "{project}");
+        if project != "." {
+            let gone = json_of(&run(&["ab", "--base", "HEAD~1"]))["message"].to_string();
+            assert!(gone.contains("has no tools/app"), "{gone}");
+        }
+    }
 }
 
 /// What a bundle's manifests say built its sides differently is named on each judged row, with both
@@ -558,15 +602,16 @@ fn a_bench_that_measured_something_else_stops_the_run() {
     assert_eq!(json_of(&refused)["error_type"], "permission");
 }
 
-/// The harness's own proof bench, built into a bundle and measured here pinned to one CPU.
+/// The harness's own proof bench, built into a bundle from a project in a folder of its repository
+/// and measured here pinned to one CPU.
 #[test]
 #[ignore = "builds the harness's proof bench from the local registry cache and counts it under \
             perf -- run: cargo nextest run -p cargo-bench-harness --run-ignored all \
             -E 'test(measures_the_harness_proof)'"]
 fn ab_measures_the_harness_proof_bench_from_a_bundle() {
     let scratch = Scratch::new("ab-proof-bench");
-    let repo = init_repo(&scratch.join("repo"));
-    harness_commit(&repo);
+    let project = init_repo(&scratch.join("repo")).join("below");
+    harness_commit(&project);
     let cpu = a_cpu().to_string();
     let args = [
         "ab",
@@ -582,7 +627,7 @@ fn ab_measures_the_harness_proof_bench_from_a_bundle() {
         "--filter",
         "*::plain::sum",
     ];
-    let ran = binary(&repo, &scratch.join("lock"), &args)
+    let ran = binary(&project, &scratch.join("lock"), &args)
         .arg("--out")
         .arg(scratch.join("ab"))
         .env("CARGO_NET_OFFLINE", "true")

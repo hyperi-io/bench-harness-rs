@@ -35,18 +35,24 @@ pub struct Snapshot {
     pub dirty: bool,
 }
 
-/// A repository and the `git` that reads it.
+/// A repository, a project in it and the `git` that reads them.
 #[derive(Clone, Copy, Debug)]
 pub struct Git<'a> {
     program: &'a Path,
     repo: &'a Path,
+    /// The project's folder in `repo`, empty at the top.
+    folder: &'a Path,
 }
 
 impl<'a> Git<'a> {
-    /// `program` working in `repo`.
+    /// `program` working in `repo`, on the project at `project`.
     #[must_use]
-    pub const fn new(program: &'a Path, repo: &'a Path) -> Self {
-        Self { program, repo }
+    pub fn new(program: &'a Path, repo: &'a Path, project: &'a Path) -> Self {
+        Self {
+            program,
+            repo,
+            folder: project.strip_prefix(repo).unwrap_or_else(|_| Path::new("")),
+        }
     }
 
     fn command(&self) -> Command {
@@ -70,7 +76,7 @@ impl<'a> Git<'a> {
     /// The top directory of the repository holding `dir`, `None` outside one.
     #[must_use]
     pub fn top_level(program: &Path, dir: &Path) -> Option<PathBuf> {
-        Git::new(program, dir)
+        Git::new(program, dir, dir)
             .text(&["rev-parse", "--show-toplevel"])
             .map(PathBuf::from)
     }
@@ -85,21 +91,23 @@ impl<'a> Git<'a> {
         self.id(&format!("{rev}^{{commit}}"))
     }
 
-    /// The text of `path` at `commit`, `None` when the commit has no such file.
+    /// The text of the project's `file` at `commit`, `None` when the commit has no such file.
     #[must_use]
-    pub fn show(&self, commit: &str, path: &str) -> Option<String> {
-        self.stdout(&["show", &format!("{commit}:{path}")])
+    pub fn show(&self, commit: &str, file: &str) -> Option<String> {
+        let path = self.folder.join(file);
+        self.stdout(&["show", &format!("{commit}:{}", path.display())])
     }
 
-    /// Writes the tree at `commit` into `dest`, each file dated now.
+    /// Writes the repository's tree at `commit` into `dest`, each file dated now, and returns the
+    /// project's directory there.
     ///
     /// git archive dates every file at its commit, which would make a later revision's source look
     /// older than an earlier one's build output, and cargo would reuse that output.
     ///
     /// # Errors
     ///
-    /// git can't start or exits non-zero, or a file can't be written.
-    pub fn extract(&self, commit: &str, dest: &Path) -> Result<(), String> {
+    /// git can't start or exits non-zero, a file can't be written, or `commit` has no project there.
+    pub fn extract(&self, commit: &str, dest: &Path) -> Result<PathBuf, String> {
         let failed = |why: &str| format!("git archive {commit}: {why}");
         let mut child = self
             .command()
@@ -117,7 +125,10 @@ impl<'a> Git<'a> {
         if !status.success() {
             return Err(failed(&status.to_string()));
         }
-        unpacked.map_err(|why| failed(&why.to_string()))
+        unpacked.map_err(|why| failed(&why.to_string()))?;
+        let project = dest.join(self.folder);
+        let missing = || format!("{commit} has no {}", self.folder.display());
+        project.is_dir().then_some(project).ok_or_else(missing)
     }
 
     /// The pathspec that leaves `dir` out of a snapshot, `None` outside the repo or where git ignores

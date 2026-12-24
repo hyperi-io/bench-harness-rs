@@ -37,6 +37,7 @@ const fn request<'a>(
 ) -> Request<'a> {
     Request {
         repo,
+        project: repo,
         before,
         after,
         out,

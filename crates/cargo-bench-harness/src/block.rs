@@ -99,7 +99,7 @@ pub struct Block {
     /// The cargo profile every bench builds with.
     #[serde(default = "release")]
     pub profile: String,
-    /// The fixture directory, relative to the repo root.
+    /// The fixture directory, relative to the block's file.
     #[serde(default)]
     pub fixtures: String,
     /// The row id whose change checks for drift.
@@ -148,15 +148,17 @@ struct File {
     bench: Option<Block>,
 }
 
-/// The `bench:` block of the repo at `root`, `None` when neither file has one.
+/// The first `bench:` block in `dirs`, with the directory it's in, which its paths are relative to.
+/// `None` when no file there has one.
 ///
 /// # Errors
 ///
 /// A file isn't YAML, or its block has an unknown or missing key, a wrong type, another version, no
 /// source, or two sources of one name.
-pub fn load(root: &Path) -> Result<Option<Block>, String> {
-    for name in CONFIGS {
-        let Ok(text) = std::fs::read_to_string(root.join(name)) else {
+pub fn load<'a>(dirs: &[&'a Path]) -> Result<Option<(&'a Path, Block)>, String> {
+    let files = dirs.iter().flat_map(|dir| CONFIGS.map(|name| (*dir, name)));
+    for (dir, name) in files {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
             continue;
         };
         let file: File =
@@ -164,7 +166,7 @@ pub fn load(root: &Path) -> Result<Option<Block>, String> {
         if let Some(block) = file.bench {
             return block
                 .check()
-                .map(Some)
+                .map(|block| Some((dir, block)))
                 .map_err(|why| format!("{name}: {why}"));
         }
     }
@@ -183,7 +185,7 @@ mod tests {
         for (name, text) in files {
             std::fs::write(dir.path().join(name), text).expect("a config");
         }
-        load(dir.path())
+        load(&[dir.path()]).map(|found| found.map(|(_, block)| block))
     }
 
     #[test]
