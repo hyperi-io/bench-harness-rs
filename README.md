@@ -20,11 +20,10 @@ Gungraun (iai-callgrind before its rename) has been Derek's go-to bench tool for
 
 ## Using it
 
-Take it by git rev in your bench crate's dev-dependencies, inside your own workspace so it resolves against your lockfile.
+Add it to your bench crate's dev-dependencies, inside your own workspace so it resolves against your lockfile.
 
-```toml
-[dev-dependencies]
-bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "<sha>" }
+```sh
+cargo add --dev bench-harness
 ```
 
 A bench declares its arms, builds the one a bench id names in setup, and hands `run` to Gungraun. Take each digest from an independent source, such as the reference tool's output. For a complete bench you can run, see [the proof bench](crates/bench-harness/benches/proof.rs).
@@ -74,7 +73,7 @@ More on [running it](docs/running.md), its environment variables included.
 `cargo bench-harness` builds a commit and your working tree, runs both on the same CPUs and gives each arm a verdict.
 
 ```sh
-cargo install --locked --git https://github.com/hyperi-io/bench-harness-rs cargo-bench-harness
+cargo install --locked cargo-bench-harness
 cargo bench-harness ab --base main
 ```
 

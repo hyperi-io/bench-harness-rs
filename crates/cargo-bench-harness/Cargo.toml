@@ -8,6 +8,7 @@
 
 [package]
 name = "cargo-bench-harness"
+description = "Benchmarks your change against any commit on the same CPUs and gives a verdict on each comparison."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
