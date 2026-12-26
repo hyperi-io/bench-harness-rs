@@ -131,9 +131,9 @@ pub enum Builds {
     Control,
     /// Prebuilt examples: A, and B when given.
     Prebuilt {
-        /// A.
+        /// A, the base.
         exe: PathBuf,
-        /// B.
+        /// B, measured against A.
         against: Option<PathBuf>,
     },
 }

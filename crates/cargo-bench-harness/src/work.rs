@@ -10,8 +10,9 @@
 //! ends. A run deletes nothing outside them.
 //!
 //! [`fresh`] makes the ones that hold a run's source trees and builds, and the copy each side runs
-//! from. They're under `TMPDIR`, else in the user's cache. [`beside`] makes one in the same
-//! filesystem as `--out`, for a bundle to be renamed from.
+//! from. They're under `TMPDIR`, else in the user's cache. cargo reads config from every directory
+//! above a build, so neither may be in the checkout. [`beside`] makes one in the same filesystem as
+//! `--out`, for a bundle to be renamed from.
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};

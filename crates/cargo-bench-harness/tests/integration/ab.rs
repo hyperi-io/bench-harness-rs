@@ -476,7 +476,7 @@ fn a_bundle_names_what_built_its_sides_differently() {
     assert_eq!(message, "after: no readable manifest.json");
 }
 
-/// A prebuilt pair, `--exe` the base and `--against` the head as `w_ab.py` takes them, reads
+/// A prebuilt pair, `--exe` the base and `--against` the head, reads
 /// before, after, after, before, judges each arm, records that the host check waited for nothing,
 /// and writes its run. Without a proof bench every row is unconfirmed.
 #[test]

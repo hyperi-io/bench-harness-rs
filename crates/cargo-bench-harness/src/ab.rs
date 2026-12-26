@@ -247,7 +247,7 @@ pub fn run_bundle(
 /// A prebuilt pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prebuilt {
-    /// The base's bench executable, `--exe` as `w_ab.py` and `bench_optimised.py` take it.
+    /// The base's bench executable, given as `--exe`.
     pub exe: PathBuf,
     /// The head's, measured against the base.
     pub against: PathBuf,
@@ -268,7 +268,7 @@ impl Prebuilt {
     ///
     /// # Errors
     ///
-    /// No runner, a `bench:` block that doesn't parse, or a file that can't be copied.
+    /// No runner, a source name that isn't a package's, or a file that can't be copied.
     pub fn targets(&self, work: &Path) -> Result<Vec<Target>, Error> {
         let on_path = || {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())

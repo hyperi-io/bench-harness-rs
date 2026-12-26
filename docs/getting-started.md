@@ -271,7 +271,7 @@ The exit code says whether the run worked, and never whether your change was goo
 | 2 | The arguments are wrong |
 | 3 | There's no such commit or bundle |
 | 4 | `perf` may not count here |
-| 5 | Another run kept the machine, or `--out` can't be replaced |
+| 5 | Another run kept the machine, or `--out` holds another bundle or files this command didn't make |
 
 <details>
 <summary>For an agent</summary>
