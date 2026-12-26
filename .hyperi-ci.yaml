@@ -45,6 +45,7 @@ build:
       enabled: false
 release:
   enabled: true
-  channel: alpha
+  channel: release
   destinations:
+    cargo: crates-io
     binaries: github-releases

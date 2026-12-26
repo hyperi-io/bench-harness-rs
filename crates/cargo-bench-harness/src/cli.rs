@@ -23,7 +23,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::ab::{self, Measure, Prebuilt, Report};
-use crate::block::FileName;
+use crate::block::{self, FileName};
 use crate::bundle::{self, Request, Tools, out};
 use crate::error::{Error, at};
 use crate::git::Git;
@@ -189,7 +189,7 @@ pub struct AbRun {
     /// A prebuilt pair's harness proof bench, without which its run is unconfirmed
     #[arg(long, value_name = "PATH", requires = "exe")]
     pub proof: Option<PathBuf>,
-    /// The directory the run is written in, under runs, else target/bench-harness/ab in the repo
+    /// The directory the run is written in, under runs, else target/bench-harness/ab in the project
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
     /// A prebuilt pair's bench target
@@ -449,6 +449,23 @@ impl Context {
             ))
         })
     }
+
+    /// The root of the cargo workspace holding the working directory. Where `repo` doesn't hold
+    /// that root, the nearest directory up in `repo` with a `Cargo.toml`, else `repo`.
+    fn project(&self, tools: &Tools, repo: &Path) -> Result<PathBuf, Error> {
+        let root = tools.cargo_in(&self.here, None).root(repo)?;
+        let nearest = || {
+            let mut up = self
+                .here
+                .ancestors()
+                .take_while(|dir| dir.starts_with(repo));
+            let found = up.find(|dir| dir.join("Cargo.toml").is_file());
+            found.unwrap_or(repo).to_path_buf()
+        };
+        Ok(root
+            .filter(|root| root.starts_with(repo))
+            .unwrap_or_else(nearest))
+    }
 }
 
 /// Runs the parsed command.
@@ -548,6 +565,12 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
     };
     if let (Some(exe), Some(against)) = (&args.exe, &args.against) {
         let given = |path: &Option<PathBuf>| path.as_deref().map(absolute).transpose();
+        let repo = cx.repo(&tools).unwrap_or_else(|_| cx.here.clone());
+        // A prebuilt pair is measured without cargo, so its block is the nearest one up to the top.
+        let up = cx.here.ancestors().take_while(|dir| dir.starts_with(&repo));
+        let block = block::load(&up.collect::<Vec<_>>())?;
+        let block = block.map(|(dir, block)| (dir.to_path_buf(), block));
+        let out = out_in(block.as_ref().map_or(&repo, |(dir, _)| dir))?;
         let pair = Prebuilt {
             exe: absolute(exe)?,
             against: absolute(against)?,
@@ -555,17 +578,18 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
             fixtures: given(&args.fixtures)?,
             proof: given(&args.proof)?,
             source: args.bench.clone(),
-            repo: cx.repo(&tools).unwrap_or_else(|_| cx.here.clone()),
+            block,
         };
-        let out = out_in(&pair.repo)?;
         let targets = pair.targets(work.path())?;
         let report = ab::measure(targets, &out, &how, &say, &cx.interrupt)?;
         return Ok(report_done(cx, &report));
     }
     let repo = cx.repo(&tools)?;
-    let out = out_in(&repo)?;
+    let project = cx.project(&tools, &repo)?;
+    let out = out_in(&project)?;
     let request = Request {
         repo: &repo,
+        project: &project,
         before: args.base.as_deref().unwrap_or("HEAD"),
         after: args.head.as_deref().unwrap_or(bundle::WORKTREE),
         out: &out,
@@ -653,6 +677,11 @@ fn micro_ab(cx: &Context, args: &MicroAb) -> Result<Done, Error> {
         Err(_) if !two_builds => cx.here.clone(),
         found => found?,
     };
+    // Nothing reads a prebuilt pair's project, so cargo isn't asked for one.
+    let project = match builds {
+        Builds::Prebuilt { .. } => repo.clone(),
+        _ => cx.project(&tools, &repo)?,
+    };
     let ask = micro::ab::Ask {
         example: args.example.clone(),
         package: args.package.clone(),
@@ -673,6 +702,7 @@ fn micro_ab(cx: &Context, args: &MicroAb) -> Result<Done, Error> {
         warmup: args.warmup,
         raw: args.raw,
         lock_wait: args.lock_wait,
+        project,
         repo,
     };
     let (report, record) = micro::ab::run(&tools, &ask, &|line| cx.say(line))?;
@@ -705,13 +735,15 @@ pub(crate) fn absolute(path: &Path) -> Result<PathBuf, Error> {
     Ok(clean)
 }
 
-/// `ab build`: the repo holding the working directory, built into `--out`.
+/// `ab build`: the project holding the working directory, built into `--out`.
 fn ab_build(cx: &Context, args: &AbBuild) -> Result<Done, Error> {
     let tools = cx.tools();
     let repo = cx.repo(&tools)?;
+    let project = cx.project(&tools, &repo)?;
     let out = absolute(&args.out)?;
     let request = Request {
         repo: &repo,
+        project: &project,
         before: &args.before,
         after: &args.after,
         out: &out,

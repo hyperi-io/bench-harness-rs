@@ -9,6 +9,7 @@
 //! The `bench:` block that says where a repo's rows come from.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Component, Path};
 
@@ -99,7 +100,7 @@ pub struct Block {
     /// The cargo profile every bench builds with.
     #[serde(default = "release")]
     pub profile: String,
-    /// The fixture directory, relative to the repo root.
+    /// The fixture directory, relative to the block's file.
     #[serde(default)]
     pub fixtures: String,
     /// The row id whose change checks for drift.
@@ -148,24 +149,29 @@ struct File {
     bench: Option<Block>,
 }
 
-/// The `bench:` block of the repo at `root`, `None` when neither file has one.
+/// The first `bench:` block in `dirs`, with the directory it's in, which its paths are relative to.
+/// `None` when no file there has one.
 ///
 /// # Errors
 ///
-/// A file isn't YAML, or its block has an unknown or missing key, a wrong type, another version, no
+/// A file is there and can't be read, a file isn't YAML, or its block has an unknown or missing key, a wrong type, another version, no
 /// source, or two sources of one name.
-pub fn load(root: &Path) -> Result<Option<Block>, String> {
-    for name in CONFIGS {
-        let Ok(text) = std::fs::read_to_string(root.join(name)) else {
-            continue;
+pub fn load<'a>(dirs: &[&'a Path]) -> Result<Option<(&'a Path, Block)>, String> {
+    let files = dirs.iter().flat_map(|dir| CONFIGS.map(|name| (*dir, name)));
+    for (dir, name) in files {
+        let path = dir.join(name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(why) if why.kind() == ErrorKind::NotFound => continue,
+            Err(why) => return Err(format!("{}: {why}", path.display())),
         };
-        let file: File =
-            serde_saphyr::from_str(&text).map_err(|why| format!("{name}: bench: {why}"))?;
+        let file: File = serde_saphyr::from_str(&text)
+            .map_err(|why| format!("{}: bench: {why}", path.display()))?;
         if let Some(block) = file.bench {
             return block
                 .check()
-                .map(Some)
-                .map_err(|why| format!("{name}: {why}"));
+                .map(|block| Some((dir, block)))
+                .map_err(|why| format!("{}: {why}", path.display()));
         }
     }
     Ok(None)
@@ -183,7 +189,7 @@ mod tests {
         for (name, text) in files {
             std::fs::write(dir.path().join(name), text).expect("a config");
         }
-        load(dir.path())
+        load(&[dir.path()]).map(|found| found.map(|(_, block)| block))
     }
 
     #[test]
@@ -309,29 +315,37 @@ mod tests {
                 "bench: {{version: 1, sources: [{{kind: gungraun, package: p, target: {target}}}]}}\n"
             )
         };
-        let (own, ci) = (named("own"), named("ci"));
-        let empty = "language: rust\nbench:\n";
-        for (files, want) in [
-            (vec![], None),
-            (vec![(".hyperi-ci.yaml", empty)], None),
-            (
-                vec![
-                    (".hyperi-ci.yaml", empty),
-                    ("bench-harness.yaml", own.as_str()),
-                ],
-                Some("own"),
-            ),
-            (
-                vec![
-                    (".hyperi-ci.yaml", ci.as_str()),
-                    ("bench-harness.yaml", own.as_str()),
-                ],
-                Some("ci"),
-            ),
+        let (own, ci, top) = (named("own"), named("ci"), named("top"));
+        let empty = (".hyperi-ci.yaml", "language: rust\nbench:\n");
+        let own = ("bench-harness.yaml", own.as_str());
+        let ci = (".hyperi-ci.yaml", ci.as_str());
+        let top = (".hyperi-ci.yaml", top.as_str());
+        let (near, far) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dirs = [near.path(), far.path()];
+        for (nearer, farther, want) in [
+            (vec![], vec![], None),
+            (vec![empty], vec![], None),
+            (vec![empty, own], vec![], Some("own")),
+            (vec![ci, own], vec![], Some("ci")),
+            (vec![], vec![top], Some("top")),
+            (vec![empty], vec![top], Some("top")),
+            (vec![own], vec![top], Some("own")),
         ] {
-            let block = loaded(&files).unwrap();
+            for (dir, files) in dirs.iter().zip([&nearer, &farther]) {
+                for name in CONFIGS {
+                    std::fs::remove_file(dir.join(name)).ok();
+                }
+                for (name, text) in files {
+                    std::fs::write(dir.join(name), text).expect("a config");
+                }
+            }
+            let block = load(&dirs).unwrap().map(|(_, block)| block);
             let name = block.as_ref().map(|block| block.sources[0].name());
-            assert_eq!(name, want, "{files:?}");
+            assert_eq!(name, want, "{nearer:?} {farther:?}");
         }
+        // Not UTF-8: it stops the load, though the directory after has a block.
+        std::fs::write(near.path().join(".hyperi-ci.yaml"), [0xff]).expect("a config");
+        let why = load(&dirs).expect_err("an unreadable config");
+        assert!(why.contains(".hyperi-ci.yaml"), "{why}");
     }
 }

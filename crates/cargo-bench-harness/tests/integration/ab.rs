@@ -19,8 +19,8 @@ use cargo_bench_harness::bundle::sums::write_sums;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Scratch, a_cpu, binary, command_block, gungraun_block, harness_commit, init_repo, json_of,
-    names, script, side_commit, succeeded, temporary, write,
+    Scratch, a_cpu, binary, command_block, commit, gungraun_block, harness_commit, init_repo,
+    json_of, names, package, script, side_commit, succeeded, temporary, write,
 };
 
 /// One stand-in arm: its id, key, one operation's count, the event counted, and extra inventory and
@@ -246,6 +246,170 @@ fn every_side_runs_from_paths_of_one_length() {
     assert_eq!(names(&tmp), Vec::<String>::new());
 }
 
+/// A project in a folder of its repository compares as one at the top does, from any directory in it,
+/// by `ab` or by a bundle, its lockfile its own and its `bench:` block and fixtures beside it, else
+/// at the top. A revision from before the folder was a project fails by name.
+#[test]
+fn a_project_compares_at_the_top_of_its_repository_or_below_it() {
+    let manifest = package("demo", "");
+    let block = command_block("echo > \"$BENCH_OUT/built\"")
+        .replace("[cat, rows]", "[sh, -c, 'cat \"$BENCH_FIXTURES/row\"']");
+    let row = |value: f64| {
+        let row = merged(result_row("W1/a"), &json!({"value": value}));
+        format!("BENCH_ROW {row}\n")
+    };
+    let how = ["--blocks", "1", "--no-host-check"];
+    for (project, block_in, from) in [
+        (".", ".", "src"),
+        ("tools/app", ".", "tools/app/src"),
+        ("tools/app", "tools/app", "tools/app/src"),
+        ("tools/app", "tools/app", "tools/app/member/src"),
+    ] {
+        let scratch = Scratch::new("ab-project");
+        let repo = init_repo(&scratch.join("repo"));
+        side_commit(&repo, "one", None);
+        let (root, beside) = (repo.join(project), repo.join(block_in));
+        if from.contains("member") {
+            let workspace = "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n";
+            let member = [("member/Cargo.toml", &*manifest), ("member/src/lib.rs", "")];
+            write(&root, &[("Cargo.toml", workspace)]);
+            write(&root, &member);
+        } else {
+            write(&root, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
+        }
+        // The top has a block of its own, which the project's wins over.
+        if block_in != "." {
+            let top = [(".hyperi-ci.yaml", &*block), ("fixtures/row", &*row(1.0))];
+            write(&repo, &top);
+        }
+        let own = [(".hyperi-ci.yaml", &*block), ("fixtures/row", &*row(5.0))];
+        commit(&beside, &own);
+        write(&beside, &[("fixtures/row", &*row(6.0))]);
+        // A linked TMPDIR: cargo names a workspace by its real path.
+        let (lock, linked) = (scratch.join("lock"), scratch.join("linked"));
+        std::os::unix::fs::symlink(temporary(&lock), &linked).unwrap();
+        let run = |args: &[&str]| {
+            let mut ran = binary(&repo.join(from), &lock, args);
+            ran.env("TMPDIR", &linked).output().unwrap()
+        };
+        let bundle = scratch.join("bundle");
+        let dir = bundle.to_str().unwrap();
+        succeeded(&run(&["ab", "build", "--before", "HEAD", "--out", dir]));
+        let built = succeeded(&run(&[&["ab", "run", dir][..], &how].concat()));
+        let direct = succeeded(&run(&[&["ab", "--base", "HEAD"][..], &how].concat()));
+        for report in [built, direct.clone()] {
+            let row = &report["rows"][0];
+            assert_eq!((&row["before"], &row["after"]), (&json!(5.0), &json!(6.0)));
+        }
+        let made = Path::new(direct["run_dir"].as_str().unwrap());
+        assert!(made.starts_with(root.canonicalize().unwrap().join("target")));
+        assert!(bundle.join("after/Cargo.lock").is_file(), "{from}");
+        if project != "." {
+            let gone = json_of(&run(&["ab", "--base", "HEAD~1"]))["message"].to_string();
+            assert!(gone.contains("has no tools/app/Cargo.toml"), "{gone}");
+        }
+    }
+}
+
+/// A folder that had no manifest of its own, or was a member of the workspace above it, stops every
+/// build of a revision by name, where cargo would build the package above or as that workspace says.
+#[test]
+fn a_revision_where_the_folder_was_no_project_of_its_own_fails_by_name() {
+    let manifest = package("demo", "");
+    let workspace = "[workspace]\nmembers = [\"tools/app\"]\nresolver = \"3\"\n";
+    let member = [
+        ("Cargo.toml", workspace),
+        ("tools/app/Cargo.toml", &*manifest),
+        ("tools/app/src/lib.rs", ""),
+    ];
+    // A lockfile left in the member, which cargo doesn't read.
+    let left = [&member[..], &[("tools/app/Cargo.lock", "version = 4\n")]].concat();
+    let in_workspace = "a member of a workspace above its folder";
+    for (then, want) in [
+        (vec![("tools/app/notes", "")], "has no tools/app/Cargo.toml"),
+        (member.to_vec(), in_workspace),
+        (left, in_workspace),
+    ] {
+        let scratch = Scratch::new("ab-then");
+        let repo = init_repo(&scratch.join("repo"));
+        let before = commit(&repo, &then);
+        fs::remove_file(repo.join("Cargo.toml")).ok();
+        let app = repo.join("tools/app");
+        write(&app, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
+        commit(&app, &[]);
+        let out = scratch.join("bundle");
+        let out = out.to_str().unwrap();
+        for args in [
+            &["ab", "build", "--before", &before, "--out", out][..],
+            &["ab", "--base", &before],
+            &["micro", "ab", "demo", "--base", &before],
+        ] {
+            let mut ran = binary(&app, &scratch.join("lock"), args);
+            let why = json_of(&ran.output().unwrap())["message"].to_string();
+            assert!(why.contains(want), "{args:?}: {why}");
+        }
+    }
+}
+
+/// Two projects of one folder name don't share a bundle, and a manifest cargo can't load stops a
+/// build rather than building the good project above it. A prebuilt pair needs no cargo there and
+/// reads the nearest block up to the top, and a manifest above the repository is never read.
+#[test]
+fn a_project_is_never_taken_for_another_in_its_repository() {
+    let manifest = package("demo", "");
+    let block = command_block("echo > \"$BENCH_OUT/built\"");
+    let scratch = Scratch::new("ab-two");
+    let repo = init_repo(&scratch.join("repo"));
+    let (one, two) = (repo.join("tools/app"), repo.join("libs/app"));
+    for app in [&one, &two] {
+        write(app, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
+        write(app, &[(".hyperi-ci.yaml", &block)]);
+    }
+    let top = [("Cargo.toml", &*manifest), ("src/lib.rs", "")];
+    write(&repo, &top);
+    commit(&repo, &[(".hyperi-ci.yaml", &block)]);
+    let lock = scratch.join("lock");
+    let out = scratch.join("bundle");
+    let build = ["ab", "build", "--before", "HEAD", "--out"];
+    let build = [&build[..], &[out.to_str().unwrap()]].concat();
+    for (app, more, code) in [
+        (&one, &[][..], 0),
+        (&two, &[], 5),
+        (&two, &["--force"], 0),
+        (&one, &[], 5),
+    ] {
+        let mut ran = binary(app, &lock, &[&build[..], more].concat());
+        let ran = ran.output().unwrap();
+        assert_eq!(ran.status.code(), Some(code), "{app:?} {more:?}");
+    }
+    let (mid, broken) = (repo.join("mid"), repo.join("mid/broken"));
+    write(&mid, &[(".hyperi-ci.yaml", &block), ("fixtures/row", "")]);
+    write(&broken, &[("Cargo.toml", "[package\n")]);
+    for args in [&build[..], &["ab", "--base", "HEAD"]] {
+        let ran = binary(&broken, &lock, args).output().unwrap();
+        assert_eq!(ran.status.code(), Some(1), "{args:?}");
+        let why = json_of(&ran)["message"].to_string();
+        assert!(why.contains("cargo locate-project failed"), "{why}");
+    }
+    let arms = [arm("W1/a", "instr::w1::a", 1000.0)];
+    let pair = Pair::new("ab-broken", &arms, &arms);
+    let mut ran = binary(&broken, &lock, &["ab", "--blocks", "1", "--no-host-check"]);
+    ran.arg("--exe").arg(&pair.base);
+    ran.arg("--against").arg(&pair.head);
+    ran.arg("--runner")
+        .arg(pair.scratch.join("runner/gungraun-runner"));
+    let report = succeeded(&ran.output().unwrap());
+    let made = Path::new(report["run_dir"].as_str().unwrap());
+    let own = mid.canonicalize().unwrap().join("target");
+    assert!(made.starts_with(own), "{}", made.display());
+    write(&scratch.join("above"), &[("Cargo.toml", "[package\n")]);
+    let plain = init_repo(&scratch.join("above/plain"));
+    commit(&plain, &[(".hyperi-ci.yaml", &block)]);
+    let out = scratch.join("plain-bundle");
+    let mut ran = binary(&plain, &lock, &["ab", "build", "--before", "HEAD"]);
+    succeeded(&ran.arg("--out").arg(out).output().unwrap());
+}
+
 /// What a bundle's manifests say built its sides differently is named on each judged row, with both
 /// values in a warning. A manifest that says nothing of what it resolves can't be read.
 #[test]
@@ -312,7 +476,7 @@ fn a_bundle_names_what_built_its_sides_differently() {
     assert_eq!(message, "after: no readable manifest.json");
 }
 
-/// A prebuilt pair, `--exe` the base and `--against` the head as `w_ab.py` takes them, reads
+/// A prebuilt pair, `--exe` the base and `--against` the head, reads
 /// before, after, after, before, judges each arm, records that the host check waited for nothing,
 /// and writes its run. Without a proof bench every row is unconfirmed.
 #[test]
@@ -558,15 +722,16 @@ fn a_bench_that_measured_something_else_stops_the_run() {
     assert_eq!(json_of(&refused)["error_type"], "permission");
 }
 
-/// The harness's own proof bench, built into a bundle and measured here pinned to one CPU.
+/// The harness's own proof bench, built into a bundle from a project in a folder of its repository
+/// and measured here pinned to one CPU.
 #[test]
 #[ignore = "builds the harness's proof bench from the local registry cache and counts it under \
             perf -- run: cargo nextest run -p cargo-bench-harness --run-ignored all \
             -E 'test(measures_the_harness_proof)'"]
 fn ab_measures_the_harness_proof_bench_from_a_bundle() {
     let scratch = Scratch::new("ab-proof-bench");
-    let repo = init_repo(&scratch.join("repo"));
-    harness_commit(&repo);
+    let project = init_repo(&scratch.join("repo")).join("below");
+    harness_commit(&project);
     let cpu = a_cpu().to_string();
     let args = [
         "ab",
@@ -582,7 +747,7 @@ fn ab_measures_the_harness_proof_bench_from_a_bundle() {
         "--filter",
         "*::plain::sum",
     ];
-    let ran = binary(&repo, &scratch.join("lock"), &args)
+    let ran = binary(&project, &scratch.join("lock"), &args)
         .arg("--out")
         .arg(scratch.join("ab"))
         .env("CARGO_NET_OFFLINE", "true")

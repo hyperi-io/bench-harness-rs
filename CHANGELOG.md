@@ -17,9 +17,3 @@ hand. Release notes also appear on the GitHub Releases page, one per tag.
 * **ci:** build bench-report without the CPU floor ([1a5b2c2](https://github.com/hyperi-io/bench-harness-rs/commit/1a5b2c2a2f1b4fb5aa6f6bf398d3521d7a0788c5))
 * **docs:** give the README a short opening ([0323709](https://github.com/hyperi-io/bench-harness-rs/commit/032370920910e4a8b3100b84bccd6a64eac4dea6))
 * **report:** add Markdown and HTML bench reports ([ae9001d](https://github.com/hyperi-io/bench-harness-rs/commit/ae9001d8d898c4831ba697e2e6f2ecf3556c0035))
-
-# Changelog
-
-## Unreleased
-
-- Started as Derek's own Gungraun-based bench harness, was made generic across HyperI's Rust projects, and is now generic for any Rust project.

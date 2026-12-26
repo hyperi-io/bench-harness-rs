@@ -167,6 +167,20 @@ impl Cargo<'_> {
         }
     }
 
+    /// The root of the workspace `dir` is in, `None` with no `Cargo.toml` from there up to `top`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cargo::run`].
+    pub fn root(&self, top: &Path) -> Result<Option<PathBuf>, Error> {
+        let mut above = self.dir.ancestors().take_while(|dir| dir.starts_with(top));
+        if !above.any(|dir| dir.join("Cargo.toml").is_file()) {
+            return Ok(None);
+        }
+        let manifest = self.run(&["locate-project", "--workspace", "--message-format", "plain"])?;
+        Ok(Path::new(manifest.trim_end()).parent().map(PathBuf::from))
+    }
+
     /// Runs a cargo build and returns the executable it made for the `kind` of target named `name`. A
     /// bench's package may build a binary of the same name beside it.
     fn build(&self, args: &[&str], kind: &TargetKind, name: &str) -> Result<PathBuf, Error> {

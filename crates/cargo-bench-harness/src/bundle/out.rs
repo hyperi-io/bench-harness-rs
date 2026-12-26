@@ -61,9 +61,11 @@ pub fn check(out: &Path) -> Result<(), Error> {
 /// where.
 pub fn swap(whole: &Path, out: &Path) -> Result<(), Error> {
     check(out)?;
-    // A rename takes the place of an empty directory, never of one that holds something.
+    // A rename takes the place of an empty directory, never of one that holds something, which XFS
+    // calls EEXIST and other file systems ENOTEMPTY.
+    let full = [ErrorKind::DirectoryNotEmpty, ErrorKind::AlreadyExists];
     match fs::rename(whole, out) {
-        Err(why) if why.kind() == ErrorKind::DirectoryNotEmpty => {}
+        Err(why) if full.contains(&why.kind()) => {}
         done => return done.map_err(at(out)),
     }
     let aside = work::beside(out)?;

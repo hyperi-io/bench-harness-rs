@@ -8,6 +8,7 @@
 
 [package]
 name = "cargo-bench-harness"
+description = "Benchmarks your change against any commit on the same CPUs and gives a verdict on each comparison."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,11 +17,12 @@ license.workspace = true
 readme = "../../README.md"
 keywords = ["benchmark", "instructions", "gungraun", "perf", "cargo"]
 categories = ["development-tools::profiling", "development-tools::cargo-plugins"]
-publish = false
+publish = ["crates-io"]
+exclude = ["tests/"]
 
 # A package of its own, so the command's dependencies stay out of every bench's dev graph.
 [dependencies]
-bench-harness = { path = "../bench-harness" }
+bench-harness = { workspace = true }
 cargo_metadata = { workspace = true }
 clap = { workspace = true }
 jiff = { workspace = true }

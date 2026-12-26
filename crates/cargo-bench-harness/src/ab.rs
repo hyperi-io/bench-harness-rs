@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::block::{self, Block, FileName, Source};
+use crate::block::{Block, FileName, Source};
 use crate::bundle::open::{self, Target, place};
 use crate::bundle::{FLOOR_SIDES, Manifest, RECHECK_SIDES, SIDES, name_of};
 use crate::error::Error;
@@ -247,20 +247,20 @@ pub fn run_bundle(
 /// A prebuilt pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prebuilt {
-    /// The base's bench executable, `--exe` as `w_ab.py` and `bench_optimised.py` take it.
+    /// The base's bench executable, given as `--exe`.
     pub exe: PathBuf,
     /// The head's, measured against the base.
     pub against: PathBuf,
     /// The gungraun-runner both run under, else one on PATH.
     pub runner: Option<PathBuf>,
-    /// The fixtures, else the repo's `bench:` block's.
+    /// The fixtures, else the `bench:` block's.
     pub fixtures: Option<PathBuf>,
     /// The harness's proof bench, else the run is unconfirmed.
     pub proof: Option<PathBuf>,
     /// The bench target's name, the source its rows come from.
     pub source: FileName,
-    /// The repo the pair was built from, whose `bench:` block it reads.
-    pub repo: PathBuf,
+    /// The `bench:` block the pair reads, and the directory holding it.
+    pub block: Option<(PathBuf, Block)>,
 }
 
 impl Prebuilt {
@@ -268,7 +268,7 @@ impl Prebuilt {
     ///
     /// # Errors
     ///
-    /// No runner, a `bench:` block that doesn't parse, or a file that can't be copied.
+    /// No runner, a source name that isn't a package's, or a file that can't be copied.
     pub fn targets(&self, work: &Path) -> Result<Vec<Target>, Error> {
         let on_path = || {
             std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -280,18 +280,16 @@ impl Prebuilt {
             .clone()
             .or_else(on_path)
             .ok_or_else(|| format!("no {RUNNER}: pass --runner or put one on PATH"))?;
-        let own = block::load(&self.repo)?;
-        let from_block = |own: &Block| self.repo.join(&own.fixtures);
+        let own = self.block.as_ref();
         let fixtures = self.fixtures.clone().or_else(|| {
-            own.as_ref()
-                .filter(|own| !own.fixtures.is_empty())
-                .map(from_block)
+            own.filter(|(_, own)| !own.fixtures.is_empty())
+                .map(|(root, own)| root.join(&own.fixtures))
         });
         let block = Block {
             version: 1,
             profile: String::new(),
             fixtures: String::new(),
-            control_arm: own.map_or_default(|own| own.control_arm),
+            control_arm: own.map_or_default(|(_, own)| own.control_arm.clone()),
             sources: vec![Source::Gungraun {
                 name: None,
                 package: Name::try_from(self.source.to_string()).map_err(str::to_owned)?,

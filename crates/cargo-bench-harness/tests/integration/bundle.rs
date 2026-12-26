@@ -37,6 +37,7 @@ const fn request<'a>(
 ) -> Request<'a> {
     Request {
         repo,
+        project: repo,
         before,
         after,
         out,
@@ -319,13 +320,10 @@ fn each_side_saves_the_lockfile_it_built_from() {
 fn a_lockfile_cargo_cannot_generate_fails_the_build() {
     let scratch = Scratch::new("no-lockfile");
     let repo = init_repo(&scratch.join("repo"));
-    write(
-        &repo,
-        &[
-            ("Cargo.toml", "[package\nname = 'demo'\n"),
-            ("src/lib.rs", ""),
-        ],
-    );
+    // It parses, so cargo locates the workspace, and its one dependency is missing.
+    let manifest =
+        "[package]\nname = 'demo'\nversion = '0.1.0'\n[dependencies]\ngone = { path = 'gone' }\n";
+    write(&repo, &[("Cargo.toml", manifest), ("src/lib.rs", "")]);
     let rev = side_commit(&repo, "one", Some(&command_block(MARKER_BUILD)));
     let tools = tools(None, &scratch.join("h"));
     let got = build(&tools, &request(&repo, &rev, &rev, &scratch.join("bundle")));
@@ -652,4 +650,20 @@ fn a_bundle_opens_whole_or_not_at_all() {
         let why = open::open(bundle, &scratch.join("work")).unwrap_err();
         assert_eq!(why.to_string(), want);
     }
+}
+
+/// A bundle builds the proof bench out of the harness package, so the published one has to hold it.
+#[test]
+fn the_published_harness_holds_its_proof_bench() {
+    let out = Command::new(env!("CARGO"))
+        .args(["package", "--list", "--allow-dirty", "-p", "bench-harness"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo");
+    let files = String::from_utf8_lossy(&out.stdout);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        files.lines().any(|file| file == "benches/proof.rs"),
+        "{files}{why}"
+    );
 }

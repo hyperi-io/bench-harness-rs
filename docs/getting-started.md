@@ -7,7 +7,7 @@ You'll write a small function, make it cheaper, and have `cargo bench-harness` t
 You need Linux, git, `perf`, a machine with two CPU cores, and Rust no older than the `rust-version` in [Cargo.toml](../Cargo.toml).
 
 ```sh
-cargo install --locked --git https://github.com/hyperi-io/bench-harness-rs cargo-bench-harness
+cargo install --locked cargo-bench-harness
 perf stat -e instructions:u true
 ```
 
@@ -24,6 +24,8 @@ perf stat -e instructions:u true
 </details>
 
 ## 2. Write the function and a way to run it
+
+Start outside any git repository so that `cargo new` makes one for the crate. Steps 2 to 4 and 6 need it.
 
 ```sh
 cargo new --lib fields
@@ -118,7 +120,7 @@ Output is JSON when stdout isn't a terminal, and `-o text` prints the table. Exi
 Step 3 counts the work whether or not the answer is right. A bench on the `bench-harness` crate checks the answer on every run.
 
 ```sh
-cargo add --dev --git https://github.com/hyperi-io/bench-harness-rs bench-harness
+cargo add --dev bench-harness
 mkdir benches
 ```
 
@@ -269,7 +271,7 @@ The exit code says whether the run worked, and never whether your change was goo
 | 2 | The arguments are wrong |
 | 3 | There's no such commit or bundle |
 | 4 | `perf` may not count here |
-| 5 | Another run kept the machine, or `--out` isn't a bundle |
+| 5 | Another run kept the machine, or `--out` holds another bundle or files this command didn't make |
 
 <details>
 <summary>For an agent</summary>

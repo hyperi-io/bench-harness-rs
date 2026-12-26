@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::common::{
-    Scratch, a_cpu, binary, commit, fake_cargo, init_repo, json_of, names, path_with, script,
-    succeeded, take, temporary, write,
+    Scratch, a_cpu, binary, commit, fake_cargo, init_repo, json_of, names, package, path_with,
+    script, succeeded, take, temporary, write,
 };
 
 /// `bench_optimised.py`'s answers on its own inputs, made by running its `counts`, `iterations` and
@@ -445,6 +445,41 @@ fn micro_ab_judges_only_arms_with_a_cost_in_both_builds() {
         assert_eq!(ended.status.code(), Some(1), "{name}");
         let message = json_of(&ended)["message"].to_string();
         assert!(message.contains(want), "{name}: {message}");
+    }
+}
+
+/// The real `cargo` builds a project in a folder of its repository there, in both trees, with the
+/// crate beside it, from any directory in it, as it builds one at the top.
+#[test]
+fn micro_ab_builds_a_project_at_the_top_of_its_repository_or_below_it() {
+    let example = "fn main() {\n    match std::env::args().nth(1).as_deref() {\n        \
+                   Some(\"list\") => println!(\"fast\"),\n        \
+                   Some(\"--slope\") => println!(\"{} 1000\", cost::COST),\n        _ => {}\n    }\n}\n";
+    let cost = |count: u64| format!("pub const COST: u64 = {count};\n");
+    for (project, beside) in [(".", "cost"), ("tools/app", "../cost")] {
+        let bench = Bench::new("micro-ab-project");
+        let root = init_repo(&bench.scratch.join("repo")).join(project);
+        let needs = format!("[dependencies]\ncost = {{ path = \"{beside}\" }}\n");
+        let lib = format!("{beside}/src/lib.rs");
+        let files = [
+            ("Cargo.toml", package("demo", &needs)),
+            ("src/lib.rs", String::new()),
+            ("examples/instr_demo.rs", example.to_owned()),
+            (&*format!("{beside}/Cargo.toml"), package("cost", "")),
+            (&*lib, cost(10)),
+        ];
+        let files = files.each_ref().map(|(path, text)| (*path, &**text));
+        commit(&root, &files);
+        write(&root, &[(&*lib, &*cost(12))]);
+        let run = |how: &[&str]| {
+            let args = ["ab", "instr_demo", "--n", "1000", "--repeats", "1", "--pin"];
+            let args = [&args[..], &[&*bench.pin], how].concat();
+            succeeded(&bench.run(&root.join("src"), &args, &[]))
+        };
+        let compared = run(&["--base", "HEAD"]);
+        assert_eq!(compared["arms"][0]["compare"]["median"], 20.0, "{project}");
+        let tree = run(&["--raw"]);
+        assert_eq!(tree["arms"][0]["builds"]["A"]["reads"], json!([12.0]));
     }
 }
 

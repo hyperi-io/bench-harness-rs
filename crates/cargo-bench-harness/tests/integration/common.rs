@@ -189,6 +189,11 @@ pub fn harness_commit(repo: &Path) -> String {
     )
 }
 
+/// A package's manifest, `rest` after its header.
+pub fn package(name: &str, rest: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}")
+}
+
 /// Writes an executable shell script.
 pub fn script(path: &Path, body: &str) -> PathBuf {
     fs::create_dir_all(path.parent().expect("a parent")).expect("make the parent");

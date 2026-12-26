@@ -34,8 +34,7 @@ const SIDE_WIDTH: usize = RECHECK_SIDES[0].len();
 /// `work`, and returns that directory. Every side's has a path of one length.
 ///
 /// The counted process has the paths it runs from on its stack and its heap, so a path one byte
-/// longer moves its later allocations. One build read up to 2.2% apart as `before` and as `after`,
-/// and the same under two names of one length.
+/// longer moves its later allocations and its count.
 pub(crate) fn place(work: &Path, side: &str, files: &[(&Path, &str)]) -> Result<PathBuf, Error> {
     let root = work.join("sides").join(format!("{side:-<SIDE_WIDTH$}"));
     let fixtures = root.join("fixtures");
@@ -187,7 +186,7 @@ pub fn open(dir: &Path, work: &Path) -> Result<Vec<Target>, Error> {
     held.into_iter()
         .map(|(side, manifest)| {
             let root = place(work, side, &[(&dir.join(side), "")])?;
-            let block = block::load(&root)
+            let (_, block) = block::load(&[&root])
                 .and_then(|found| found.ok_or_else(|| "no bench: block".to_owned()))
                 .map_err(|why| Error::Failed(why).context(side))?;
             Ok(Target {
