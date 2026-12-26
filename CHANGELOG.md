@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.2.1](https://github.com/hyperi-io/bench-harness-rs/compare/v0.2.0...v0.2.1) (2026-12-26)
+
+### Bug Fixes
+
+* publish both crates to crates.io ([fb860dd](https://github.com/hyperi-io/bench-harness-rs/commit/fb860dd6e246878fa6353c171835ca80f1179062))
+
 ## [0.2.0](https://github.com/hyperi-io/bench-harness-rs/compare/v0.1.0...v0.2.0) (2026-12-22)
 
 ### Features
