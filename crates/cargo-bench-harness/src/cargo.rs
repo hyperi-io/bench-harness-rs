@@ -167,13 +167,13 @@ impl Cargo<'_> {
         }
     }
 
-    /// The root of the workspace `dir` is in, `None` with no `Cargo.toml` there or above it.
+    /// The root of the workspace `dir` is in, `None` with no `Cargo.toml` from there up to `top`.
     ///
     /// # Errors
     ///
     /// As [`Cargo::run`].
-    pub fn root(&self) -> Result<Option<PathBuf>, Error> {
-        let mut above = self.dir.ancestors();
+    pub fn root(&self, top: &Path) -> Result<Option<PathBuf>, Error> {
+        let mut above = self.dir.ancestors().take_while(|dir| dir.starts_with(top));
         if !above.any(|dir| dir.join("Cargo.toml").is_file()) {
             return Ok(None);
         }

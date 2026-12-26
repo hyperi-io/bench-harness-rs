@@ -177,12 +177,23 @@ mod tests {
         }
     }
 
+    /// Removes its directory however the test ends.
+    struct Removed(PathBuf);
+
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            // A panic here would hide the failed assertion that is unwinding.
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn a_saved_executable_reads_its_bundle_or_stops() {
         let dir = std::env::temp_dir().join(format!("bench-harness-saved-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temp dir");
         // The copy reads its own path resolved, under a linked TMPDIR too.
         let dir = std::fs::canonicalize(dir).expect("its real path");
+        let _removed = Removed(dir.clone());
         let exe = dir.join("saved");
         std::fs::copy(std::env::current_exe().expect("this executable"), &exe).expect("a copy");
         let resolve = || {
@@ -205,7 +216,6 @@ mod tests {
         let bundled = resolve();
         let want = format!("RESOLVED Ok({:?})", dir.join("corpus"));
         assert!(bundled.contains(&want), "{bundled}");
-        std::fs::remove_dir_all(&dir).expect("the temp dir goes");
     }
 
     #[test]

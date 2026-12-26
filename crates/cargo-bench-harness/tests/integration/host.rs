@@ -80,22 +80,23 @@ fn a_second_run_on_a_held_host_exits_5() {
     let lock = scratch.join("bench-harness.lock");
     let any_load = ["--load-ceiling", "1000", "--warm"];
     let check = |more: &[&str]| host_check(&lock, &[&any_load, more].concat());
-    // Held until it is signalled, however late the second run starts.
-    let mut first = check(&["30s"]).spawn().unwrap();
+    // The warm-up outlasts the test, so the lock is held until the signal.
+    let mut first = check(&["1h"]).spawn().unwrap();
     // The warm-up starts under the lock, so its line means the first run holds it.
     let mut stderr = BufReader::new(first.stderr.take().unwrap());
     let mut said = String::new();
     stderr.read_line(&mut said).unwrap();
-    assert!(said.contains("warming CPUs"), "{said}");
     let second = check(&["0", "--lock-wait", "1s"]).output().unwrap();
+    // Signalled before any assertion, so a failed one leaves nothing warming.
+    first.stderr = Some(stderr.into_inner());
+    interrupt(first);
+    assert!(said.contains("warming CPUs"), "{said}");
     assert_eq!(second.status.code(), Some(5));
     let failure = json_of(&second);
     assert_eq!(
         (&failure["error_type"], &failure["retryable"]),
         (&Value::from("conflict"), &Value::from(true))
     );
-    first.stderr = Some(stderr.into_inner());
-    interrupt(first);
     let record = succeeded(&check(&["3s", "--lock-wait", "0"]).output().unwrap());
     let check_made = &record["host_check"];
     assert_eq!(check_made["cpus"], json!([a_cpu()]));

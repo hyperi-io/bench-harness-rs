@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::block::{self, Block, FileName, Source};
+use crate::block::{Block, FileName, Source};
 use crate::bundle::open::{self, Target, place};
 use crate::bundle::{FLOOR_SIDES, Manifest, RECHECK_SIDES, SIDES, name_of};
 use crate::error::Error;
@@ -259,10 +259,8 @@ pub struct Prebuilt {
     pub proof: Option<PathBuf>,
     /// The bench target's name, the source its rows come from.
     pub source: FileName,
-    /// The repo the pair was built from.
-    pub repo: PathBuf,
-    /// The root of the cargo project in it, whose `bench:` block it reads.
-    pub project: PathBuf,
+    /// The `bench:` block the pair reads, and the directory holding it.
+    pub block: Option<(PathBuf, Block)>,
 }
 
 impl Prebuilt {
@@ -282,17 +280,16 @@ impl Prebuilt {
             .clone()
             .or_else(on_path)
             .ok_or_else(|| format!("no {RUNNER}: pass --runner or put one on PATH"))?;
-        let own = block::load(&[&self.project, &self.repo])?;
+        let own = self.block.as_ref();
         let fixtures = self.fixtures.clone().or_else(|| {
-            own.as_ref()
-                .filter(|(_, own)| !own.fixtures.is_empty())
+            own.filter(|(_, own)| !own.fixtures.is_empty())
                 .map(|(root, own)| root.join(&own.fixtures))
         });
         let block = Block {
             version: 1,
             profile: String::new(),
             fixtures: String::new(),
-            control_arm: own.map_or_default(|(_, own)| own.control_arm),
+            control_arm: own.map_or_default(|(_, own)| own.control_arm.clone()),
             sources: vec![Source::Gungraun {
                 name: None,
                 package: Name::try_from(self.source.to_string()).map_err(str::to_owned)?,

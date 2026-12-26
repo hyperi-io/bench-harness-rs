@@ -25,7 +25,7 @@ perf stat -e instructions:u true
 
 ## 2. Write the function and a way to run it
 
-Start outside any git repository, so `cargo new` makes one for the crate. The last step needs that repository.
+Start outside any git repository so that `cargo new` makes one for the crate. Steps 2 to 4 and 6 need it.
 
 ```sh
 cargo new --lib fields
@@ -271,7 +271,7 @@ The exit code says whether the run worked, and never whether your change was goo
 | 2 | The arguments are wrong |
 | 3 | There's no such commit or bundle |
 | 4 | `perf` may not count here |
-| 5 | Another run kept the machine, or `--out` isn't a bundle |
+| 5 | Another run kept the machine, or `--out` can't be replaced |
 
 <details>
 <summary>For an agent</summary>

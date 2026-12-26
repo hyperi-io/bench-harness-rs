@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use super::perf_stat::{Counter, Measure, SIDE_EVENTS};
 use super::{arms, chosen_arms, plan};
 use crate::bundle::sums::copy;
-use crate::bundle::{SRC, Tools};
+use crate::bundle::{SRC, Tools, checkout};
 use crate::cargo::Cargo;
 use crate::error::{Error, at as io_at};
 use crate::git::Git;
@@ -264,7 +264,7 @@ fn build(tools: &Tools, ask: &Ask, work: &Path, progress: &dyn Fn(&str)) -> Resu
             fs::rename(&src, aside(&src, 0)).map_err(io_at(&src))?;
         }
         progress(&format!("building {} at {commit} as {name}", ask.example));
-        let project = git.extract(commit, &src)?;
+        let project = checkout(tools, &git, commit, &src)?;
         let cargo = tools.cargo_in(&project, Some(&target));
         exes.push(build_with(cargo, ask, work.join(name))?);
     }

@@ -792,20 +792,29 @@ mod tests {
         }
         assert_eq!(sys::pmu_config_bits(Some(4)), 4 << 32);
         assert_eq!(sys::pmu_config_bits(None), 0);
-        let tids: Vec<u32> = tasks().keys().copied().collect();
+        // This thread alone, as another test's thread may exit before its counter opens.
+        let tid = sys::current_tid();
         let work = || {
             black_box((0..100_000_u64).fold(0, |acc, x| black_box(acc ^ x)));
         };
-        match sys::count_instructions(&tids, sys::current_tid(), pmu_bits(), work) {
+        // A busy PMU runs a counter part of the time, so only one that does so every time fails.
+        let counted = (0..5)
+            .map(|_| sys::count_instructions(&[tid], tid, pmu_bits(), work))
+            .find(|counted| {
+                !matches!(counted, Err(why) if why.to_string().ends_with("its count is partial"))
+            })
+            .expect("a whole count in five tries");
+        match counted {
             Ok(count) => assert!(
                 count >= 100_000,
                 "{count} instructions for 100,000 iterations"
             ),
             Err(why) => {
                 use std::io::ErrorKind::{NotFound, PermissionDenied, Unsupported};
-                // No leave to count, no counter, or one that ran part of the time.
+                // No leave to count, or no counter. ENODEV has no ErrorKind of its own.
+                let no_device = std::io::Error::from_raw_os_error(19).to_string();
                 let host = matches!(why.kind(), PermissionDenied | NotFound | Unsupported)
-                    || why.to_string().ends_with("its count is partial");
+                    || why.to_string().ends_with(&no_device);
                 assert!(host, "{why}");
                 eprintln!("no warm count on this host: {why}");
             }

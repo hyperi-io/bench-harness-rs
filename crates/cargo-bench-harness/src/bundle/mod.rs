@@ -217,21 +217,30 @@ fn identity(repo: &Path, project: &Path) -> String {
     named.unwrap_or(project).display().to_string()
 }
 
+/// [`Git::extract`], where the project must be the root of its own workspace, as it is where the run
+/// was asked for: a member builds with the workspace's profile and lockfile.
+///
+/// # Errors
+///
+/// As [`Git::extract`], or the project was a member of a workspace above its folder at `commit`.
+pub fn checkout(tools: &Tools, git: &Git<'_>, commit: &str, dest: &Path) -> Result<PathBuf, Error> {
+    let project = git.extract(commit, dest)?;
+    let real = fs::canonicalize(&project).map_err(at(&project))?;
+    match tools.cargo_in(&project, None).root(dest)? {
+        Some(root) if root != real => Err(Error::Failed(format!(
+            "at {commit} the project was a member of a workspace above its folder"
+        ))),
+        _ => Ok(project),
+    }
+}
+
 /// The lockfile cargo generates for the revision at `commit`, which commits none, from its tree in
 /// a new directory `tree`.
 fn generate_lock(tools: &Tools, git: &Git<'_>, commit: &str, tree: &Path) -> Result<String, Error> {
     let generate = || -> Result<String, Error> {
-        let project = git.extract(commit, tree)?;
+        let project = checkout(tools, git, commit, tree)?;
         tools.cargo_in(&project, None).run(&["generate-lockfile"])?;
-        let lock = project.join(LOCK);
-        // cargo puts a member's lockfile in the workspace above it.
-        if !lock.is_file() {
-            return Err(Error::Failed(format!(
-                "the project was then a member of a workspace above its folder, and has no {LOCK} \
-                 of its own"
-            )));
-        }
-        fs::read_to_string(&lock).map_err(at(&lock))
+        fs::read_to_string(project.join(LOCK)).map_err(at(&project))
     };
     generate().map_err(|why| why.context(&format!("{commit} commits no {LOCK}")))
 }
@@ -351,7 +360,7 @@ fn build_side(
         fs::remove_dir_all(old).map_err(at(old))?;
     }
     let git = Git::new(&tools.git, request.repo, request.project);
-    let project = git.extract(&side.commit, &tree)?;
+    let project = checkout(tools, &git, &side.commit, &tree)?;
     let cargo = tools.cargo_in(&project, Some(&target));
     let (root, block) = block::load(&[&project, &tree])?
         .ok_or_else(|| "the revision has no bench: block".to_owned())

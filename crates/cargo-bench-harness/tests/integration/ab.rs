@@ -285,9 +285,12 @@ fn a_project_compares_at_the_top_of_its_repository_or_below_it() {
         let own = [(".hyperi-ci.yaml", &*block), ("fixtures/row", &*row(5.0))];
         commit(&beside, &own);
         write(&beside, &[("fixtures/row", &*row(6.0))]);
+        // A linked TMPDIR: cargo names a workspace by its real path.
+        let (lock, linked) = (scratch.join("lock"), scratch.join("linked"));
+        std::os::unix::fs::symlink(temporary(&lock), &linked).unwrap();
         let run = |args: &[&str]| {
-            let mut ran = binary(&repo.join(from), &scratch.join("lock"), args);
-            ran.output().unwrap()
+            let mut ran = binary(&repo.join(from), &lock, args);
+            ran.env("TMPDIR", &linked).output().unwrap()
         };
         let bundle = scratch.join("bundle");
         let dir = bundle.to_str().unwrap();
@@ -308,22 +311,24 @@ fn a_project_compares_at_the_top_of_its_repository_or_below_it() {
     }
 }
 
-/// A folder that had no manifest of its own, or was a member of the workspace above it, stops the
-/// build by name, where cargo would build the package above or keep its lockfile there.
+/// A folder that had no manifest of its own, or was a member of the workspace above it, stops every
+/// build of a revision by name, where cargo would build the package above or as that workspace says.
 #[test]
 fn a_revision_where_the_folder_was_no_project_of_its_own_fails_by_name() {
     let manifest = package("demo", "");
     let workspace = "[workspace]\nmembers = [\"tools/app\"]\nresolver = \"3\"\n";
+    let member = [
+        ("Cargo.toml", workspace),
+        ("tools/app/Cargo.toml", &*manifest),
+        ("tools/app/src/lib.rs", ""),
+    ];
+    // A lockfile left in the member, which cargo doesn't read.
+    let left = [&member[..], &[("tools/app/Cargo.lock", "version = 4\n")]].concat();
+    let in_workspace = "a member of a workspace above its folder";
     for (then, want) in [
         (vec![("tools/app/notes", "")], "has no tools/app/Cargo.toml"),
-        (
-            vec![
-                ("Cargo.toml", workspace),
-                ("tools/app/Cargo.toml", &*manifest),
-                ("tools/app/src/lib.rs", ""),
-            ],
-            "a member of a workspace above its folder",
-        ),
+        (member.to_vec(), in_workspace),
+        (left, in_workspace),
     ] {
         let scratch = Scratch::new("ab-then");
         let repo = init_repo(&scratch.join("repo"));
@@ -334,16 +339,21 @@ fn a_revision_where_the_folder_was_no_project_of_its_own_fails_by_name() {
         commit(&app, &[]);
         let out = scratch.join("bundle");
         let out = out.to_str().unwrap();
-        let args = ["ab", "build", "--before", &before, "--out", out];
-        let mut ran = binary(&app, &scratch.join("lock"), &args);
-        let why = json_of(&ran.output().unwrap())["message"].to_string();
-        assert!(why.contains(want), "{why}");
+        for args in [
+            &["ab", "build", "--before", &before, "--out", out][..],
+            &["ab", "--base", &before],
+            &["micro", "ab", "demo", "--base", &before],
+        ] {
+            let mut ran = binary(&app, &scratch.join("lock"), args);
+            let why = json_of(&ran.output().unwrap())["message"].to_string();
+            assert!(why.contains(want), "{args:?}: {why}");
+        }
     }
 }
 
 /// Two projects of one folder name don't share a bundle, and a manifest cargo can't load stops a
-/// build rather than building the good project above it. A prebuilt pair goes on there, on the
-/// nearest directory with a manifest.
+/// build rather than building the good project above it. A prebuilt pair needs no cargo there and
+/// reads the nearest block up to the top, and a manifest above the repository is never read.
 #[test]
 fn a_project_is_never_taken_for_another_in_its_repository() {
     let manifest = package("demo", "");
@@ -355,11 +365,7 @@ fn a_project_is_never_taken_for_another_in_its_repository() {
         write(app, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
         write(app, &[(".hyperi-ci.yaml", &block)]);
     }
-    let top = [
-        ("Cargo.toml", &*manifest),
-        ("src/lib.rs", ""),
-        ("fixtures/row", ""),
-    ];
+    let top = [("Cargo.toml", &*manifest), ("src/lib.rs", "")];
     write(&repo, &top);
     commit(&repo, &[(".hyperi-ci.yaml", &block)]);
     let lock = scratch.join("lock");
@@ -376,7 +382,8 @@ fn a_project_is_never_taken_for_another_in_its_repository() {
         let ran = ran.output().unwrap();
         assert_eq!(ran.status.code(), Some(code), "{app:?} {more:?}");
     }
-    let broken = repo.join("broken");
+    let (mid, broken) = (repo.join("mid"), repo.join("mid/broken"));
+    write(&mid, &[(".hyperi-ci.yaml", &block), ("fixtures/row", "")]);
     write(&broken, &[("Cargo.toml", "[package\n")]);
     for args in [&build[..], &["ab", "--base", "HEAD"]] {
         let ran = binary(&broken, &lock, args).output().unwrap();
@@ -393,8 +400,14 @@ fn a_project_is_never_taken_for_another_in_its_repository() {
         .arg(pair.scratch.join("runner/gungraun-runner"));
     let report = succeeded(&ran.output().unwrap());
     let made = Path::new(report["run_dir"].as_str().unwrap());
-    let own = broken.canonicalize().unwrap().join("target");
+    let own = mid.canonicalize().unwrap().join("target");
     assert!(made.starts_with(own), "{}", made.display());
+    write(&scratch.join("above"), &[("Cargo.toml", "[package\n")]);
+    let plain = init_repo(&scratch.join("above/plain"));
+    commit(&plain, &[(".hyperi-ci.yaml", &block)]);
+    let out = scratch.join("plain-bundle");
+    let mut ran = binary(&plain, &lock, &["ab", "build", "--before", "HEAD"]);
+    succeeded(&ran.arg("--out").arg(out).output().unwrap());
 }
 
 /// What a bundle's manifests say built its sides differently is named on each judged row, with both

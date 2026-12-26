@@ -23,7 +23,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::ab::{self, Measure, Prebuilt, Report};
-use crate::block::FileName;
+use crate::block::{self, FileName};
 use crate::bundle::{self, Request, Tools, out};
 use crate::error::{Error, at};
 use crate::git::Git;
@@ -450,23 +450,21 @@ impl Context {
         })
     }
 
-    /// The root of the cargo workspace holding the working directory, [`Context::package`] where
-    /// there's none in `repo`.
+    /// The root of the cargo workspace holding the working directory. Where `repo` doesn't hold
+    /// that root, the nearest directory up in `repo` with a `Cargo.toml`, else `repo`.
     fn project(&self, tools: &Tools, repo: &Path) -> Result<PathBuf, Error> {
-        let root = tools.cargo_in(&self.here, None).root()?;
+        let root = tools.cargo_in(&self.here, None).root(repo)?;
+        let nearest = || {
+            let mut up = self
+                .here
+                .ancestors()
+                .take_while(|dir| dir.starts_with(repo));
+            let found = up.find(|dir| dir.join("Cargo.toml").is_file());
+            found.unwrap_or(repo).to_path_buf()
+        };
         Ok(root
             .filter(|root| root.starts_with(repo))
-            .unwrap_or_else(|| self.package(repo)))
-    }
-
-    /// The nearest directory up in `repo` with a `Cargo.toml`, else `repo`.
-    fn package(&self, repo: &Path) -> PathBuf {
-        let mut up = self
-            .here
-            .ancestors()
-            .take_while(|dir| dir.starts_with(repo));
-        let found = up.find(|dir| dir.join("Cargo.toml").is_file());
-        found.unwrap_or(repo).to_path_buf()
+            .unwrap_or_else(nearest))
     }
 }
 
@@ -568,11 +566,11 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
     if let (Some(exe), Some(against)) = (&args.exe, &args.against) {
         let given = |path: &Option<PathBuf>| path.as_deref().map(absolute).transpose();
         let repo = cx.repo(&tools).unwrap_or_else(|_| cx.here.clone());
-        // A prebuilt pair is measured without cargo.
-        let project = cx.project(&tools, &repo).unwrap_or_else(|why| {
-            cx.say(&why.to_string());
-            cx.package(&repo)
-        });
+        // A prebuilt pair is measured without cargo, so its block is the nearest one up to the top.
+        let up = cx.here.ancestors().take_while(|dir| dir.starts_with(&repo));
+        let block = block::load(&up.collect::<Vec<_>>())?;
+        let block = block.map(|(dir, block)| (dir.to_path_buf(), block));
+        let out = out_in(block.as_ref().map_or(&repo, |(dir, _)| dir))?;
         let pair = Prebuilt {
             exe: absolute(exe)?,
             against: absolute(against)?,
@@ -580,10 +578,8 @@ fn ab_exploratory(cx: &Context, args: &AbRun) -> Result<Done, Error> {
             fixtures: given(&args.fixtures)?,
             proof: given(&args.proof)?,
             source: args.bench.clone(),
-            project,
-            repo,
+            block,
         };
-        let out = out_in(&pair.project)?;
         let targets = pair.targets(work.path())?;
         let report = ab::measure(targets, &out, &how, &say, &cx.interrupt)?;
         return Ok(report_done(cx, &report));
