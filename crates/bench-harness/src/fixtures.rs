@@ -181,6 +181,8 @@ mod tests {
     fn a_saved_executable_reads_its_bundle_or_stops() {
         let dir = std::env::temp_dir().join(format!("bench-harness-saved-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temp dir");
+        // The copy reads its own path resolved, under a linked TMPDIR too.
+        let dir = std::fs::canonicalize(dir).expect("its real path");
         let exe = dir.join("saved");
         std::fs::copy(std::env::current_exe().expect("this executable"), &exe).expect("a copy");
         let resolve = || {

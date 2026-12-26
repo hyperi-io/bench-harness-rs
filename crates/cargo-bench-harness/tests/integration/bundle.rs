@@ -654,3 +654,19 @@ fn a_bundle_opens_whole_or_not_at_all() {
         assert_eq!(why.to_string(), want);
     }
 }
+
+/// A bundle builds the proof bench out of the harness package, so the published one has to hold it.
+#[test]
+fn the_published_harness_holds_its_proof_bench() {
+    let out = Command::new(env!("CARGO"))
+        .args(["package", "--list", "--allow-dirty", "-p", "bench-harness"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo");
+    let files = String::from_utf8_lossy(&out.stdout);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        files.lines().any(|file| file == "benches/proof.rs"),
+        "{files}{why}"
+    );
+}

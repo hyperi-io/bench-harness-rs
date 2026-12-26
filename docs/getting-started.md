@@ -25,6 +25,8 @@ perf stat -e instructions:u true
 
 ## 2. Write the function and a way to run it
 
+Start outside any git repository, so `cargo new` makes one for the crate. The last step needs that repository.
+
 ```sh
 cargo new --lib fields
 cd fields

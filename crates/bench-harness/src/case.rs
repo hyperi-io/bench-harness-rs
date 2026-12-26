@@ -801,7 +801,14 @@ mod tests {
                 count >= 100_000,
                 "{count} instructions for 100,000 iterations"
             ),
-            Err(why) => eprintln!("no warm count on this host: {why}"),
+            Err(why) => {
+                use std::io::ErrorKind::{NotFound, PermissionDenied, Unsupported};
+                // No leave to count, no counter, or one that ran part of the time.
+                let host = matches!(why.kind(), PermissionDenied | NotFound | Unsupported)
+                    || why.to_string().ends_with("its count is partial");
+                assert!(host, "{why}");
+                eprintln!("no warm count on this host: {why}");
+            }
         }
     }
 

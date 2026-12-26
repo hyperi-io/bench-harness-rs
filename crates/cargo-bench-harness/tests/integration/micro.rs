@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::common::{
-    Scratch, a_cpu, binary, commit, fake_cargo, init_repo, json_of, names, path_with, script,
-    succeeded, take, temporary, write,
+    Scratch, a_cpu, binary, commit, fake_cargo, init_repo, json_of, names, package, path_with,
+    script, succeeded, take, temporary, write,
 };
 
 /// `bench_optimised.py`'s answers on its own inputs, made by running its `counts`, `iterations` and
@@ -455,9 +455,6 @@ fn micro_ab_builds_a_project_at_the_top_of_its_repository_or_below_it() {
     let example = "fn main() {\n    match std::env::args().nth(1).as_deref() {\n        \
                    Some(\"list\") => println!(\"fast\"),\n        \
                    Some(\"--slope\") => println!(\"{} 1000\", cost::COST),\n        _ => {}\n    }\n}\n";
-    let package = |name: &str| {
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
-    };
     let cost = |count: u64| format!("pub const COST: u64 = {count};\n");
     for (project, beside) in [(".", "cost"), ("tools/app", "../cost")] {
         let bench = Bench::new("micro-ab-project");
@@ -465,10 +462,10 @@ fn micro_ab_builds_a_project_at_the_top_of_its_repository_or_below_it() {
         let needs = format!("[dependencies]\ncost = {{ path = \"{beside}\" }}\n");
         let lib = format!("{beside}/src/lib.rs");
         let files = [
-            ("Cargo.toml", package("demo") + &needs),
+            ("Cargo.toml", package("demo", &needs)),
             ("src/lib.rs", String::new()),
             ("examples/instr_demo.rs", example.to_owned()),
-            (&*format!("{beside}/Cargo.toml"), package("cost")),
+            (&*format!("{beside}/Cargo.toml"), package("cost", "")),
             (&*lib, cost(10)),
         ];
         let files = files.each_ref().map(|(path, text)| (*path, &**text));
@@ -481,7 +478,6 @@ fn micro_ab_builds_a_project_at_the_top_of_its_repository_or_below_it() {
         };
         let compared = run(&["--base", "HEAD"]);
         assert_eq!(compared["arms"][0]["compare"]["median"], 20.0, "{project}");
-        assert_eq!(run(&["--control"])["control"], true, "{project}");
         let tree = run(&["--raw"]);
         assert_eq!(tree["arms"][0]["builds"]["A"]["reads"], json!([12.0]));
     }

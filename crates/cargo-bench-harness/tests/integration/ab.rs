@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::common::{
     Scratch, a_cpu, binary, command_block, commit, gungraun_block, harness_commit, init_repo,
-    json_of, names, script, side_commit, succeeded, temporary, write,
+    json_of, names, package, script, side_commit, succeeded, temporary, write,
 };
 
 /// One stand-in arm: its id, key, one operation's count, the event counted, and extra inventory and
@@ -247,30 +247,48 @@ fn every_side_runs_from_paths_of_one_length() {
 }
 
 /// A project in a folder of its repository compares as one at the top does, from any directory in it,
-/// by `ab` or by a bundle, its lockfile its own and its `bench:` block beside it or at the top. A
-/// revision from before the folder was there fails by name.
+/// by `ab` or by a bundle, its lockfile its own and its `bench:` block and fixtures beside it, else
+/// at the top. A revision from before the folder was a project fails by name.
 #[test]
 fn a_project_compares_at_the_top_of_its_repository_or_below_it() {
-    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    let block = command_block("cat row > \"$BENCH_OUT/rows\"");
+    let manifest = package("demo", "");
+    let block = command_block("echo > \"$BENCH_OUT/built\"")
+        .replace("[cat, rows]", "[sh, -c, 'cat \"$BENCH_FIXTURES/row\"']");
     let row = |value: f64| {
         let row = merged(result_row("W1/a"), &json!({"value": value}));
         format!("BENCH_ROW {row}\n")
     };
-    for (project, block_in) in [(".", "."), ("tools/app", "tools/app"), ("tools/app", ".")] {
+    let how = ["--blocks", "1", "--no-host-check"];
+    for (project, block_in, from) in [
+        (".", ".", "src"),
+        ("tools/app", ".", "tools/app/src"),
+        ("tools/app", "tools/app", "tools/app/src"),
+        ("tools/app", "tools/app", "tools/app/member/src"),
+    ] {
         let scratch = Scratch::new("ab-project");
         let repo = init_repo(&scratch.join("repo"));
         side_commit(&repo, "one", None);
         let (root, beside) = (repo.join(project), repo.join(block_in));
-        write(&root, &[("Cargo.toml", manifest), ("src/lib.rs", "")]);
-        let own = [(".hyperi-ci.yaml", &*block), ("row", &*row(5.0))];
+        if from.contains("member") {
+            let workspace = "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n";
+            let member = [("member/Cargo.toml", &*manifest), ("member/src/lib.rs", "")];
+            write(&root, &[("Cargo.toml", workspace)]);
+            write(&root, &member);
+        } else {
+            write(&root, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
+        }
+        // The top has a block of its own, which the project's wins over.
+        if block_in != "." {
+            let top = [(".hyperi-ci.yaml", &*block), ("fixtures/row", &*row(1.0))];
+            write(&repo, &top);
+        }
+        let own = [(".hyperi-ci.yaml", &*block), ("fixtures/row", &*row(5.0))];
         commit(&beside, &own);
-        write(&beside, &[("row", &*row(6.0))]);
+        write(&beside, &[("fixtures/row", &*row(6.0))]);
         let run = |args: &[&str]| {
-            let mut ran = binary(&root.join("src"), &scratch.join("lock"), args);
+            let mut ran = binary(&repo.join(from), &scratch.join("lock"), args);
             ran.output().unwrap()
         };
-        let how = ["--blocks", "1", "--no-host-check"];
         let bundle = scratch.join("bundle");
         let dir = bundle.to_str().unwrap();
         succeeded(&run(&["ab", "build", "--before", "HEAD", "--out", dir]));
@@ -282,12 +300,101 @@ fn a_project_compares_at_the_top_of_its_repository_or_below_it() {
         }
         let made = Path::new(direct["run_dir"].as_str().unwrap());
         assert!(made.starts_with(root.canonicalize().unwrap().join("target")));
-        assert!(bundle.join("after/Cargo.lock").is_file(), "{project}");
+        assert!(bundle.join("after/Cargo.lock").is_file(), "{from}");
         if project != "." {
             let gone = json_of(&run(&["ab", "--base", "HEAD~1"]))["message"].to_string();
-            assert!(gone.contains("has no tools/app"), "{gone}");
+            assert!(gone.contains("has no tools/app/Cargo.toml"), "{gone}");
         }
     }
+}
+
+/// A folder that had no manifest of its own, or was a member of the workspace above it, stops the
+/// build by name, where cargo would build the package above or keep its lockfile there.
+#[test]
+fn a_revision_where_the_folder_was_no_project_of_its_own_fails_by_name() {
+    let manifest = package("demo", "");
+    let workspace = "[workspace]\nmembers = [\"tools/app\"]\nresolver = \"3\"\n";
+    for (then, want) in [
+        (vec![("tools/app/notes", "")], "has no tools/app/Cargo.toml"),
+        (
+            vec![
+                ("Cargo.toml", workspace),
+                ("tools/app/Cargo.toml", &*manifest),
+                ("tools/app/src/lib.rs", ""),
+            ],
+            "a member of a workspace above its folder",
+        ),
+    ] {
+        let scratch = Scratch::new("ab-then");
+        let repo = init_repo(&scratch.join("repo"));
+        let before = commit(&repo, &then);
+        fs::remove_file(repo.join("Cargo.toml")).ok();
+        let app = repo.join("tools/app");
+        write(&app, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
+        commit(&app, &[]);
+        let out = scratch.join("bundle");
+        let out = out.to_str().unwrap();
+        let args = ["ab", "build", "--before", &before, "--out", out];
+        let mut ran = binary(&app, &scratch.join("lock"), &args);
+        let why = json_of(&ran.output().unwrap())["message"].to_string();
+        assert!(why.contains(want), "{why}");
+    }
+}
+
+/// Two projects of one folder name don't share a bundle, and a manifest cargo can't load stops a
+/// build rather than building the good project above it. A prebuilt pair goes on there, on the
+/// nearest directory with a manifest.
+#[test]
+fn a_project_is_never_taken_for_another_in_its_repository() {
+    let manifest = package("demo", "");
+    let block = command_block("echo > \"$BENCH_OUT/built\"");
+    let scratch = Scratch::new("ab-two");
+    let repo = init_repo(&scratch.join("repo"));
+    let (one, two) = (repo.join("tools/app"), repo.join("libs/app"));
+    for app in [&one, &two] {
+        write(app, &[("Cargo.toml", &manifest), ("src/lib.rs", "")]);
+        write(app, &[(".hyperi-ci.yaml", &block)]);
+    }
+    let top = [
+        ("Cargo.toml", &*manifest),
+        ("src/lib.rs", ""),
+        ("fixtures/row", ""),
+    ];
+    write(&repo, &top);
+    commit(&repo, &[(".hyperi-ci.yaml", &block)]);
+    let lock = scratch.join("lock");
+    let out = scratch.join("bundle");
+    let build = ["ab", "build", "--before", "HEAD", "--out"];
+    let build = [&build[..], &[out.to_str().unwrap()]].concat();
+    for (app, more, code) in [
+        (&one, &[][..], 0),
+        (&two, &[], 5),
+        (&two, &["--force"], 0),
+        (&one, &[], 5),
+    ] {
+        let mut ran = binary(app, &lock, &[&build[..], more].concat());
+        let ran = ran.output().unwrap();
+        assert_eq!(ran.status.code(), Some(code), "{app:?} {more:?}");
+    }
+    let broken = repo.join("broken");
+    write(&broken, &[("Cargo.toml", "[package\n")]);
+    for args in [&build[..], &["ab", "--base", "HEAD"]] {
+        let ran = binary(&broken, &lock, args).output().unwrap();
+        assert_eq!(ran.status.code(), Some(1), "{args:?}");
+        let why = json_of(&ran)["message"].to_string();
+        assert!(why.contains("cargo locate-project failed"), "{why}");
+    }
+    let arms = [arm("W1/a", "instr::w1::a", 1000.0)];
+    let pair = Pair::new("ab-broken", &arms, &arms);
+    let mut ran = binary(&broken, &lock, &["ab", "--blocks", "1", "--no-host-check"]);
+    ran.arg("--exe").arg(&pair.base);
+    ran.arg("--against").arg(&pair.head);
+    ran.arg("--runner")
+        .arg(pair.scratch.join("runner/gungraun-runner"));
+    let report = succeeded(&ran.output().unwrap());
+    let made = Path::new(report["run_dir"].as_str().unwrap());
+    let own = broken.canonicalize().unwrap().join("target");
+    assert!(made.starts_with(own), "{}", made.display());
 }
 
 /// What a bundle's manifests say built its sides differently is named on each judged row, with both

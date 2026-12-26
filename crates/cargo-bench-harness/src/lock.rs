@@ -136,6 +136,14 @@ impl FileLock {
                 Err(TryLockError::Error(why)) => return Err(at(path)(why)),
                 Err(TryLockError::WouldBlock) => {}
             }
+            if !told && !wait.is_zero() {
+                let most = spoken(wait);
+                say(&format!(
+                    "another run holds {}, waiting up to {most}",
+                    path.display()
+                ));
+                told = true;
+            }
             let waited = start.elapsed();
             if waited >= wait {
                 return Err(Error::Conflict(format!(
@@ -143,14 +151,6 @@ impl FileLock {
                     path.display(),
                     waited.as_secs()
                 )));
-            }
-            if !told {
-                let most = spoken(wait);
-                say(&format!(
-                    "another run holds {}, waiting up to {most}",
-                    path.display()
-                ));
-                told = true;
             }
             interrupt.sleep(POLL.min(wait.saturating_sub(waited)))?;
         }

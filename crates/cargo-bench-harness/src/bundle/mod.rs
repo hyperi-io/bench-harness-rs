@@ -174,7 +174,7 @@ pub struct Manifest {
     pub bundle: Bundle,
     /// The side.
     pub side: String,
-    /// The project's directory name, the repo's own at the top.
+    /// The repository's directory name, and below the top the project's path in it.
     pub repo: String,
     /// The revision as given.
     pub rev: String,
@@ -209,14 +209,29 @@ pub fn name_of(path: &Path) -> String {
         .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
+/// What a [`Manifest`] records as its project: two of one folder name in a repo stay apart.
+fn identity(repo: &Path, project: &Path) -> String {
+    let named = repo
+        .parent()
+        .and_then(|above| project.strip_prefix(above).ok());
+    named.unwrap_or(project).display().to_string()
+}
+
 /// The lockfile cargo generates for the revision at `commit`, which commits none, from its tree in
 /// a new directory `tree`.
 fn generate_lock(tools: &Tools, git: &Git<'_>, commit: &str, tree: &Path) -> Result<String, Error> {
     let generate = || -> Result<String, Error> {
         let project = git.extract(commit, tree)?;
-        let cargo = tools.cargo_in(&project, None);
-        cargo.run(&["generate-lockfile"])?;
-        fs::read_to_string(project.join(LOCK)).map_err(at(&project))
+        tools.cargo_in(&project, None).run(&["generate-lockfile"])?;
+        let lock = project.join(LOCK);
+        // cargo puts a member's lockfile in the workspace above it.
+        if !lock.is_file() {
+            return Err(Error::Failed(format!(
+                "the project was then a member of a workspace above its folder, and has no {LOCK} \
+                 of its own"
+            )));
+        }
+        fs::read_to_string(&lock).map_err(at(&lock))
     };
     generate().map_err(|why| why.context(&format!("{commit} commits no {LOCK}")))
 }
@@ -352,7 +367,7 @@ fn build_side(
     let mut manifest = Manifest {
         bundle: bundle.clone(),
         side: side.name.to_owned(),
-        repo: name_of(request.project),
+        repo: identity(request.repo, request.project),
         rev: side.rev.clone(),
         commit: side.commit.clone(),
         snapshot: side.snapshot.clone(),
@@ -553,8 +568,8 @@ fn manifest(dir: &Path) -> Option<Manifest> {
 #[must_use]
 pub fn holds_another(out: &Path, request: &Request<'_>) -> bool {
     let revs = [request.before, request.after];
+    let project = identity(request.repo, request.project);
     SIDES.iter().zip(revs).any(|(side, rev)| {
-        manifest(&out.join(side))
-            .is_some_and(|found| found.repo != name_of(request.project) || found.rev != rev)
+        manifest(&out.join(side)).is_some_and(|found| found.repo != project || found.rev != rev)
     })
 }

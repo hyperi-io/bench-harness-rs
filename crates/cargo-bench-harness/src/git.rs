@@ -126,9 +126,11 @@ impl<'a> Git<'a> {
             return Err(failed(&status.to_string()));
         }
         unpacked.map_err(|why| failed(&why.to_string()))?;
-        let project = dest.join(self.folder);
-        let missing = || format!("{commit} has no {}", self.folder.display());
-        project.is_dir().then_some(project).ok_or_else(missing)
+        // Below the top, cargo run in a folder with no manifest builds the package above it.
+        let manifest = self.folder.join("Cargo.toml");
+        let there = self.folder.as_os_str().is_empty() || dest.join(&manifest).is_file();
+        let missing = || format!("{commit} has no {}", manifest.display());
+        there.then(|| dest.join(self.folder)).ok_or_else(missing)
     }
 
     /// The pathspec that leaves `dir` out of a snapshot, `None` outside the repo or where git ignores
