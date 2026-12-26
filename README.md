@@ -3,7 +3,7 @@
 Instruction-count bench harness for Rust, on Gungraun. A run fails when it measured the wrong work or the wrong CPU.
 
 [![Build Status](https://github.com/hyperi-io/bench-harness-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hyperi-io/bench-harness-rs/actions)
-[![License](https://img.shields.io/badge/license-Apache--2.0-green)](https://www.apache.org/licenses/LICENSE-2.0)
+[![Licence](https://img.shields.io/github/license/hyperi-io/bench-harness-rs)](https://github.com/hyperi-io/bench-harness-rs/blob/main/LICENSE)
 
 [Gungraun](https://github.com/gungraun/gungraun) counts instructions. bench-harness makes sure it counted the work you meant.
 
